@@ -1,0 +1,7 @@
+# Resolve repo-root `# shellcheck source=...` paths when editors or LSP servers
+# invoke shellcheck per file without -x or from a subdirectory.
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..
+source-path=SCRIPTDIR/../..
+source-path=SCRIPTDIR/../../..

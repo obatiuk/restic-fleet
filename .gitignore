@@ -1,0 +1,19 @@
+# Local scratch and temporary artifacts
+.tmp/
+*.tmp
+*.log
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Repo-local development toolchain (bootstrapped via make bootstrap-bats)
+.tools/
+
+# Local private PII denylist (never commit operator-specific patterns)
+.pii-denylist
+
+# Generated unit state manifests
+.restic-fleet.manifest
+*.iml
+/.idea

@@ -1,0 +1,200 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: "advice.defaultBranchName"
+  GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: "advice.detachedHead"
+  GIT_CONFIG_VALUE_1: "false"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            jq \
+            libxml2-utils \
+            shellcheck \
+            shfmt
+          mkdir -p "${HOME}/.parallel"
+          touch "${HOME}/.parallel/will-cite"
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          packages=()
+          for pkg in bash flock jq make shellcheck shfmt; do
+            if ! brew list --formula "${pkg}" >/dev/null 2>&1; then
+              packages+=("${pkg}")
+            fi
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            brew install "${packages[@]}"
+          fi
+          {
+            printf '%s/libexec/gnubin\n' "$(brew --prefix make)"
+            printf '%s/bin\n' "$(brew --prefix)"
+          } >>"${GITHUB_PATH}"
+
+      - name: Verify toolchain
+        run: |
+          printf 'bash: %s\n' "$(command -v bash)"
+          bash -c '
+            printf "BASH_VERSION=%s\n" "${BASH_VERSION}"
+            (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1) ))
+          '
+          printf 'make: %s\n' "$(command -v make)"
+          make --version
+          shellcheck --version
+          printf 'shfmt: %s (%s)\n' "$(command -v shfmt)" "$(shfmt --version || true)"
+          jq --version
+          printf 'flock: %s\n' "$(command -v flock)"
+
+      - name: Bootstrap Bats toolchain
+        run: make bootstrap-bats
+
+      - name: Run verification suite
+        run: make check
+
+  release:
+    name: Publish release
+    needs: check
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and verify release tarball and SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            printf 'ERROR: Release tag must match vMAJOR.MINOR.PATCH[-prerelease], got: %s\n' \
+              "${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "${tag_commit}" != "${head_commit}" ]]; then
+            printf 'ERROR: Tag %s (%s) does not match HEAD (%s)\n' \
+              "${RELEASE_TAG}" "${tag_commit}" "${head_commit}" >&2
+            exit 1
+          fi
+
+          dist_dir="${RUNNER_TEMP}/dist"
+          smoke_dir="${RUNNER_TEMP}/smoke"
+          mkdir -p "${dist_dir}" "${smoke_dir}"
+
+          tarball="restic-fleet-${RELEASE_TAG}.tar.gz"
+          git archive \
+            --format=tar \
+            --prefix="restic-fleet-${RELEASE_TAG}/" \
+            "${RELEASE_TAG}" \
+            | gzip -n -9 >"${dist_dir}/${tarball}"
+
+          (
+            cd "${dist_dir}"
+            sha256sum "${tarball}" >SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          tar -xzf "${dist_dir}/${tarball}" -C "${smoke_dir}"
+          extract_dir="${smoke_dir}/restic-fleet-${RELEASE_TAG}"
+          stage_dir="${smoke_dir}/stage"
+
+          make -C "${extract_dir}" install-scripts DESTDIR="${stage_dir}" PREFIX="/usr/local"
+          for bin_name in restic-backup restic-stats restic-check restic-prune restic-copy; do
+            test -x "${stage_dir}/usr/local/bin/${bin_name}"
+          done
+          for lib_name in \
+            backup-helpers.sh \
+            common.sh \
+            config.sh \
+            hooks.sh \
+            lock.sh \
+            mqtt.sh \
+            notify.sh \
+            scheduler.sh; do
+            test -r "${stage_dir}/usr/local/lib/restic-fleet/${lib_name}"
+          done
+          "${extract_dir}/build/check-pii.sh" "${extract_dir}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          dist_dir="${RUNNER_TEMP}/dist"
+          tarball="${dist_dir}/restic-fleet-${RELEASE_TAG}.tar.gz"
+          checksums="${dist_dir}/SHA256SUMS"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --clobber "${tarball}" "${checksums}"
+            exit 0
+          fi
+
+          notes_file="${dist_dir}/RELEASE_NOTES.md"
+          awk -v tag="${RELEASE_TAG}" '
+            $0 == "## " tag { in_section = 1; next }
+            in_section && /^## / { exit }
+            in_section { print }
+          ' CHANGELOG.md >"${notes_file}"
+
+          args=(
+            --verify-tag
+            --title "restic-fleet ${RELEASE_TAG}"
+          )
+          if grep -q '[^[:space:]]' "${notes_file}"; then
+            args+=(--notes-file "${notes_file}")
+          else
+            args+=(--generate-notes)
+          fi
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_TAG}" "${tarball}" "${checksums}" "${args[@]}"
