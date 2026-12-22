@@ -655,7 +655,7 @@ restic-fleet::units::launchd::render() {
     fi
 
     for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
-        local _type="${_JOB_TYPE[_i]}" _id="${_JOB_ID[_i]}" _label _env_xml
+        local _type="${_JOB_TYPE[_i]}" _id="${_JOB_ID[_i]}" _label _label_xml _env_xml
         local _wd="${_JOB_KV_WORKING_DIR[_i]:-${SCHED_WORKING_DIR}}" _wd_xml=""
         local _prog_xml="" _arg _cal_xml _log_xml="" _log_path
         local -a _prog_args=()
@@ -713,14 +713,15 @@ restic-fleet::units::launchd::render() {
             _log_xml="$(_append_line "${_log_xml}" "$(_plist_string_kv "    " "StandardErrorPath" "${_log_path}")")"
         fi
 
-        LABEL="$(_xml_escape "${_label}")" \
-        USER_NAME_XML="${_user_xml}" \
-        WORKING_DIRECTORY_XML="${_wd_xml}" \
-        PROGRAM_ARGUMENTS_XML="${_prog_xml}" \
-        ENVIRONMENT_VARIABLES_XML="${_env_xml}" \
-        START_CALENDAR_INTERVAL_XML="${_cal_xml}" \
-        LOG_PATHS_XML="${_log_xml}" \
-        EXTRA_PLIST_XML="${_extra_xml}" \
+        _label_xml="$(_xml_escape "${_label}")"
+        LABEL="${_label_xml}" \
+            USER_NAME_XML="${_user_xml}" \
+            WORKING_DIRECTORY_XML="${_wd_xml}" \
+            PROGRAM_ARGUMENTS_XML="${_prog_xml}" \
+            ENVIRONMENT_VARIABLES_XML="${_env_xml}" \
+            START_CALENDAR_INTERVAL_XML="${_cal_xml}" \
+            LOG_PATHS_XML="${_log_xml}" \
+            EXTRA_PLIST_XML="${_extra_xml}" \
             awk -f "${_RENDER_AWK}" -v omit_empty_lines=1 \
             "${_tmpl_dir}/job.plist.tmpl" \
             >"${_stage}/${_label}.plist"

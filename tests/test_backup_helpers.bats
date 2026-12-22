@@ -332,7 +332,7 @@ EOF
                 script -qec "${BASH} -euo pipefail -c $(printf '%q' "${pty_cmd}")" /dev/null
         )"
         out_nocolor="$(
-            env NO_COLOR=1 -u JOURNAL_STREAM \
+            env -u JOURNAL_STREAM NO_COLOR=1 \
                 script -qec "${BASH} -euo pipefail -c $(printf '%q' "${pty_cmd}")" /dev/null
         )"
         assert_equal "$([[ "${out_color}" == *$'\033[0;38;5;245m'* ]] && echo 1 || echo 0)" "1"
