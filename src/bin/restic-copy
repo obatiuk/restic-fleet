@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restic snapshot copy runner for replicating snapshots from a source repository into
+# a target repository.
+#
+# Invocation:
+#   restic-copy --env-file <target> --from-env-file <source>
+#               [--tag <tag>]... [--host <host>]... [--with-stats] [-h|--help]
+#
+# Libraries and environment:
+#   Required libs: common.sh, config.sh, lock.sh.
+#   Optional libs: hooks.sh, mqtt.sh, notify.sh (loaded only when enabled by config).
+#   Key inputs:    Target RESTIC_REPOSITORY and credentials from --env-file; source
+#                  credentials mapped in memory to RESTIC_FROM_* from --from-env-file;
+#                  REPO_ARGS_COPY, REPO_RETRY_LOCK, REPO_MQTT_ENABLED,
+#                  REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_*, REPO_POST_VERIFY_CMD,
+#                  and RESTIC_FLEET_LOG_DIR.
+#
+# Lifecycle:
+#   1. Locate LIB_DIR, normalize PATH/Bash via bootstrap_platform, export fleet paths.
+#   2. Parse CLI flags, register temp cleanup, load target config (checking both env
+#      files are decrypted) and confirm target RESTIC_REPOSITORY is non-empty.
+#   3. Load source credentials into RESTIC_FROM_* via an isolated NUL-framed subshell.
+#   4. Check prerequisites, rotate logs, load optional libs, init MQTT if enabled,
+#      and run preflight hooks.
+#   5. Run run_copy under a local flock subshell:
+#      restic copy -> post-verify hook -> optional target restic-stats.
+#
+# Side effects:
+#   Acquires a local flock lock file, rotates *.log files in RESTIC_FLEET_LOG_DIR,
+#   runs bounded restic unlock on armed non-11 failures, optionally runs post-verify
+#   hooks and child restic-stats on the target repository, and emits opt-in
+#   notifications. Does not publish Home Assistant discovery or state topics directly.
+#
+# Exit codes:
+#   0   Copy and all enabled follow-up steps succeeded.
+#   1   CLI, config, source-credential, or prerequisite error.
+#   11  Repository lock held by another host (restic unlock is skipped and an error
+#       notification is sent).
+#   143 Graceful stop via SIGTERM (a warning notification is sent).
+#   *   Exit code from restic copy, preflight/post-verify hook, or restic-stats.
+
+# Resolve LIB_DIR from env override, in-tree checkout (../lib), or installed prefix.
+# Intentionally duplicated across agents because it runs before common.sh can load.
+SCRIPT_PATH=""
+if ! command -v readlink >/dev/null 2>&1 ||
+    ! SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
+    [[ -z "${SCRIPT_PATH}" ]]; then
+    printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
+    exit 1
+fi
+SCRIPT_DIR="$(dirname -- "${SCRIPT_PATH}")"
+unset SCRIPT_PATH
+LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
+if [[ -z "${LIB_DIR}" || ! -f "${LIB_DIR}/common.sh" ]]; then
+    if [[ -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib"
+    elif [[ -f "${SCRIPT_DIR}/../lib/restic-fleet/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib/restic-fleet"
+    else
+        printf 'ERROR: Unable to locate restic-fleet common.sh library.\n' >&2
+        exit 1
+    fi
+fi
+LIB_DIR="$(cd -P "${LIB_DIR}" 2>/dev/null && pwd -P)" || exit 1
+
+# shellcheck source=src/lib/common.sh
+source "${LIB_DIR}/common.sh"
+# Normalize PATH and re-exec under Homebrew Bash 4.1+ on macOS before resolving paths.
+restic-fleet::common::bootstrap_platform "$0" "$@"
+
+# Export resolved library directory before sourcing configs or invoking restic-stats
+# so child tools reuse it and survive macOS Bash re-exec. Keep SCRIPT_DIR for the
+# sibling restic-stats lookup when --with-stats is used.
+export RESTIC_FLEET_LIB_DIR="${LIB_DIR}"
+
+# shellcheck source=src/lib/config.sh
+source "${LIB_DIR}/config.sh"
+# shellcheck source=src/lib/lock.sh
+source "${LIB_DIR}/lock.sh"
+
+# Runtime state shared between main, run_copy, and on_copy_exit.
+# run_copy and on_copy_exit execute in the same run_with_lock subshell, so
+# mutations to lock_acquired and fail_reason in run_copy are visible on exit.
+with_stats=0
+lock_acquired=0
+job_label=""
+fail_reason=""
+copy_tags=()
+copy_hosts=()
+copy_extra_args=()
+
+# Print CLI usage text to stdout.
+usage() {
+    cat <<'EOF'
+Usage: restic-copy --env-file <path> --from-env-file <path> [options]
+
+Run a locked Restic snapshot copy from a source repository into a target
+repository with isolated source credential mapping, exit-11-safe lock handling,
+optional post-upload verification, and optional target statistics refresh.
+
+Options:
+  --env-file <path>           Path to target repository environment file (required)
+  --from-env-file <path>      Path to source repository environment file (required)
+  --tag <tag>                 Filter source snapshots by tag (repeatable)
+  --host <host>               Filter source snapshots by host (repeatable)
+  --with-stats                Run restic-stats on the target repository after copy succeeds
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Parse CLI flags, load target and isolated source configs, check prerequisites,
+# run preflight hooks, and launch run_copy under the per-repository flock lock.
+main() {
+    local -a config_args=()
+    local host_name=""
+    local run_exit=0
+
+    # Split known --flag=value options so both spellings share a single branch.
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tag=* | --host=* | --env-file=* | --from-env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --with-stats)
+                with_stats=1
+                shift
+                ;;
+            --tag)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                copy_tags+=("$2")
+                shift 2
+                ;;
+            --host)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                copy_hosts+=("$2")
+                shift 2
+                ;;
+            --env-file | --from-env-file)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                config_args+=("$1" "$2")
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    # Validate target repo before loading source credentials or optional integrations.
+    restic-fleet::config::install_temp_cleanup_trap
+    restic-fleet::config::init copy ${config_args[@]+"${config_args[@]}"} || exit 1
+
+    restic-fleet::config::reject_extra_args || exit 1
+    if [[ -z "${RESTIC_REPOSITORY:-}" ]]; then
+        restic-fleet::common::err \
+            "RESTIC_REPOSITORY is empty after loading target environment file: ${RESTIC_FLEET_ENV_FILE}"
+        exit 1
+    fi
+
+    load_from_env_credentials || exit 1
+
+    # Check prerequisites up front before rotating logs, locking, or calling restic.
+    restic-fleet::common::check_prereqs --lock || exit 1
+    restic-fleet::common::rotate_logs || exit 1
+
+    restic-fleet::common::require_array REPO_ARGS_COPY || exit 1
+    copy_extra_args=(${REPO_ARGS_COPY[@]+"${REPO_ARGS_COPY[@]}"})
+
+    # Load optional libs after config::init so hook, MQTT, and notify flags are populated.
+    restic-fleet::common::load_optional_libs "${LIB_DIR}" --with-post-verify
+
+    # Initialize MQTT even without HA discovery topics so MQTT notifications and
+    # MQTT preflight checks can publish or subscribe using resolved broker settings.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+    fi
+
+    host_name="$(restic-fleet::common::host_name)"
+    job_label="Restic Copy: ${RESTIC_FLEET_FROM_ENV_NAME}->${RESTIC_FLEET_ENV_NAME}@${host_name}"
+    restic-fleet::common::run_preflight "${job_label}" || exit $?
+
+    # Start disarmed; run_copy arms unlock immediately before invoking restic copy.
+    RESTIC_EXIT_CALLBACK="on_copy_exit"
+    restic-fleet::lock::run_with_lock --disarmed run_copy || run_exit=$?
+    exit "${run_exit}"
+}
+
+# Locked copy body: executes restic copy with exit-11-safe unlock handling, optional
+# post-verify hook, and optional target-repo restic-stats refresh.
+# shellcheck disable=SC2329
+run_copy() {
+    local retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local tag="" host="" stats_bin=""
+    local copy_exit=0 verify_exit=0 stats_exit=0
+    local -a copy_cmd=("${RESTIC_CMD[@]}" --retry-lock "${retry_lock}" copy)
+
+    lock_acquired=1
+
+    for tag in ${copy_tags[@]+"${copy_tags[@]}"}; do
+        copy_cmd+=(--tag "${tag}")
+    done
+    for host in ${copy_hosts[@]+"${copy_hosts[@]}"}; do
+        copy_cmd+=(--host "${host}")
+    done
+    copy_cmd+=(${copy_extra_args[@]+"${copy_extra_args[@]}"})
+
+    restic-fleet::lock::arm_unlock
+    "${copy_cmd[@]}" || copy_exit=$?
+
+    # Leave unlock armed on non-zero failures so lock::on_exit cleans up stale locks
+    # (lock::on_exit skips restic unlock on exit 11).
+    if [[ "${copy_exit}" -ne 0 ]]; then
+        if ! restic-fleet::lock::is_graceful_stop "${copy_exit}"; then
+            restic-fleet::common::err "Restic copy failed (exit ${copy_exit})."
+        fi
+        return "${copy_exit}"
+    fi
+
+    restic-fleet::lock::disarm_unlock
+
+    # Record fail_reason so on_copy_exit reports the specific failing follow-up step.
+    if [[ -n "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
+        restic-fleet::hooks::run_post_verify || verify_exit=$?
+        if [[ "${verify_exit}" -ne 0 ]]; then
+            fail_reason="Post-upload verification failed"
+            return "${verify_exit}"
+        fi
+    fi
+
+    # Unset RESTIC_FROM_* in a subshell so source credentials cannot leak into target stats.
+    if [[ "${with_stats}" -eq 1 ]]; then
+        stats_bin="${SCRIPT_DIR}/restic-stats"
+        (
+            unset RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE \
+                RESTIC_FROM_PASSWORD_COMMAND RESTIC_FROM_KEY_HINT
+            restic-fleet::common::run_restic_stats "${stats_bin}" --env-file "${RESTIC_FLEET_ENV_FILE}"
+        ) || stats_exit=$?
+        if [[ "${stats_exit}" -ne 0 ]]; then
+            fail_reason="Repository stats refresh failed"
+            return "${stats_exit}"
+        fi
+    fi
+
+    return 0
+}
+
+# Source the source env file in an isolated subshell and emit NUL-delimited fields in memory.
+# Clears target and RESTIC_FROM_* variables first so target settings cannot bleed into
+# the source file and unrelated source vars cannot overwrite target state. Stdout from
+# sourcing is discarded so only the OK/ERR NUL-framed payload reaches the caller, and
+# only standard RESTIC_* repository settings are mapped (RESTIC_FROM_* inside the source
+# file is ignored).
+emit_from_env_payload() {
+    (
+        unset \
+            RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND RESTIC_KEY_HINT \
+            RESTIC_REST_USERNAME RESTIC_REST_PASSWORD \
+            RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE RESTIC_FROM_PASSWORD_COMMAND \
+            RESTIC_FROM_KEY_HINT
+        export RESTIC_FLEET_ENV_NAME="$2"
+        export RESTIC_FLEET_ENV_FILE="$1"
+        export RESTIC_FLEET_CONFIG_DIR="$3"
+        set --
+        # shellcheck disable=SC1090
+        source "${RESTIC_FLEET_ENV_FILE}" >/dev/null || exit $?
+        printf '%s\0' OK \
+            "${RESTIC_REPOSITORY:-}" \
+            "${RESTIC_PASSWORD:-}" \
+            "${RESTIC_PASSWORD_FILE:-}" \
+            "${RESTIC_PASSWORD_COMMAND:-}" \
+            "${RESTIC_KEY_HINT:-}"
+    )
+}
+
+# Load source credentials into RESTIC_FROM_* without touching disk or overwriting target env vars.
+# Uses process substitution with NUL framing to preserve spaces, newlines, and special
+# characters in passwords or commands, and propagates subshell failures via an ERR record.
+load_from_env_credentials() {
+    local source_file="${RESTIC_FLEET_FROM_ENV_FILE:-}"
+    local source_dirname="" source_dir="" source_env_name=""
+    local status="" subshell_exit=0
+    local source_repo="" source_password="" source_password_file="" source_password_command="" source_key_hint=""
+
+    if [[ -z "${source_file}" ]]; then
+        restic-fleet::common::err "RESTIC_FLEET_FROM_ENV_FILE is not set."
+        return 1
+    fi
+    # Prefix relative paths with ./ so Bash source and dirname never parse leading '-' or search PATH.
+    if [[ "${source_file}" != /* && "${source_file}" != ./* ]]; then
+        source_file="./${source_file}"
+    fi
+
+    source_dirname="$(dirname -- "${source_file}")"
+    source_dir="$(restic-fleet::common::strip_slashes "${source_dirname}")"
+
+    source_env_name="${RESTIC_FLEET_FROM_ENV_NAME:-}"
+    if [[ -z "${source_env_name}" ]]; then
+        source_env_name="$(restic-fleet::config::derive_env_name "${source_file}")" || return 1
+    fi
+
+    {
+        if ! IFS= read -r -d '' status; then
+            restic-fleet::common::err \
+                "Failed to read source environment credentials from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+        if [[ "${status}" == "ERR" ]]; then
+            IFS= read -r -d '' subshell_exit || subshell_exit=1
+            if [[ ! "${subshell_exit}" =~ ^[0-9]+$ || "${subshell_exit}" -eq 0 ]]; then
+                subshell_exit=1
+            fi
+            restic-fleet::common::err \
+                "Failed to load source environment file: ${RESTIC_FLEET_FROM_ENV_FILE} (exit ${subshell_exit})."
+            return "${subshell_exit}"
+        fi
+        if [[ "${status}" != "OK" ]]; then
+            restic-fleet::common::err \
+                "Failed to parse source environment credentials from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+        if ! IFS= read -r -d '' source_repo ||
+            ! IFS= read -r -d '' source_password ||
+            ! IFS= read -r -d '' source_password_file ||
+            ! IFS= read -r -d '' source_password_command ||
+            ! IFS= read -r -d '' source_key_hint; then
+            restic-fleet::common::err \
+                "Truncated source environment credential payload from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+    } < <(emit_from_env_payload "${source_file}" "${source_env_name}" "${source_dir}" || printf 'ERR\0%d\0' "$?")
+
+    if [[ -z "${source_repo}" ]]; then
+        unset RESTIC_FROM_REPOSITORY
+        restic-fleet::common::err \
+            "RESTIC_REPOSITORY is empty after loading source environment file: ${RESTIC_FLEET_FROM_ENV_FILE}"
+        return 1
+    fi
+    export RESTIC_FROM_REPOSITORY="${source_repo}"
+
+    export_or_unset RESTIC_FROM_PASSWORD "${source_password}"
+    export_or_unset RESTIC_FROM_PASSWORD_FILE "${source_password_file}"
+    export_or_unset RESTIC_FROM_PASSWORD_COMMAND "${source_password_command}"
+    export_or_unset RESTIC_FROM_KEY_HINT "${source_key_hint}"
+}
+
+# Export a variable when non-empty or unset it so empty optional fields do not override
+# restic defaults or retain stale inherited values.
+export_or_unset() {
+    local var_name="$1"
+    local var_val="$2"
+    if [[ -n "${var_val}" ]]; then
+        export "${var_name}=${var_val}"
+    else
+        unset "${var_name}"
+    fi
+}
+
+# Exit callback invoked by lock::on_exit inside the locked subshell.
+# Delegates exit notifications to common::report_job_exit under the fail policy,
+# forwarding any follow-up step fail_reason.
+# shellcheck disable=SC2329
+on_copy_exit() {
+    local exit_code="${1:-1}"
+    local signal_name="${2:-}"
+
+    restic-fleet::common::report_job_exit \
+        "${job_label}" "Repository copy" fail "${exit_code}" \
+        --signal "${signal_name}" \
+        --lock-acquired "${lock_acquired:-0}" \
+        --reason "${fail_reason:-}"
+}
+
+main "$@"

@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restic repository prune runner for scheduled and manual invocations.
+#
+# Invocation:
+#   restic-prune --env-file <path> [--with-stats] [-h|--help]
+#
+# Libraries and environment:
+#   Required libs: common.sh, config.sh, lock.sh.
+#   Optional libs: hooks.sh, mqtt.sh, notify.sh (loaded only when enabled by config,
+#                  with --with-post-verify so REPO_POST_VERIFY_CMD loads hooks.sh).
+#   Key inputs:    REPO_ARGS_PRUNE, REPO_RETRY_LOCK (default 30m),
+#                  REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_*,
+#                  REPO_POST_VERIFY_CMD, RESTIC_FLEET_LOG_DIR.
+#
+# Lifecycle:
+#   1. Locate LIB_DIR, normalize PATH/Bash via bootstrap_platform, export fleet paths.
+#   2. Parse CLI flags, register temp cleanup, load repository environment file.
+#   3. Check prerequisites, rotate logs, validate REPO_ARGS_PRUNE.
+#   4. Load optional libs, build HA MQTT repo discovery payload, run preflight hooks.
+#   5. Run run_prune under a local flock subshell (starting with unlock disarmed):
+#      publish discovery/Running -> arm unlock -> restic prune -> disarm unlock ->
+#      optional post-verify -> optional child restic-stats -> publish Idle.
+#
+# Side effects:
+#   Acquires a local flock lock file, rotates *.log files in RESTIC_FLEET_LOG_DIR,
+#   runs bounded restic unlock on armed non-11 failures, publishes retained MQTT
+#   topics under homeassistant/device/restic-repo-*/{config,prune_state}, optionally
+#   runs REPO_POST_VERIFY_CMD and sibling restic-stats (repository-only mode), and
+#   emits opt-in notifications.
+#
+# Exit codes:
+#   0   Prune and all enabled follow-up steps succeeded.
+#   1   CLI, config, prerequisite, log rotation, or MQTT initialization error.
+#   11  Repository lock held by another host (restic unlock is skipped, prune_state
+#       becomes Skipped, and a warning notification is sent).
+#   143 Graceful stop via SIGTERM (prune_state reverts to Idle if Running was
+#       published, and a warning notification is sent).
+#   *   Exit code from restic prune, preflight/post-verify hook, restic-stats,
+#       or MQTT publish.
+
+# Resolve LIB_DIR from env override, in-tree checkout (../lib), or installed prefix.
+# Intentionally duplicated across agents because it runs before common.sh can load.
+SCRIPT_PATH=""
+if ! command -v readlink >/dev/null 2>&1 ||
+    ! SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
+    [[ -z "${SCRIPT_PATH}" ]]; then
+    printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
+    exit 1
+fi
+SCRIPT_DIR="$(dirname -- "${SCRIPT_PATH}")"
+unset SCRIPT_PATH
+LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
+if [[ -z "${LIB_DIR}" || ! -f "${LIB_DIR}/common.sh" ]]; then
+    if [[ -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib"
+    elif [[ -f "${SCRIPT_DIR}/../lib/restic-fleet/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib/restic-fleet"
+    else
+        printf 'ERROR: Unable to locate restic-fleet common.sh library.\n' >&2
+        exit 1
+    fi
+fi
+LIB_DIR="$(cd -P "${LIB_DIR}" 2>/dev/null && pwd -P)" || exit 1
+
+# shellcheck source=src/lib/common.sh
+source "${LIB_DIR}/common.sh"
+# Normalize PATH and re-exec under Homebrew Bash 4.1+ on macOS before resolving paths.
+restic-fleet::common::bootstrap_platform "$0" "$@"
+
+# Export resolved library directory before sourcing configs or spawning restic-stats
+# so child tools reuse it and survive macOS Bash re-exec. Keep SCRIPT_DIR for the
+# sibling restic-stats lookup when --with-stats is used.
+export RESTIC_FLEET_LIB_DIR="${LIB_DIR}"
+
+# shellcheck source=src/lib/config.sh
+source "${LIB_DIR}/config.sh"
+# shellcheck source=src/lib/lock.sh
+source "${LIB_DIR}/lock.sh"
+
+# Runtime state shared between main, run_prune, and on_prune_exit.
+# run_prune and on_prune_exit execute in the same run_with_lock subshell, so
+# mutations to lock_acquired, mqtt_state_running, and fail_reason in run_prune
+# are visible on exit.
+with_stats=0
+lock_acquired=0
+mqtt_state_running=0
+job_label=""
+fail_reason=""
+prune_extra_args=()
+
+# Print CLI usage text to stdout.
+usage() {
+    cat <<'EOF'
+Usage: restic-prune --env-file <path> [options]
+
+Run a locked Restic repository prune with exit-11-safe lock handling, optional
+post-upload verification, and optional repository statistics refresh.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
+  --with-stats                Run restic-stats in repository-only mode after prune succeeds
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Parse CLI flags, load config and optional integrations, run preflight, and launch
+# run_prune under the per-repository flock lock.
+main() {
+    local -a config_args=()
+    local host_name=""
+    local run_exit=0
+
+    # Split known --flag=value options so both spellings share a single branch.
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --with-stats)
+                with_stats=1
+                shift
+                ;;
+            --env-file)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                config_args+=("$1" "$2")
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    # Register EXIT temp cleanup before config loading; run_with_lock replaces the
+    # trap inside its subshell and invokes cleanup_temp_files directly.
+    restic-fleet::config::install_temp_cleanup_trap
+    # Load repo env before load_optional_libs so feature flags are set.
+    restic-fleet::config::init prune ${config_args[@]+"${config_args[@]}"} || exit 1
+
+    # Reject any unexpected positional or unrecognized flags left in BACKUP_EXTRA_ARGS.
+    restic-fleet::config::reject_extra_args || exit 1
+    # Check prerequisites up front before rotating logs, locking, or calling restic.
+    restic-fleet::common::check_prereqs --lock || exit 1
+    restic-fleet::common::rotate_logs || exit 1
+
+    restic-fleet::common::require_array REPO_ARGS_PRUNE || exit 1
+    prune_extra_args=(${REPO_ARGS_PRUNE[@]+"${REPO_ARGS_PRUNE[@]}"})
+
+    # Pass --with-post-verify so hooks.sh loads when only REPO_POST_VERIFY_CMD is set.
+    restic-fleet::common::load_optional_libs "${LIB_DIR}" --with-post-verify
+
+    # Run mqtt::init before discovery and host_name so REPO_MQTT_ENV_FILE can supply
+    # MQTT_ORIGIN_NAME and REPO_HOST_NAME.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_repo_discovery || exit 1
+    fi
+
+    host_name="$(restic-fleet::common::host_name)"
+    job_label="Restic Prune: ${RESTIC_FLEET_ENV_NAME}@${host_name}"
+    # Preflight failure publishes Skipped (when MQTT is enabled), notifies, and exits.
+    restic-fleet::common::run_preflight "${job_label}" \
+        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || exit $?
+
+    # Start with unlock disarmed so failures while publishing discovery or Running
+    # never invoke restic unlock before prune actually starts.
+    RESTIC_EXIT_CALLBACK="on_prune_exit"
+    restic-fleet::lock::run_with_lock --disarmed run_prune || run_exit=$?
+    exit "${run_exit}"
+}
+
+# Execute the locked prune lifecycle inside run_with_lock's subshell: publish HA
+# discovery/Running, run restic prune with exit-11-safe unlock arming, execute
+# optional post-verify and repository-only restic-stats, then publish Idle.
+# shellcheck disable=SC2329
+run_prune() {
+    local retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local stats_bin=""
+    local prune_exit=0 verify_exit=0 stats_exit=0 publish_exit=0
+    local -a prune_cmd=(
+        "${RESTIC_CMD[@]}" --retry-lock "${retry_lock}" prune
+        ${prune_extra_args[@]+"${prune_extra_args[@]}"}
+    )
+
+    # Mark lock ownership before MQTT publishes so on_prune_exit only publishes Failure
+    # after this subshell actually acquired flock (avoiding clobbering another run).
+    lock_acquired=1
+
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::publish -r "${HASS_REPO_CONFIG_TOPIC}" \
+            "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" || publish_exit=$?
+        if [[ "${publish_exit}" -ne 0 ]]; then
+            fail_reason="MQTT publish failed"
+            return "${publish_exit}"
+        fi
+        restic-fleet::mqtt::publish -r "${HASS_REPO_PRUNE_STATE_TOPIC}" '{"state":"Running"}' || publish_exit=$?
+        if [[ "${publish_exit}" -ne 0 ]]; then
+            fail_reason="MQTT publish failed"
+            return "${publish_exit}"
+        fi
+        mqtt_state_running=1
+    fi
+
+    # Arm unlock right before invoking restic prune (respects REPO_UNLOCK_ON_EXIT);
+    # leave unlock armed on failure so lock::on_exit cleans up stale locks (skipping exit 11).
+    restic-fleet::lock::arm_unlock
+    "${prune_cmd[@]}" || prune_exit=$?
+    if [[ "${prune_exit}" -ne 0 ]]; then
+        if ! restic-fleet::lock::is_graceful_stop "${prune_exit}"; then
+            restic-fleet::common::err "Restic prune failed (exit ${prune_exit})."
+        fi
+        return "${prune_exit}"
+    fi
+
+    # Disarm once prune succeeds so follow-up failures do not trigger restic unlock.
+    restic-fleet::lock::disarm_unlock
+
+    # Guard on _RESTIC_FLEET_HOOKS_LOADED; run_post_verify is a no-op if hooks.sh was
+    # loaded only for preflight checks and REPO_POST_VERIFY_CMD is empty.
+    if [[ -n "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
+        restic-fleet::hooks::run_post_verify || verify_exit=$?
+        if [[ "${verify_exit}" -ne 0 ]]; then
+            fail_reason="Post-upload verification failed"
+            return "${verify_exit}"
+        fi
+    fi
+
+    # Refresh repo-only stats (--env-file without --backup-conf-name).
+    if [[ "${with_stats}" -eq 1 ]]; then
+        stats_bin="${SCRIPT_DIR}/restic-stats"
+        restic-fleet::common::run_restic_stats "${stats_bin}" --env-file "${RESTIC_FLEET_ENV_FILE}" || stats_exit=$?
+        if [[ "${stats_exit}" -ne 0 ]]; then
+            fail_reason="Repository stats refresh failed"
+            return "${stats_exit}"
+        fi
+    fi
+
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::publish -r "${HASS_REPO_PRUNE_STATE_TOPIC}" '{"state":"Idle"}' || publish_exit=$?
+        if [[ "${publish_exit}" -ne 0 ]]; then
+            fail_reason="MQTT publish failed"
+            return "${publish_exit}"
+        fi
+        mqtt_state_running=0
+    fi
+    return 0
+}
+
+# Exit callback invoked by lock::on_exit inside the run_with_lock subshell.
+# Delegates MQTT state updates and notifications to common::report_job_exit
+# under the skip policy, forwarding any follow-up step fail_reason.
+# shellcheck disable=SC2329
+on_prune_exit() {
+    local exit_code="${1:-1}"
+    local signal_name="${2:-}"
+
+    restic-fleet::common::report_job_exit \
+        "${job_label}" "Repository prune" skip "${exit_code}" \
+        --signal "${signal_name}" \
+        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" \
+        --lock-acquired "${lock_acquired:-0}" \
+        --mqtt-running "${mqtt_state_running:-0}" \
+        --reason "${fail_reason:-}"
+    mqtt_state_running=0
+}
+
+main "$@"

@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Read-only Restic repository statistics and next-run telemetry collector for
+# scheduled (systemd/launchd) and manual invocations.
+#
+# Invocation:
+#   Repo-only mode:     --env-file <path>
+#   Backup-linked mode: --env-file <path> --backup-conf-name <name>
+#   Unit mode:          --config-dir <dir> --instance <conf>-<env> [--backup-conf-name <name>]
+#   Common:             -h|--help
+#
+# Libraries and environment:
+#   Required libs: common.sh, config.sh (omits lock.sh because restic runs with --no-lock).
+#   Optional libs: hooks.sh, mqtt.sh, notify.sh (loaded only when enabled by config,
+#                  without --with-post-verify) and scheduler.sh (lazy-loaded only when
+#                  RESTIC_FLEET_CONF_NAME is set).
+#   Key inputs:    REPO_RESTIC_CMD, REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS,
+#                  REPO_PREFLIGHT_*, MQTT_PREFLIGHT_*, RESTIC_FLEET_LOG_DIR.
+#
+# Lifecycle:
+#   1. Locate LIB_DIR, normalize PATH/Bash via bootstrap_platform, export fleet paths,
+#      and unset SCRIPT_DIR.
+#   2. Parse CLI flags, register temp cleanup, select config_mode (env vs stats), and
+#      load repo env (plus instance resolution in unit mode).
+#   3. Reject extra args, check prerequisites (--jq), rotate logs, load optional libs.
+#   4. Initialize MQTT, build repo discovery (and backup discovery when linked to a
+#      backup config), run preflight hooks, publish discovery and Running state.
+#   5. When RESTIC_FLEET_CONF_NAME is set, discover matching backup timers via
+#      scheduler::next_run (emitting null on macOS, missing systemctl, or no match)
+#      and publish next_start when MQTT and HASS_BACKUP_NEXT_START_TOPIC are set.
+#   6. Run restic --no-lock stats --mode raw-data --json, buffer and validate a single
+#      JSON object via jq, publish stats and Idle state, and print JSON to stdout.
+#
+# Side effects:
+#   Does not acquire a local flock lock or run restic unlock. Rotates *.log files in
+#   RESTIC_FLEET_LOG_DIR, prints the validated single-object raw-data JSON to stdout,
+#   publishes retained MQTT topics under homeassistant/device/restic-repo-*/
+#   {config,stats,stats_state} and (when linked) restic-backup-*/{config,next_start},
+#   and emits opt-in failure notifications (plus Skipped state/notify on preflight fail).
+#
+# Exit codes:
+#   0   Stats collection, JSON validation, stdout output, and enabled MQTT publishes succeeded.
+#   1   CLI, config, prerequisite, log rotation, MQTT init, or invalid/non-object JSON
+#       output from restic stats.
+#   143 Graceful stop via SIGTERM (stats_state reverts to Idle if Running was published,
+#       and a warning notification is sent).
+#   *   Exit code from preflight hook, scheduler::next_run, restic stats, or MQTT publish.
+
+# Resolve LIB_DIR from env override, in-tree checkout (../lib), or installed prefix.
+SCRIPT_PATH=""
+if ! command -v readlink >/dev/null 2>&1 ||
+    ! SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
+    [[ -z "${SCRIPT_PATH}" ]]; then
+    printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
+    exit 1
+fi
+SCRIPT_DIR="$(dirname -- "${SCRIPT_PATH}")"
+unset SCRIPT_PATH
+LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
+if [[ -z "${LIB_DIR}" || ! -f "${LIB_DIR}/common.sh" ]]; then
+    if [[ -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib"
+    elif [[ -f "${SCRIPT_DIR}/../lib/restic-fleet/common.sh" ]]; then
+        LIB_DIR="${SCRIPT_DIR}/../lib/restic-fleet"
+    else
+        printf 'ERROR: Unable to locate restic-fleet common.sh library.\n' >&2
+        exit 1
+    fi
+fi
+LIB_DIR="$(cd -P "${LIB_DIR}" 2>/dev/null && pwd -P)" || exit 1
+
+# shellcheck source=src/lib/common.sh
+source "${LIB_DIR}/common.sh"
+# Normalize PATH and re-exec under Homebrew Bash 4.1+ on macOS before resolving paths.
+restic-fleet::common::bootstrap_platform "$0" "$@"
+
+# Export resolved library directory before sourcing configs; unset SCRIPT_DIR because
+# restic-stats never invokes sibling scripts (unlike restic-backup and restic-prune).
+export RESTIC_FLEET_LIB_DIR="${LIB_DIR}"
+unset SCRIPT_DIR
+
+# shellcheck source=src/lib/config.sh
+source "${LIB_DIR}/config.sh"
+
+# Runtime state shared between main, fail_stats, and on_stats_exit.
+mqtt_state_running=0
+stats_failure_reported=0
+stats_trap_ran=0
+job_label=""
+
+# Print CLI usage text to stdout.
+usage() {
+    cat <<'EOF'
+Usage: restic-stats --env-file <path> [options]
+       restic-stats --config-dir <dir> --instance <conf>-<env> [options]
+
+Collect buffered raw-data repository statistics and optional cross-scheduler
+next-run timestamps, publishing optional Home Assistant MQTT discovery and
+telemetry payloads.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>)
+  --config-dir <dir>          Directory holding .env.restic.* and .conf.backup.*
+                              (use with --instance for systemd/launchd unit invocations)
+  --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
+  --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
+                              (omit for repository-only stats)
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Report a post-preflight failure by publishing retained Failure state (when MQTT is
+# enabled and the topic is initialized) and sending an opt-in error notification.
+# Callers are responsible for exiting with their original status code.
+fail_stats() {
+    local label="$1"
+    local message="$2"
+    stats_failure_reported=1
+    mqtt_state_running=0
+    # Ignore publish errors so Failure reporting never masks the original failure.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_REPO_STATS_STATE_TOPIC:-}" ]]; then
+        restic-fleet::mqtt::publish -r "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Failure"}' || true
+    fi
+    restic-fleet::common::notify err "${label}" "${message}"
+}
+
+# Publish a retained MQTT payload, or invoke fail_stats and exit with the publish code.
+publish_or_fail() {
+    local label="$1"
+    local topic="$2"
+    local payload="$3"
+    local error_message="$4"
+    local exit_code=0
+
+    restic-fleet::mqtt::publish -r "${topic}" "${payload}" || exit_code=$?
+    if [[ "${exit_code}" -ne 0 ]]; then
+        if restic-fleet::common::is_graceful_stop "${exit_code}"; then
+            exit "${exit_code}"
+        fi
+        fail_stats "${label}" "${error_message} (exit ${exit_code})."
+        exit "${exit_code}"
+    fi
+}
+
+# Install post-preflight INT/TERM/HUP/EXIT traps so interrupted runs clean temp files
+# and revert or report active MQTT Running state consistently.
+install_stats_exit_trap() {
+    stats_trap_ran=0
+    trap 'on_stats_exit 130 INT' INT
+    trap 'on_stats_exit 143 TERM' TERM
+    trap 'on_stats_exit 129 HUP' HUP
+    trap 'on_stats_exit "$?"' EXIT
+}
+
+# Post-preflight exit handler: delegates unreported signal or graceful-stop exits to
+# common::report_job_exit, cleans registered temp files, and exits once.
+# shellcheck disable=SC2329
+on_stats_exit() {
+    local exit_code="${1:-$?}"
+    local signal_name="${2:-}"
+    if [[ ! "${exit_code}" =~ ^[0-9]+$ ]]; then
+        exit_code=1
+    fi
+
+    if [[ "${stats_trap_ran:-0}" -eq 1 ]]; then
+        return 0
+    fi
+    stats_trap_ran=1
+
+    set +e
+    trap - EXIT
+    trap ':' INT TERM HUP
+
+    if [[ "${exit_code}" -ne 0 && "${stats_failure_reported:-0}" -eq 0 ]]; then
+        restic-fleet::common::report_job_exit \
+            "${job_label}" "Repository stats" fail "${exit_code}" \
+            --signal "${signal_name}" \
+            --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" \
+            --lock-acquired "${mqtt_state_running:-0}" \
+            --mqtt-running "${mqtt_state_running:-0}" || true
+        mqtt_state_running=0
+    fi
+
+    restic-fleet::config::cleanup_temp_files || true
+    exit "${exit_code}"
+}
+
+# Parse CLI flags, load config and optional integrations, run preflight, optionally
+# publish next scheduled run, then collect, validate, publish, and print raw-data stats.
+main() {
+    local -a config_args=()
+    local has_conf_hint=0
+    local config_mode="env"
+    local host_name=""
+    local instance_name="" next_run=""
+    local stats_stdout="" stats_json=""
+    local scheduler_exit=0 stats_exit=0
+
+    # Split known --flag=value options so both spellings share a single branch.
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --config-dir | --instance | --backup-conf-name)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                has_conf_hint=1
+                config_args+=("$1" "$2")
+                shift 2
+                ;;
+            --env-file)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                config_args+=("$1" "$2")
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    restic-fleet::config::install_temp_cleanup_trap
+    # Switch from repo-only "env" mode to "stats" mode only when backup/unit flags
+    # were supplied.
+    if [[ "${has_conf_hint}" -eq 1 ]]; then
+        config_mode="stats"
+    fi
+    # Load repo env before load_optional_libs so feature flags are set.
+    restic-fleet::config::init "${config_mode}" ${config_args[@]+"${config_args[@]}"} || exit 1
+
+    # Reject any unexpected positional or unrecognized flags left in BACKUP_EXTRA_ARGS.
+    restic-fleet::config::reject_extra_args || exit 1
+    # Check prerequisites up front before rotating logs or calling restic.
+    # Pass --jq unconditionally because stats JSON is always validated locally; omit
+    # --lock because restic runs with --no-lock.
+    restic-fleet::common::check_prereqs --jq || exit 1
+    restic-fleet::common::rotate_logs || exit 1
+
+    # Omit --with-post-verify because restic-stats never runs REPO_POST_VERIFY_CMD.
+    restic-fleet::common::load_optional_libs "${LIB_DIR}"
+
+    # Run mqtt::init before discovery and host_name so REPO_MQTT_ENV_FILE can supply
+    # MQTT_ORIGIN_NAME and REPO_HOST_NAME. Build backup discovery (which defines
+    # HASS_BACKUP_NEXT_START_TOPIC) only when linked to a backup configuration.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_repo_discovery || exit 1
+        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+            restic-fleet::mqtt::build_backup_discovery || exit 1
+        fi
+    fi
+
+    host_name="$(restic-fleet::common::host_name)"
+    if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+        job_label="Restic Stats: ${RESTIC_FLEET_CONF_NAME}/${RESTIC_FLEET_ENV_NAME}@${host_name}"
+    else
+        job_label="Restic Stats: ${RESTIC_FLEET_ENV_NAME}@${host_name}"
+    fi
+
+    # Preflight failure publishes Skipped (when MQTT is enabled), notifies, and exits.
+    restic-fleet::common::run_preflight "${job_label}" \
+        --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" || exit $?
+
+    install_stats_exit_trap
+
+    # Publish discovery payloads and Running state before slower scheduler/restic work.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        publish_or_fail "${job_label}" "${HASS_REPO_CONFIG_TOPIC}" \
+            "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" "Failed to publish repository discovery payload"
+        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+            publish_or_fail "${job_label}" "${HASS_BACKUP_CONFIG_TOPIC}" \
+                "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" "Failed to publish backup discovery payload"
+        fi
+        publish_or_fail "${job_label}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Running"}' \
+            "Failed to publish repository stats Running state to MQTT"
+        mqtt_state_running=1
+    fi
+
+    # Discover matching backup timers only when linked to a backup config;
+    # repo-only runs skip the scheduler entirely.
+    if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+        # shellcheck source=src/lib/scheduler.sh
+        source "${LIB_DIR}/scheduler.sh"
+
+        instance_name="${RESTIC_FLEET_CONF_NAME}-${RESTIC_FLEET_ENV_NAME}"
+        next_run="$(
+            restic-fleet::scheduler::next_run "${instance_name}"
+        )" || scheduler_exit=$?
+        if [[ "${scheduler_exit}" -ne 0 ]]; then
+            if restic-fleet::common::is_graceful_stop "${scheduler_exit}"; then
+                exit "${scheduler_exit}"
+            fi
+            restic-fleet::common::err \
+                "Failed to query next scheduled run for '${instance_name}' (exit ${scheduler_exit})."
+            fail_stats "${job_label}" \
+                "Failed to query next scheduled run for ${instance_name} (exit ${scheduler_exit})."
+            exit "${scheduler_exit}"
+        fi
+
+        # Empty next_run (macOS launchd, missing systemctl, or no scheduled timer)
+        # becomes literal JSON null to clear stale timestamps.
+        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_BACKUP_NEXT_START_TOPIC:-}" ]]; then
+            publish_or_fail "${job_label}" "${HASS_BACKUP_NEXT_START_TOPIC}" "${next_run:-null}" \
+                "Failed to publish next backup start to MQTT"
+        fi
+    fi
+
+    # Buffer restic JSON output in memory so partial or malformed output is never
+    # published to MQTT; --no-lock keeps stats read-only and avoids lock contention.
+    stats_stdout="$("${RESTIC_CMD[@]}" --no-lock stats --mode raw-data --json)" || stats_exit=$?
+    if [[ "${stats_exit}" -ne 0 ]]; then
+        if restic-fleet::common::is_graceful_stop "${stats_exit}"; then
+            exit "${stats_exit}"
+        fi
+        restic-fleet::common::err "Restic stats failed (exit ${stats_exit})."
+        fail_stats "${job_label}" "Repository stats failed (exit ${stats_exit})."
+        exit "${stats_exit}"
+    fi
+
+    # Require exactly one JSON object (rejecting empty output, arrays, or extra records).
+    if ! stats_json="$(
+        jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else empty end' \
+            <<<"${stats_stdout}" 2>/dev/null
+    )" || [[ -z "${stats_json}" ]]; then
+        restic-fleet::common::err "Restic stats did not emit a valid JSON object."
+        fail_stats "${job_label}" "Repository stats returned invalid JSON."
+        exit 1
+    fi
+
+    # Publish the validated stats payload before flipping stats_state back to Idle.
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        publish_or_fail "${job_label}" "${HASS_REPO_STATS_TOPIC}" "${stats_json}" \
+            "Failed to publish repository stats to MQTT"
+        publish_or_fail "${job_label}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Idle"}' \
+            "Failed to publish repository stats Idle state to MQTT"
+        mqtt_state_running=0
+    fi
+
+    # Emit the validated compact JSON object to stdout even when MQTT is disabled.
+    printf '%s\n' "${stats_json}"
+    exit 0
+}
+
+main "$@"
