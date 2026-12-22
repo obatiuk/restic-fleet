@@ -1,0 +1,17 @@
+# Managed by restic-fleet manage-units.sh (source: restic-stats@.service.tmpl). Do not edit directly.
+# Empty optional lines are omitted; runs after restic-backup@%i.service when enabled.
+[Unit]
+Description=Restic repository statistics (%i)
+__UNIT_AFTER__
+__UNIT_EXTRA__
+
+[Service]
+Type=oneshot
+__SERVICE_WORKING_DIR__
+__SERVICE_ENVIRONMENT__
+__SERVICE_TIMEOUT__
+ExecStart=__EXEC_PREFIX____BIN_DIR__/restic-stats --config-dir __CONFIG_DIR__ --instance %i
+__SERVICE_EXTRA__
+
+[Install]
+WantedBy=__STATS_WANTED_BY__

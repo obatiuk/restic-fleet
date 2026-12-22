@@ -1,0 +1,16 @@
+# Managed by restic-fleet manage-units.sh (source: restic-check@.service.tmpl). Do not edit directly.
+# Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
+[Unit]
+Description=Restic repository integrity check (%i)
+__UNIT_AFTER__
+__UNIT_EXTRA__
+
+[Service]
+Type=oneshot
+__SERVICE_WORKING_DIR__
+__SERVICE_ENVIRONMENT__
+__SERVICE_TIMEOUT__
+__SERVICE_EXEC_START_PRE__
+ExecStart=__EXEC_PREFIX____BIN_DIR__/restic-check --env-file __ENV_FILE____EXEC_EXTRA_ARGS__
+__SERVICE_EXTRA__
+__INSTALL_SECTION__
