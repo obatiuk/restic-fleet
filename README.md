@@ -100,9 +100,9 @@ Here is what each file is for in plain English:
 Those filename suffixes also save you from typing full file paths inside your schedule:
 
 ```text
-.conf.backup.home     ──→ backup short name: home     ┐
-                                                      ├──→ --instance home-primary
-.env.restic.primary   ──→ repo short name:   primary  ┘
+.conf.backup.home     ──► backup short name: home     ┐
+                                                      ├──► --instance home-primary
+.env.restic.primary   ──► repo short name:   primary  ┘
 ```
 
 Maintenance jobs work on one repository at a time, so they only ask for `--env primary`. Backup jobs pair a backup set

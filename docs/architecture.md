@@ -15,20 +15,20 @@ utilities.
 ```text
   .conf.restic-fleet (SCHED_*, SYSTEMD_*, LAUNCHD_*, restic-fleet::job::*)
           │
-          └─→ scripts/manage-units.sh ──→ scripts/units/{dsl,systemd,launchd}.sh
+          └─► scripts/manage-units.sh ──► scripts/units/{dsl,systemd,launchd}.sh
                     │                     + scripts/render-template.awk + scripts/templates/*
-                    └─→ OS Scheduler (systemd-system | systemd-user | systemd-219 | launchd-* | DSM 6 cron)
+                    └─► OS Scheduler (systemd-system | systemd-user | systemd-219 | launchd-* | DSM 6 cron)
                               │   injects RESTIC_CACHE_DIR, XDG_CACHE_HOME, RESTIC_FLEET_LOG_*,
                               │           RESTIC_FLEET_BIN_PATH, RESTIC_FLEET_COPY_FROM_ENV_FILE, PATH
-                              └─→ src/bin/restic-{backup,check,prune,copy,stats}
-                                    ├── Always loaded ──→ src/lib/common.sh ←── src/lib/config.sh
+                              └─► src/bin/restic-{backup,check,prune,copy,stats}
+                                    ├── Always loaded ──► src/lib/common.sh ◄── src/lib/config.sh
                                     │                     src/lib/lock.sh (except --no-lock restic-stats)
-                                    ├── User-sourced ───→ .env.restic.<env> (RESTIC_*, RCLONE_*, REPO_*)
+                                    ├── User-sourced ───► .env.restic.<env> (RESTIC_*, RCLONE_*, REPO_*)
                                     │                     .conf.backup.<conf> (BACKUP_*, src/lib/backup-helpers.sh)
-                                    └── Lazy-loaded ────→ src/lib/hooks.sh ──────→ nm-online / mosquitto_sub / bash -c
-                                        (opt-in only)     src/lib/mqtt.sh ───────→ mosquitto_pub / mosquitto_sub / jq
-                                                          src/lib/notify.sh ─────→ notify-send / synology / mqtt / exec
-                                                          src/lib/scheduler.sh ──→ systemctl [--user] list-timers
+                                    └── Lazy-loaded ────► src/lib/hooks.sh ──────► nm-online / mosquitto_sub / bash -c
+                                        (opt-in only)     src/lib/mqtt.sh ───────► mosquitto_pub / mosquitto_sub / jq
+                                                          src/lib/notify.sh ─────► notify-send / synology / mqtt / exec
+                                                          src/lib/scheduler.sh ──► systemctl [--user] list-timers
 ```
 
 | Module                                   | Role & Lazy-Load Trigger                                                                        |
@@ -56,18 +56,18 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 `RESTIC_CACHE_DIR`):
 
 ```text
-  Stage 1: Scheduler Unit Env  ──→  RESTIC_CACHE_DIR, XDG_CACHE_HOME, PATH (upstream)
+  Stage 1: Scheduler Unit Env  ──►  RESTIC_CACHE_DIR, XDG_CACHE_HOME, PATH (upstream)
           │                         RESTIC_FLEET_LOG_*, RESTIC_FLEET_BIN_PATH, RESTIC_FLEET_COPY_FROM_ENV_FILE
-          ├─→ Stage 2: .env.restic.<env>        sourced with `set -a`, then `export -n MQTT_PASSWORD`
+          ├─► Stage 2: .env.restic.<env>        sourced with `set -a`, then `export -n MQTT_PASSWORD`
           │                                     Exports RESTIC_*, RCLONE_*, AWS_*, B2_* + REPO_* scalars
           │                                     Keeps REPO_ARGS_{CHECK,PRUNE,COPY} as Bash indexed arrays
-          ├─→ Stage 3: REPO_MQTT_ENV_FILE       sourced once via `mqtt::load_env` (`set -a` + `export -n`)
+          ├─► Stage 3: REPO_MQTT_ENV_FILE       sourced once via `mqtt::load_env` (`set -a` + `export -n`)
           │            (.env.mqtt)              Populates MQTT_{HOST,PORT,USERNAME,PASSWORD,CAFILE,CLIENT_ID,INSECURE,
           │                                     ORIGIN_NAME} + MQTT_PREFLIGHT_{TOPIC,CMD,TIMEOUT}
-          ├─→ Stage 4: .conf.backup.<conf>      sourced WITHOUT `set -a` (`restic-backup` only)
+          ├─► Stage 4: .conf.backup.<conf>      sourced WITHOUT `set -a` (`restic-backup` only)
           │                                     Keeps BACKUP_ARGS_{BACKUP,COMPARE,FORGET,STATS}, BACKUP_PRUNE_MODE,
           │                                     BACKUP_EXTRA_TAGS, BACKUP_TAG_OS_*, and local helpers unexported
-          └─→ Stage 5: --from-env-file          evaluated in an isolated child subshell (`restic-copy` only)
+          └─► Stage 5: --from-env-file          evaluated in an isolated child subshell (`restic-copy` only)
                        (.env.restic.<from>)     Emits NUL-delimited RESTIC_* fields mapped to RESTIC_FROM_* in parent
 ```
 
@@ -84,14 +84,14 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 
 ```text
   bootstrap_platform (PATH + macOS Bash 4.1+ re-exec)
-    └─→ config::install_temp_cleanup_trap ──→ config::init (assert_decrypted + check_file_perms + source)
-          └─→ common::check_prereqs ──→ common::rotate_logs (gzip copytruncate) ──→ common::load_optional_libs
-                └─→ mqtt::init + mqtt::build_{repo,backup}_discovery (when REPO_MQTT_ENABLED=true)
-                      └─→ common::run_preflight (nm-online ──→ preflight_mqtt ──→ preflight_cmd)
-                            ├── non-zero ──→ publish retained {"state":"Skipped"} on repo state topic, notify, exit
-                            └─→ lock::run_with_lock --disarmed (defers parent INT/TERM/HUP; acquires flock FD)
+    └─► config::install_temp_cleanup_trap ──► config::init (assert_decrypted + check_file_perms + source)
+          └─► common::check_prereqs ──► common::rotate_logs (gzip copytruncate) ──► common::load_optional_libs
+                └─► mqtt::init + mqtt::build_{repo,backup}_discovery (when REPO_MQTT_ENABLED=true)
+                      └─► common::run_preflight (nm-online ──► preflight_mqtt ──► preflight_cmd)
+                            ├── non-zero ──► publish retained {"state":"Skipped"} on repo state topic, notify, exit
+                            └─► lock::run_with_lock --disarmed (defers parent INT/TERM/HUP; acquires flock FD)
                                   ├── publish discovery + retained {"state":"Running"}
-                                  ├── lock::arm_unlock ──→ mutating restic (--retry-lock) ──→ lock::disarm_unlock
+                                  ├── lock::arm_unlock ──► mutating restic (--retry-lock) ──► lock::disarm_unlock
                                   ├── stream-filter / buffer JSON + follow-up steps (diff, forget, verify, stats)
                                   ├── publish stats + retained {"state":"Idle"} (or {"state":"Partial"} on exit 3)
                                   └── lock::on_exit trap: bounded `restic unlock`, report_job_exit, temp/flock cleanup
@@ -154,13 +154,13 @@ would inherit as `SIG_IGN`) while the locked subshell runs `lock::on_exit` once:
 ## 5. Cross-Platform Scheduler Unit Pipeline
 
 ```text
-  .conf.restic-fleet ──→ dsl::reset + source (records <file>:<line> per restic-fleet::job::*)
-    └─→ <backend>::apply_defaults + validate_jobs (dialect guards, cache paths, cross-schedule instance parity)
-          └─→ <backend>::render into mktemp stage via scripts/render-template.awk (-v omit_empty_lines=1)
-                ├── systemd-* ──→ restic-<type>@.service + restic-<type>-<sched>@.timer + minimal *.d/ drop-ins
-                ├── launchd-* ──→ concrete <label>.plist per job (StartCalendarInterval + EnvironmentVariables XML)
-                └─→ <backend>::validate_staged (systemd-219 scan + systemd-analyze verify | plutil -lint / xmllint)
-                      └─→ cmp -s diff-install (0644) + prune .restic-fleet.manifest orphans + restorecon / reload
+  .conf.restic-fleet ──► dsl::reset + source (records <file>:<line> per restic-fleet::job::*)
+    └─► <backend>::apply_defaults + validate_jobs (dialect guards, cache paths, cross-schedule instance parity)
+          └─► <backend>::render into mktemp stage via scripts/render-template.awk (-v omit_empty_lines=1)
+                ├── systemd-* ──► restic-<type>@.service + restic-<type>-<sched>@.timer + minimal *.d/ drop-ins
+                ├── launchd-* ──► concrete <label>.plist per job (StartCalendarInterval + EnvironmentVariables XML)
+                └─► <backend>::validate_staged (systemd-219 scan + systemd-analyze verify | plutil -lint / xmllint)
+                      └─► cmp -s diff-install (0644) + prune .restic-fleet.manifest orphans + restorecon / reload
 ```
 
 | Dialect          | Target OS & Manager               | Key Dialect Adaptations                                                                  |
@@ -184,7 +184,7 @@ single-message device discovery payloads under `homeassistant/device/`:
     ├── .../state                             restic-check summary JSON + UTC `last_checked`
     └── .../{check_state,stats_state,prune_state}   Running | Idle | Failure | Skipped
 
-  Restic Backup: <conf>/<env>@<host>  (device id: restic-backup-<host>-<conf>-<env>, via_device ──→ restic-repo-<env>)
+  Restic Backup: <conf>/<env>@<host>  (device id: restic-backup-<host>-<conf>-<env>, via_device ──► restic-repo-<env>)
     ├── .../config                            retained discovery payload (host-scoped to prevent fleet collisions)
     ├── .../state                             Running | Idle | Failure | Partial
     ├── .../stats                             11-field merged backup summary + latest snapshot stats JSON

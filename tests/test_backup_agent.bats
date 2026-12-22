@@ -94,6 +94,13 @@ _run_in_new_pgroup() {
     if command -v setsid >/dev/null 2>&1 &&
         env --default-signal=HUP --default-signal=INT --default-signal=TERM true 2>/dev/null; then
         exec setsid env --default-signal=HUP --default-signal=INT --default-signal=TERM "$@"
+    elif command -v perl >/dev/null 2>&1; then
+        # macOS lacks setsid(1) and GNU env --default-signal; reset signals and start a session.
+        exec perl -MPOSIX=setsid -e '
+            $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "DEFAULT";
+            if (setsid() < 0 && getpgrp(0) != $$) { die "setsid: $!\n"; }
+            exec { $ARGV[0] } @ARGV or die "exec: $!\n";
+        ' -- "$@"
     else
         exec "$@"
     fi
