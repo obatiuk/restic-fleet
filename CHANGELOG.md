@@ -1,5 +1,7 @@
 # Changelog
 
+Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
+
 ## dev
 
 - Initialize the public MIT repository layout with Make install and verification targets, portable template rendering,

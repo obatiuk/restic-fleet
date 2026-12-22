@@ -285,6 +285,8 @@ BEGIN {
     cu_len = length(cu_lower)
     gh_prefix = "https://github.com/"
     gh_len = length(gh_prefix)
+    shields_gh_prefix = "https://img.shields.io/github/v/tag/"
+    shields_gh_len = length(shields_gh_prefix)
     found = 0
 }
 
@@ -328,6 +330,18 @@ function is_license_copyright(path, low, user) {
         return 0
     }
     return (substr(low, RLENGTH + 1) == user)
+}
+
+function is_exempt_gh_url(low, abs_pos, cu_len, next_ch, prefix, prefix_len,    before_p, repo_ch) {
+    if (abs_pos <= prefix_len || next_ch != "/") {
+        return 0
+    }
+    if (substr(low, abs_pos - prefix_len, prefix_len) != prefix) {
+        return 0
+    }
+    before_p = (abs_pos - prefix_len > 1 ? substr(low, abs_pos - prefix_len - 1, 1) : "")
+    repo_ch = substr(low, abs_pos + cu_len + 1, 1)
+    return (before_p != "/" && before_p !~ /[a-z0-9._-]/ && repo_ch ~ /^[a-z0-9._-]$/)
 }
 
 function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_ch, tok, len) {
@@ -418,7 +432,7 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
     scan_token(line, "[A]KIA[0-9A-Z]+", 20, 20, "[A-Z0-9]", "AWS access key ID pattern")
     scan_token(line, "[x]ox[baprs]-[A-Za-z0-9-]+", 15, 0, "[A-Za-z0-9]", "Slack token pattern")
 
-    # 7. Active non-generic OS username (exempt public GitHub HTTPS repo links and root LICENSE copyright)
+    # 7. Active non-generic OS username (exempt public GitHub HTTPS links, Shields.io tag badges, and root LICENSE)
     if (cu_len > 0 && !is_license_copyright(fmt_path(FILENAME), low, cu_lower)) {
         pos_rest = low
         cu_offset = 0
@@ -427,14 +441,8 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
             prev_ch = (abs_pos > 1 ? substr(low, abs_pos - 1, 1) : "")
             next_ch = substr(low, abs_pos + cu_len, 1)
             if (prev_ch !~ /[a-z0-9]/ && next_ch !~ /[a-z0-9]/) {
-                is_gh_repo = 0
-                if (abs_pos > gh_len && substr(low, abs_pos - gh_len, gh_len) == gh_prefix && next_ch == "/") {
-                    before_gh = (abs_pos - gh_len > 1 ? substr(low, abs_pos - gh_len - 1, 1) : "")
-                    repo_ch = substr(low, abs_pos + cu_len + 1, 1)
-                    if (before_gh != "/" && before_gh !~ /[a-z0-9._-]/ && repo_ch ~ /^[a-z0-9._-]$/) {
-                        is_gh_repo = 1
-                    }
-                }
+                is_gh_repo = (is_exempt_gh_url(low, abs_pos, cu_len, next_ch, gh_prefix, gh_len) ||
+                    is_exempt_gh_url(low, abs_pos, cu_len, next_ch, shields_gh_prefix, shields_gh_len))
                 if (!is_gh_repo) {
                     report("current-user", "active OS username detected")
                     break

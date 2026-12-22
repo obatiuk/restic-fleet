@@ -1,6 +1,7 @@
 # restic-fleet
 
-[![CI](https://github.com/obatiuk/restic-fleet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/obatiuk/restic-fleet/actions/workflows/ci.yml)
+[![CI](https://github.com/obatiuk/restic-fleet/actions/workflows/release.yml/badge.svg)](https://github.com/obatiuk/restic-fleet/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/tag/obatiuk/restic-fleet?label=release)](https://github.com/obatiuk/restic-fleet/releases)
 [![Bash 4.1+](https://img.shields.io/badge/bash-4.1%2B-blue.svg)](https://www.gnu.org/software/bash/)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Synology%20DSM%20%7C%20macOS-lightgrey.svg)](#supported-platforms-and-prerequisites)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)

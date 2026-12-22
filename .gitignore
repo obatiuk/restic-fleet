@@ -17,3 +17,7 @@
 .restic-fleet.manifest
 *.iml
 /.idea
+
+# Local notes and assistant ignore rules
+NOTES.md
+.geminiignore

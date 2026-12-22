@@ -147,6 +147,35 @@ EOF
     assert_stderr --partial "current-user"
 }
 
+@test "check-pii: Verify Shields.io GitHub tag badge URLs pass current-user check while mixed and invalid forms fail" {
+    local _badge_ok="${BATS_TEST_TMPDIR}/current_user_shields_ok.md"
+    cat >"${_badge_ok}" <<'EOF'
+[![Release](https://img.shields.io/github/v/tag/jdoe_dev/restic-fleet?label=release)](https://github.com/jdoe_dev/restic-fleet/releases)
+https://img.shields.io/github/v/tag/jdoe_dev/demo-repo
+EOF
+    run --separate-stderr env PII_CURRENT_USER="jdoe_dev" "${SCANNER}" --no-default-denylist "${_badge_ok}"
+    assert_success
+
+    local _name _fmt _file
+    local -a _cases=(
+        "current_user_shields_mixed.txt:https://img.shields.io/github/v/tag/jdoe_dev/restic-fleet?label=release owner=jdoe_dev"
+        "current_user_shields_repo_name.txt:https://img.shields.io/github/v/tag/other/jdoe_dev"
+        "current_user_shields_no_repo.txt:https://img.shields.io/github/v/tag/jdoe_dev/"
+        "current_user_shields_http.txt:http://img.shields.io/github/v/tag/jdoe_dev/restic-fleet"
+        "current_user_shields_query.txt:https://img.shields.io/github/v/tag/jdoe_dev/restic-fleet?label=jdoe_dev"
+    )
+    local _entry
+    for _entry in "${_cases[@]}"; do
+        _name="${_entry%%:*}"
+        _fmt="${_entry#*:}"
+        _file="${BATS_TEST_TMPDIR}/${_name}"
+        printf '%s\n' "${_fmt}" >"${_file}"
+        run --separate-stderr env PII_CURRENT_USER="jdoe_dev" "${SCANNER}" --no-default-denylist "${_file}"
+        assert_failure
+        assert_stderr --partial "current-user"
+    done
+}
+
 @test "check-pii: Verify root LICENSE copyright lines pass current-user check while other lines and paths fail" {
     local _work="${BATS_TEST_TMPDIR}/license_current_user"
     mkdir -p "${_work}/sub"
