@@ -1,0 +1,55 @@
+# shellcheck shell=bash disable=SC2034
+# Backup specification for /srv on Synology DSM with optional live DSM (.dss) config export.
+# Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
+# using `--instance srv-<env>`.
+
+# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
+# shellcheck source=src/lib/backup-helpers.sh
+source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
+
+# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# to a weekly `restic-prune` schedule when multiple machines share a repository.
+BACKUP_PRUNE_MODE="forget"
+
+_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
+
+# Start with /srv as the primary target; we append the temporary `.dss` export below if available.
+# Keeping both arrays non-empty also stays safe under `set -u` on older Bash versions.
+_backup_targets=(/srv)
+_preview_args=(/srv "${_exclude_file}")
+
+# 1. Detect Synology DSM version (for example `dsm` and `dsm:7.3`) for automatic snapshot tagging.
+restic-fleet::backup::detect_os_tags
+
+# Optional: export a fresh Synology DSM system configuration archive (.dss) into a private 0700 staging dir.
+# Keeping a stable directory under /run (when run as root) avoids /tmp exposure and keeps snapshot paths stable.
+if command -v synoconfbkp >/dev/null 2>&1; then
+    _host_name="$(restic-fleet::common::host_name)"
+    _dsm_ver="$(awk -F= '$1 == "productversion" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' /etc/VERSION)"
+    _dsm_build="$(awk -F= '$1 == "buildnumber" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' /etc/VERSION)"
+    _dsm_ver="${_dsm_ver:-unknown}"
+    _dsm_build="${_dsm_build:-unknown}"
+
+    restic-fleet::backup::create_stage_dir dsm-confbkp || {
+        unset _exclude_file _backup_targets _preview_args _host_name _dsm_ver _dsm_build
+        return 1
+    }
+
+    _dss_export="${BACKUP_STAGE_DIR}/${_host_name}-${BACKUP_TAG_OS_NAME}-${_dsm_ver}-${_dsm_build}-confbkp.dss"
+    rm -f -- "${_dss_export}"
+    synoconfbkp export --filepath="${_dss_export}"
+
+    _backup_targets+=("${_dss_export}")
+    _preview_args+=("${_dss_export}")
+fi
+
+# 2. Print a readable `[+]` included / `[-]` excluded preview of /srv plus any exported `.dss` file.
+restic-fleet::backup::preview "${_preview_args[@]}"
+
+# 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `srv`.
+restic-fleet::backup::build_standard_args \
+    --conf-name srv \
+    --exclude-file "${_exclude_file}" \
+    "${_backup_targets[@]}"
+
+unset _exclude_file _backup_targets _preview_args _host_name _dsm_ver _dsm_build _dss_export

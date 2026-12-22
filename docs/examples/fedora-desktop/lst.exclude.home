@@ -1,0 +1,8 @@
+# Exclude patterns for $HOME backups (src/lib/backup-helpers.sh expands $HOME and $XDG_* variables)
+$XDG_CACHE_HOME
+$HOME/.local/share/Trash
+$HOME/Downloads
+node_modules
+.venv
+__pycache__
+*.tmp

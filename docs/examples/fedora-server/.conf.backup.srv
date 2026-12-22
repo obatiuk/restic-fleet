@@ -1,0 +1,31 @@
+# shellcheck shell=bash disable=SC2034
+# Backup specification for /srv on a Fedora server.
+# Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
+# using `--instance srv-<env>`.
+
+# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
+# shellcheck source=src/lib/backup-helpers.sh
+source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
+
+# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# to a weekly `restic-prune` schedule when multiple machines share a repository.
+BACKUP_PRUNE_MODE="forget"
+
+# Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.
+_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
+
+# 1. Detect the host OS (for example `fedora` and `fedora:42`) for automatic snapshot tagging.
+restic-fleet::backup::detect_os_tags
+
+# 2. Print a readable `[+]` included / `[-]` excluded preview of top-level entries under /srv.
+restic-fleet::backup::preview /srv "${_exclude_file}"
+
+# 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `srv`.
+restic-fleet::backup::build_standard_args \
+    --conf-name srv \
+    --exclude-file "${_exclude_file}" \
+    /srv
+# Optional: append extra backup flags directly to the array after build_standard_args:
+# BACKUP_ARGS_BACKUP+=(--one-file-system)
+
+unset _exclude_file

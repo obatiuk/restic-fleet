@@ -1,0 +1,6 @@
+# Exclude patterns for /srv backups (used with --iexclude-file)
+/srv/data/*/cache
+/srv/data/*/tmp
+*.tmp
+*.sock
+*.pid

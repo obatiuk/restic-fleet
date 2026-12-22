@@ -1,0 +1,9 @@
+# Exclude patterns for Synology DSM /srv backups
+@eaDir
+# Use [#] so restic and restic-fleet::backup::preview do not drop #recycle as a comment line
+[#]recycle
+.DS_Store
+/srv/data/*/cache
+/srv/data/*/tmp
+*.tmp
+*.sock

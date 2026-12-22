@@ -1,0 +1,76 @@
+# shellcheck shell=bash disable=SC2034
+# Live PostgreSQL backup specification for a running local machine with zero database downtime.
+#
+# Why dump instead of copying files:
+#   Never back up raw PostgreSQL data directories like /var/lib/postgresql while the server is running,
+#   because copying live files in place can produce a corrupted, unrecoverable cluster.
+#
+# How to use this file:
+#   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres and schedule it with `--instance postgres-<env>`.
+#   For containerized PostgreSQL under Podman or Docker, see docs/examples/recipes/.conf.backup.postgres-podman.
+
+# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
+# shellcheck source=src/lib/backup-helpers.sh
+source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
+
+# ==============================================================================
+# Option A: Stream directly into Restic with zero local staging disk (Restic 0.17+)
+# ==============================================================================
+# Uncomment this block and remove Option B below if you run Restic 0.17 or newer.
+# Plain uncompressed SQL lets Restic deduplicate unchanged blocks across snapshots.
+# See https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin
+#
+# _host_name="$(restic-fleet::common::host_name)"
+# restic-fleet::backup::detect_os_tags
+# restic-fleet::backup::build_standard_args --conf-name postgres
+# BACKUP_ARGS_BACKUP+=(
+#     --stdin-filename "postgres-${_host_name}-all.sql"
+#     --stdin-from-command
+#     --
+#     sudo -u postgres pg_dumpall --clean --if-exists
+# )
+# unset _host_name
+
+# ==============================================================================
+# Option B: Stage SQL dumps in a stable private folder (works on any Restic version)
+# ==============================================================================
+# Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
+_host_name="$(restic-fleet::common::host_name)"
+restic-fleet::backup::create_stage_dir postgres || {
+    unset _host_name
+    return 1
+}
+
+# Dump the entire PostgreSQL cluster as plain SQL so Restic can deduplicate across snapshots.
+# `--clean --if-exists` includes DROP statements for cleaner restores.
+# The `{ ...; }` grouping makes it explicit that the current user (owner of the 0700 staging folder)
+# writes the output file, while `sudo -u postgres` only runs `pg_dumpall`.
+{
+    sudo -u postgres pg_dumpall --clean --if-exists
+} >"${BACKUP_STAGE_DIR}/postgres-${_host_name}-all.sql"
+
+# Alternative: dump cluster roles once and each database into its own SQL file so you can restore
+# a single database without touching the rest of the cluster:
+# {
+#     sudo -u postgres pg_dumpall --globals-only
+# } >"${BACKUP_STAGE_DIR}/globals.sql"
+#
+# for _db in appdb analytics; do
+#     {
+#         sudo -u postgres pg_dump --format=plain --no-owner --clean --if-exists -- "${_db}"
+#     } >"${BACKUP_STAGE_DIR}/${_db}.sql"
+# done
+
+# Tag snapshots with this host's operating system name and version.
+restic-fleet::backup::detect_os_tags
+
+# Print a summary of the staged SQL files before uploading.
+# Passing `-` tells preview that no exclude file is used.
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+
+# Populate standard backup, compare, prune, and snapshot-stats argument arrays for this `postgres` backup set.
+restic-fleet::backup::build_standard_args \
+    --conf-name postgres \
+    "${BACKUP_STAGE_DIR}"
+
+unset _host_name

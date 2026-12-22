@@ -1,0 +1,80 @@
+# shellcheck shell=bash disable=SC2034
+# Example Fedora Server schedule manifest (`systemd-system` dialect).
+# Preview rendered unit files safely into /tmp without touching /etc/systemd/system:
+#   ./scripts/manage-units.sh render \
+#       --config docs/examples/fedora-server/.conf.restic-fleet \
+#       --workdir docs/examples/fedora-server \
+#       --prefix /usr/local \
+#       --output-dir /tmp/rendered-fedora-server
+
+# --- 1. Scheduler backend and config folder ---
+
+# Install system-wide timers and services under /etc/systemd/system.
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+
+# --- 2. Concurrency, safety guards, and timeouts ---
+
+# Serialize overlapping backup jobs on this server using a shared flock file.
+SCHED_FLOCK_FILE="/run/restic-fleet.flock"
+
+# Add up to 60 seconds of random startup jitter to avoid exact-second thundering herds.
+SYSTEMD_RANDOMIZED_DELAY="60s"
+
+# Abort hung network or storage runs cleanly after 4 hours.
+SYSTEMD_TIMEOUT="4h"
+
+# Refuse to start if /srv is not mounted so backups never record an empty mount point.
+SYSTEMD_UNIT_EXTRA="RequiresMountsFor=/srv"
+
+# Opt-in service hardening and low-priority CPU / disk I/O preset (disabled by default).
+# Warnings:
+# - Omit NoNewPrivileges=yes if REPO_RESTIC_CMD or a hook runs sudo, or if restic uses setcap capabilities.
+# - Avoid ProtectHome= unless /home and /root are excluded and SCHED_CACHE_DIR moves the cache off /root/.cache.
+# SYSTEMD_SERVICE_EXTRA="PrivateTmp=yes
+# ProtectSystem=full
+# NoNewPrivileges=yes
+# Nice=10
+# IOSchedulingClass=idle"
+
+# Opt-in per-user, per-instance cache isolation (disabled by default).
+# SCHED_CACHE_DIR="/var/cache/restic-fleet"
+# SCHED_CACHE_ISOLATION="user-env"
+# SCHED_XDG_CACHE_HOME="/var/cache/restic-fleet/xdg"
+
+# Automatically refresh repository statistics right after each backup completes.
+SCHED_STATS_ENABLED="true"
+
+# --- 3. Scheduled jobs ---
+
+# Daily backups of `.conf.backup.srv` to both local NAS and cloud repositories.
+# Default forget-only retention keeps daily runs fast; weekly `prune` jobs below reclaim disk space.
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance srv-primary-infra \
+    --calendar '*-*-* 02:30:00'
+
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance srv-cloud-infra \
+    --calendar '*-*-* 02:30:00'
+
+# Weekly repository space reclamation (`prune`) followed immediately by a stats refresh.
+restic-fleet::job::prune \
+    --schedule weekly \
+    --env primary-infra \
+    --calendar 'Sun *-*-* 05:15:00' \
+    --with-stats
+
+restic-fleet::job::prune \
+    --schedule weekly \
+    --env cloud-infra \
+    --calendar 'Sun *-*-* 05:15:00' \
+    --with-stats
+
+# Monthly cold-backup custom job for stopping applications, taking a clean backup, and restarting them.
+restic-fleet::job::custom \
+    --name restic-full-backup-monthly \
+    --calendar '*-*-16 06:00:00' \
+    --command '/usr/bin/make -C /srv backup-apps-and-restart' \
+    --description 'Monthly full application backup'

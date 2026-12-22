@@ -1,0 +1,77 @@
+# shellcheck shell=bash disable=SC2034
+# Example Fedora Desktop schedule manifest (`systemd-user` dialect).
+# Preview rendered unit files safely into /tmp without touching your live systemd user units:
+#   ./scripts/manage-units.sh render \
+#       --config docs/examples/fedora-desktop/.conf.restic-fleet \
+#       --workdir docs/examples/fedora-desktop \
+#       --prefix "$HOME/.local" \
+#       --output-dir /tmp/rendered-fedora-desktop
+
+# --- 1. Scheduler backend and config folder ---
+
+# Install timers and services under ~/.config/systemd/user without requiring sudo.
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="${HOME}/.config/restic-fleet"
+
+# --- 2. Desktop-friendly runtime behavior ---
+
+# Prevent the laptop or desktop from suspending mid-backup while running in a GNOME session.
+SCHED_EXEC_WRAPPER='/usr/bin/gnome-session-inhibit --inhibit suspend --reason "Restic backup"'
+
+# Spread scheduled starts randomly within a 30-minute window to avoid sudden spikes.
+SYSTEMD_RANDOMIZED_DELAY="30m"
+
+# Catch up missed runs after sleep or power-off, waiting 15 minutes after boot before starting.
+SYSTEMD_TIMER_PERSISTENT="true"
+SYSTEMD_TIMER_ON_BOOT_SEC="15min"
+
+# Run disk reads at idle I/O priority so backups stay invisible during everyday work.
+SYSTEMD_SERVICE_EXTRA="IOSchedulingClass=idle"
+
+# Opt-in priority and hardening preset (replace SYSTEMD_SERVICE_EXTRA above when enabling).
+# Warnings:
+# - Omit NoNewPrivileges=yes if REPO_RESTIC_CMD or a hook runs sudo, or if restic uses setcap capabilities.
+# - Never add ProtectHome= on desktop user backups (it hides $HOME and breaks default restic caches).
+# - PrivateTmp=yes and ProtectSystem=full under systemd --user require unprivileged user namespaces.
+# SYSTEMD_SERVICE_EXTRA="PrivateTmp=yes
+# ProtectSystem=full
+# NoNewPrivileges=yes
+# Nice=10
+# IOSchedulingClass=idle"
+
+# Opt-in per-instance cache isolation (disabled by default).
+# `env` isolates each instance under ${HOME}; `user-env` adds the username segment (%u).
+# SCHED_CACHE_DIR="${HOME}/.cache/restic-fleet"
+# SCHED_CACHE_ISOLATION="env"
+# Keep XDG_CACHE_HOME at "${HOME}/.cache" so lst.exclude.home still excludes ~/.cache.
+# SCHED_XDG_CACHE_HOME="${HOME}/.cache"
+
+# Automatically refresh repository statistics right after each backup completes.
+SCHED_STATS_ENABLED="true"
+
+# --- 3. Scheduled jobs ---
+
+# Daily backup of `.conf.backup.home` to local `.env.restic.primary`.
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance home-primary \
+    --calendar daily
+
+# Daily backup of `.conf.backup.home` to off-site `.env.restic.cloud`.
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance home-cloud \
+    --calendar daily
+
+# Monthly integrity checks for each repository.
+restic-fleet::job::check \
+    --schedule monthly \
+    --env primary \
+    --calendar monthly \
+    --randomized-delay 1h
+
+restic-fleet::job::check \
+    --schedule monthly \
+    --env cloud \
+    --calendar monthly \
+    --randomized-delay 1h

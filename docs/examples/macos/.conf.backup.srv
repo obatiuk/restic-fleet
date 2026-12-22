@@ -1,0 +1,46 @@
+# shellcheck shell=bash disable=SC2034
+# Backup specification for /srv on macOS where /srv is symlinked via /etc/synthetic.conf.
+# Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
+# using `--instance srv-<env>`.
+
+# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
+# shellcheck source=src/lib/backup-helpers.sh
+source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
+
+# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# to a weekly `restic-prune` schedule when multiple machines share a repository.
+BACKUP_PRUNE_MODE="forget"
+
+_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
+
+# 1. Detect macOS version (for example `macos` and `macos:15.3`) for automatic snapshot tagging.
+restic-fleet::backup::detect_os_tags
+
+# 2. Preview top-level folders inside /srv.
+#    `--follow-root` follows the top-level /srv synthetic symlink without following nested symlinks.
+restic-fleet::backup::preview --follow-root /srv "${_exclude_file}"
+
+# 3. List every top-level entry directly under /srv into the `_srv_targets` array.
+#    Because macOS has a read-only root volume, /srv is normally a synthetic symlink; passing its
+#    child paths explicitly makes Restic back up the real folders instead of only the /srv symlink.
+#    `-H` tells `find` to follow only the starting /srv argument, and `LC_ALL=C sort` keeps order stable.
+#    Capture via command substitution instead of process substitution so `find` failures fail closed.
+if ! _srv_targets_raw="$(find -H /srv -mindepth 1 -maxdepth 1 | LC_ALL=C sort)"; then
+    printf 'ERROR: Failed to list backup targets under /srv.\n' >&2
+    unset _exclude_file _srv_targets_raw
+    return 1
+fi
+if [[ -z "${_srv_targets_raw}" ]]; then
+    printf 'ERROR: No backup targets found under /srv.\n' >&2
+    unset _exclude_file _srv_targets_raw
+    return 1
+fi
+mapfile -t _srv_targets <<<"${_srv_targets_raw}"
+
+# 4. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `srv`.
+restic-fleet::backup::build_standard_args \
+    --conf-name srv \
+    --exclude-file "${_exclude_file}" \
+    "${_srv_targets[@]}"
+
+unset _exclude_file _srv_targets_raw _srv_targets

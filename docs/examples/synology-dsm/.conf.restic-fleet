@@ -1,0 +1,89 @@
+# shellcheck shell=bash disable=SC2034
+# Example Synology DSM 7 schedule manifest (`systemd-219` dialect).
+# Note: Synology DSM 6 does not include systemd and is untested on live DSM 6 hosts; on DSM 6, invoke
+# `restic-backup` and maintenance agents directly from DSM Task Scheduler using `.env.restic.*` and `.conf.backup.*`.
+# Preview rendered unit files safely into /tmp without touching /etc/systemd/system:
+#   ./scripts/manage-units.sh render \
+#       --config docs/examples/synology-dsm/.conf.restic-fleet \
+#       --workdir docs/examples/synology-dsm \
+#       --prefix /usr/local \
+#       --output-dir /tmp/rendered-synology-dsm
+
+# --- 1. Scheduler backend and config folder ---
+
+# Use the `systemd-219` dialect tailored for Synology DSM's legacy systemd version.
+SCHED_BACKEND="systemd-219"
+SCHED_CONFIG_DIR="/srv/app/restic"
+
+# --- 2. Concurrency, startup jitter, and volume mount guards ---
+
+# Serialize overlapping backup jobs on this NAS using a shared flock file.
+SCHED_FLOCK_FILE="/run/restic-fleet.flock"
+
+# Abort hung runs cleanly after 4 hours.
+SYSTEMD_TIMEOUT="4h"
+
+# DSM systemd 219 lacks `RandomizedDelaySec=`, so restic-fleet adds a safe 30-to-60 second
+# startup jitter in the generated service instead.
+SYSTEMD_219_JITTER_MIN="30"
+SYSTEMD_219_JITTER_MAX="60"
+
+# Wait for /volume1 to be mounted before running, and stop cleanly if DSM enters safe shutdown.
+# On live Synology DSM, you may also add Requires=volume1.mount or Requisite=volume1.mount.
+SYSTEMD_UNIT_EXTRA="RequiresMountsFor=/volume1
+After=volume1.mount
+Conflicts=safe-shutdown.target
+Before=safe-shutdown.target"
+
+# Opt-in service hardening and low-priority CPU / disk I/O preset for systemd 219 (disabled by default).
+# systemd 219 supports these five directives, while systemd 231+ options (ProtectSystem=strict,
+# ReadWritePaths=, ProtectKernel*=, RestrictSUIDSGID=, CacheDirectory=) are unsupported.
+# Warnings:
+# - Omit NoNewPrivileges=yes if REPO_RESTIC_CMD or a hook runs sudo, or if restic uses setcap capabilities.
+# - Avoid ProtectHome= unless /root/.cache is redirected via SCHED_CACHE_DIR and homes are not backed up.
+# - Verify PrivateTmp=yes and ProtectSystem=full on one job first on custom Synology DSM kernels.
+# SYSTEMD_SERVICE_EXTRA="PrivateTmp=yes
+# ProtectSystem=full
+# NoNewPrivileges=yes
+# Nice=10
+# IOSchedulingClass=idle"
+
+# Opt-in per-user, per-instance cache isolation (disabled by default).
+# systemd 219 forbids `CacheDirectory*`, so use `SCHED_CACHE_DIR` on /volume1 instead.
+# SCHED_CACHE_DIR="/volume1/cache/restic-fleet"
+# SCHED_CACHE_ISOLATION="user-env"
+# SCHED_XDG_CACHE_HOME="/volume1/cache/restic-fleet/xdg"
+
+# Automatically refresh repository statistics right after each backup completes.
+SCHED_STATS_ENABLED="true"
+
+# --- 3. Scheduled jobs ---
+
+# Daily backups of `.conf.backup.srv` to both local and off-site repositories.
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance srv-primary-infra \
+    --calendar '*-*-* 01:00:00'
+
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance srv-cloud-infra \
+    --calendar '*-*-* 01:00:00'
+
+# Monthly repository integrity checks.
+restic-fleet::job::check \
+    --schedule monthly \
+    --env primary-infra \
+    --calendar '*-*-02 06:00:00'
+
+restic-fleet::job::check \
+    --schedule monthly \
+    --env cloud-infra \
+    --calendar '*-*-02 06:00:00'
+
+# Monthly cold-backup custom job for stopping NAS apps, taking a clean backup, and restarting them.
+restic-fleet::job::custom \
+    --name restic-full-backup-monthly \
+    --calendar '*-*-15 06:00:00' \
+    --command '/opt/bin/make -C /volume1/backup-ops backup-apps-and-restart' \
+    --description 'Monthly full NAS application backup'
