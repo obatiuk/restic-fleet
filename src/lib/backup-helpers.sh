@@ -88,10 +88,14 @@ _backup_kv_value() {
 # Checks /dev/fd/<n> first and falls back to /proc/self/fd/<n>; -L dereferences
 # the descriptor symlink to the underlying journal socket or pipe.
 _backup_stdout_dev_ino() {
-    local _fd_path="/dev/fd/${1:-1}"
-    [[ -e "${_fd_path}" ]] || _fd_path="/proc/self/fd/${1:-1}"
-    [[ -e "${_fd_path}" ]] || return 1
-    stat -L -c '%d:%i' "${_fd_path}" 2>/dev/null || stat -L -f '%d:%i' "${_fd_path}" 2>/dev/null
+    local _fd="${1:-1}"
+    local _fd_path="/dev/fd/${_fd}"
+    [[ -e "${_fd_path}" ]] || _fd_path="/proc/self/fd/${_fd}"
+    if [[ -e "${_fd_path}" ]] && stat -L -c '%d:%i' "${_fd_path}" 2>/dev/null; then
+        return 0
+    fi
+    # BSD/macOS stat(1) calls fstat(0) with no operand, avoiding devfs dev:ino on /dev/fd/N.
+    stat -f '%d:%i' <&"${_fd}" 2>/dev/null
 }
 
 # Expand allowlisted HOME and XDG_{CONFIG,DATA,STATE,CACHE}_HOME variables (with
@@ -750,7 +754,7 @@ restic-fleet::backup::create_stage_dir() {
             restic-fleet::common::err "Unsafe staging directory: ${_path}"
             return 1
         fi
-        chmod 0700 -- "${_path}" || return 1
+        chmod -- 0700 "${_path}" || return 1
     done
 
     if declare -F restic-fleet::config::register_temp_file >/dev/null 2>&1; then

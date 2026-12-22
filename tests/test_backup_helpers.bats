@@ -892,3 +892,73 @@ TIGHT_LEAF=700
 ALL_REJECTED
 EOF
 }
+
+@test "backup-helpers: Regression: preview and create_stage_dir handle BSD stat and chmod syntax" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/bsd-bin"
+    local _root="${BATS_TEST_TMPDIR}/bsd-root"
+    local _exclude="${BATS_TEST_TMPDIR}/bsd.exclude"
+    local _out="${BATS_TEST_TMPDIR}/bsd-journal.out"
+    local _xdg_rt="${BATS_TEST_TMPDIR}/bsd-xdg-rt"
+    local _chmod_log="${BATS_TEST_TMPDIR}/bsd-chmod.log"
+    local _real_stat _real_chmod
+    _real_stat="$(command -v stat)"
+    _real_chmod="$(command -v chmod)"
+
+    mkdir -p "${_mock_bin}" "${_root}"
+    mkdir -m 0700 "${_xdg_rt}"
+    printf 'skip\n' >"${_root}/skip"
+    printf 'skip\n' >"${_exclude}"
+    : >"${_out}"
+    : >"${_chmod_log}"
+
+    cat >"${_mock_bin}/stat" <<EOF
+#!${BASH}
+if [[ "\${1:-}" == "-L" && "\${2:-}" == "-c" ]]; then
+    printf 'stat: illegal option -- c\n' >&2
+    exit 1
+fi
+if [[ "\${1:-}" == "-f" && "\${2:-}" == "%d:%i" && \$# -eq 2 ]]; then
+    if [[ -e /proc/self/fd/0 ]]; then
+        "${_real_stat}" -L -c '%d:%i' /proc/self/fd/0
+        exit \$?
+    fi
+    exec "${_real_stat}" "\$@"
+fi
+if [[ "\${1:-}" == "-L" && "\${2:-}" == "-f" && "\${3:-}" == "%d:%i" && "\${4:-}" == /dev/fd/* ]]; then
+    printf '999:999\n'
+    exit 0
+fi
+exec "${_real_stat}" "\$@"
+EOF
+    cat >"${_mock_bin}/chmod" <<EOF
+#!${BASH}
+printf '%s\n' "\$*" >>"${_chmod_log}"
+if [[ "\${1:-}" != "--" && "\${2:-}" == "--" ]]; then
+    printf 'chmod: --: No such file or directory\n' >&2
+    exit 1
+fi
+exec "${_real_chmod}" "\$@"
+EOF
+    chmod 0755 "${_mock_bin}/stat" "${_mock_bin}/chmod"
+
+    local _fd_id _expected_journal_line
+    _fd_id="$("${_real_stat}" -L -c '%d:%i' "${_out}" 2>/dev/null || "${_real_stat}" -L -f '%d:%i' "${_out}")"
+    _expected_journal_line="$(printf '<7>  [-] %-24s (excluded)' "${_root}/skip")"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" JOURNAL_STREAM="${_fd_id}" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::backup::preview --style auto "$2" "$3" >"$4"' \
+        _ "${BACKUP_HELPERS_LIB}" "${_root}" "${_exclude}" "${_out}"
+    assert_success
+    refute_stderr
+    run cat "${_out}"
+    assert_output --partial "${_expected_journal_line}"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" XDG_RUNTIME_DIR="${_xdg_rt}" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::backup::create_stage_dir bsd-case' \
+        _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    refute_stderr
+    run cat "${_chmod_log}"
+    assert_line "-- 0700 ${_xdg_rt}/restic-fleet-stage"
+    assert_line "-- 0700 ${_xdg_rt}/restic-fleet-stage/bsd-case"
+}

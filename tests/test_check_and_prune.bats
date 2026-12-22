@@ -1515,13 +1515,15 @@ EOF
     # Missing sibling restic-stats fails closed
     local _missing_stage="${CASE_DIR}/staged-no-stats"
     setup_prefix_layout "${_missing_stage}" "${PRUNE_BIN}" "${COPY_BIN}"
+    local _missing_stage_real
+    _missing_stage_real="$(cd -P -- "${_missing_stage}" && pwd -P)"
 
     mock_reset_logs
     run --separate-stderr _run_agent "${_missing_stage}/bin/restic-prune" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage}/bin/restic-stats"
+    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
     refute_output --partial "RESTIC(unlock|"
@@ -1532,7 +1534,7 @@ EOF
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage}/bin/restic-stats"
+    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
     refute_output --partial "RESTIC(unlock|"

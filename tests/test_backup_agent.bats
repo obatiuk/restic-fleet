@@ -1140,6 +1140,8 @@ EOF
     mock_reset_logs
     local _missing_stage="${CASE_DIR}/staged-no-stats"
     setup_prefix_layout "${_missing_stage}" "${BACKUP_BIN}"
+    local _missing_stage_real
+    _missing_stage_real="$(cd -P -- "${_missing_stage}" && pwd -P)"
 
     run --separate-stderr _run_backup_bin "${_missing_stage}/bin/restic-backup" \
         REPO_MQTT_ENABLED="true" \
@@ -1148,7 +1150,7 @@ EOF
         --instance "srv-primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage}/bin/restic-stats"
+    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
