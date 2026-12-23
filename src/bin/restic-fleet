@@ -106,6 +106,9 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # Outputs:
     #   Writes one formatted line to stderr.
     restic-fleet::common::warn() {
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            return 0
+        fi
         local IFS=' '
         printf 'Warning: %s\n' "$*" >&2
     }
@@ -118,8 +121,28 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # Outputs:
     #   Writes one line to stdout.
     restic-fleet::common::info() {
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            return 0
+        fi
         local IFS=' '
         printf '%s\n' "$*"
+    }
+
+    # Write a timestamped verbose progress line to stderr when enabled.
+    # Controlled by RESTIC_FLEET_VERBOSE=1 (-v / --verbose). Never writes to
+    # stdout so machine-readable JSON output stays clean.
+    # Arguments:
+    #   Message fragments to join and print.
+    # Outputs:
+    #   Writes one formatted line to stderr when RESTIC_FLEET_VERBOSE == 1.
+    restic-fleet::common::log_verbose() {
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" || "${RESTIC_FLEET_VERBOSE:-0}" != "1" ]]; then
+            return 0
+        fi
+        local IFS=' '
+        local _ts=""
+        _ts="$(date '+%H:%M:%S' 2>/dev/null || printf 'verbose')"
+        printf '[%s] %s\n' "${_ts}" "$*" >&2
     }
 
     # Trim leading and trailing POSIX whitespace using pure Bash expansion.
@@ -1072,7 +1095,12 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             return 0
         fi
 
-        restic-fleet::hooks::run_preflight || preflight_exit=$?
+        restic-fleet::common::log_verbose "Running pre-flight checks for ${job_label}..."
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            restic-fleet::hooks::run_preflight >/dev/null 2>&1 || preflight_exit=$?
+        else
+            restic-fleet::hooks::run_preflight >&2 || preflight_exit=$?
+        fi
         if [[ "${preflight_exit}" -eq 0 ]]; then
             return 0
         fi
@@ -1783,6 +1811,10 @@ if [[ -z "${_RESTIC_FLEET_BACKUP_LOADED:-}" ]]; then
         if [[ "${_use_sudo}" -eq 0 && ! -d "${_folder}" ]]; then
             restic-fleet::common::err "Backup scope folder does not exist or is not a directory: ${_folder}"
             return 1
+        fi
+
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            return 0
         fi
 
         local _effective_style="${_style}"
@@ -3423,6 +3455,8 @@ Commands:
   units    Manage cross-platform systemd and launchd scheduler units
 
 Options:
+  -q, --quiet    Suppress informational output, warnings, and human summaries (keep errors and JSON)
+  -v, --verbose  Print timestamped progress lines to stderr
   -V, --version  Show version information and exit
   -h, --help     Show this help message and exit
 
@@ -3455,6 +3489,8 @@ Options:
   --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
                               (overrides BACKUP_PRUNE_MODE; default: forget)
   --with-stats                Run repository stats refresh after backup, retention, and verification succeed
+  -q, --quiet                 Suppress informational output, warnings, and non-error stdout
+  -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
 EOF
 }
@@ -3490,7 +3526,11 @@ _backup::run_locked_step() {
     shift 2
 
     _lock::arm_unlock
-    "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" || _exit_code=$?
+    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" >/dev/null || _exit_code=$?
+    else
+        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" || _exit_code=$?
+    fi
     if [[ "${_exit_code}" -ne 0 ]]; then
         _backup::log_step_nonzero "${_step_label}" "${_exit_code}"
         return "${_exit_code}"
@@ -3540,6 +3580,7 @@ _backup::run() {
     _lock::arm_unlock
 
     # Stream-filter JSON stdout in constant memory so failed runs never publish partial telemetry.
+    restic-fleet::common::log_verbose "Running restic backup for ${_RF_JOB_LABEL}..."
     _backup_summary_json="$(
         "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
             jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
@@ -3563,6 +3604,7 @@ _backup::run() {
         return 1
     fi
 
+    restic-fleet::common::log_verbose "Checking recent snapshots for diff..."
     _snapshots_stdout="$(
         "${RESTIC_CMD[@]}" --no-lock snapshots --json ${_RF_COMPARE_ARGS[@]+"${_RF_COMPARE_ARGS[@]}"}
     )" || _snapshots_exit=$?
@@ -3585,7 +3627,12 @@ _backup::run() {
     if [[ "${#_snapshot_ids[@]}" -lt 2 ]]; then
         restic-fleet::common::info "Skipping snapshot diff: fewer than 2 snapshots found (${#_snapshot_ids[@]})."
     else
-        "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" || _diff_exit=$?
+        restic-fleet::common::log_verbose "Running restic diff..."
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" >/dev/null || _diff_exit=$?
+        else
+            "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" || _diff_exit=$?
+        fi
         if [[ "${_diff_exit}" -ne 0 ]]; then
             _backup::log_step_nonzero "Restic diff" "${_diff_exit}"
             return "${_diff_exit}"
@@ -3597,10 +3644,12 @@ _backup::run() {
             restic-fleet::common::info "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
             ;;
         forget)
+            restic-fleet::common::log_verbose "Running retention (forget)..."
             _backup::run_locked_step "Restic forget" "${_retry_lock}" \
                 forget ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || return $?
             ;;
         forget-prune)
+            restic-fleet::common::log_verbose "Running retention (forget --prune)..."
             _backup::run_locked_step "Restic forget --prune" "${_retry_lock}" \
                 forget --prune ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || return $?
             ;;
@@ -3608,6 +3657,7 @@ _backup::run() {
 
     _runner::run_post_verify || return $?
 
+    restic-fleet::common::log_verbose "Collecting snapshot stats..."
     _stats_stdout="$(
         "${RESTIC_CMD[@]}" --no-lock stats latest --json ${_RF_STATS_ARGS[@]+"${_RF_STATS_ARGS[@]}"}
     )" || _stats_exit=$?
@@ -3659,6 +3709,7 @@ _backup::run() {
 
     _runner::publish_state_idle "${HASS_BACKUP_STATE_TOPIC:-}" || return $?
     restic-fleet::common::notify info "${_RF_JOB_LABEL}" "Backup completed successfully."
+    restic-fleet::common::log_verbose "Finished backup for ${_RF_JOB_LABEL}."
     return 0
 }
 
@@ -3678,6 +3729,18 @@ _backup::cmd() {
             -h | --help)
                 _backup::usage
                 exit 0
+                ;;
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
                 ;;
             --with-stats)
                 _RF_WITH_STATS=1
@@ -3773,6 +3836,8 @@ Options:
   --subset <size|none>        Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
                               to omit; overrides REPO_CHECK_SUBSET; default: 1G)
   --output <mode>             Output format: human (default) or json
+  -q, --quiet                 Suppress informational output, warnings, and human summaries (keep errors and JSON)
+  -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
 EOF
 }
@@ -3898,6 +3963,8 @@ _check::run() {
     _check_cmd+=(--json ${_RF_CHECK_EXTRA_ARGS[@]+"${_RF_CHECK_EXTRA_ARGS[@]}"})
 
     _lock::arm_unlock
+    restic-fleet::common::log_verbose \
+        "Running restic check${_RF_CHECK_SUBSET:+ (subset: ${_RF_CHECK_SUBSET})}..."
     _check_stdout="$("${_check_cmd[@]}")" || _check_exit=$?
 
     # Exit 11 means another host holds the repo lock: skip unlock and state publish.
@@ -3951,7 +4018,7 @@ _check::run() {
 
         if [[ "${_RF_OUTPUT_MODE}" == "json" ]]; then
             printf '%s\n' "${_enriched_json}"
-        else
+        elif [[ "${RESTIC_FLEET_QUIET:-0}" != "1" ]]; then
             _check::format_human "${_enriched_json}" "${_check_exit}" || return 1
         fi
 
@@ -3976,6 +4043,7 @@ _check::run() {
     fi
 
     _runner::publish_state_idle "${HASS_REPO_CHECK_STATE_TOPIC:-}" || return $?
+    restic-fleet::common::log_verbose "Finished check for ${_RF_JOB_LABEL}."
     return 0
 }
 
@@ -3995,6 +4063,18 @@ _check::cmd() {
             -h | --help)
                 _check::usage
                 exit 0
+                ;;
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
                 ;;
             --output)
                 _runner::parse_output_mode "$#" "${2:-}" || exit 1
@@ -4070,6 +4150,8 @@ Options:
   --tag <tag>                 Filter source snapshots by tag (repeatable)
   --host <host>               Filter source snapshots by host (repeatable)
   --with-stats                Run repository stats refresh on the target repository after copy succeeds
+  -q, --quiet                 Suppress informational output, warnings, and non-error stdout
+  -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
 EOF
 }
@@ -4215,7 +4297,12 @@ _copy::run() {
     _copy_cmd+=(${_RF_COPY_EXTRA_ARGS[@]+"${_RF_COPY_EXTRA_ARGS[@]}"})
 
     _lock::arm_unlock
-    "${_copy_cmd[@]}" || _copy_exit=$?
+    restic-fleet::common::log_verbose "Running restic copy for ${_RF_JOB_LABEL}..."
+    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+        "${_copy_cmd[@]}" >/dev/null || _copy_exit=$?
+    else
+        "${_copy_cmd[@]}" || _copy_exit=$?
+    fi
 
     if [[ "${_copy_exit}" -ne 0 ]]; then
         if ! _common::is_graceful_stop "${_copy_exit}"; then
@@ -4232,6 +4319,7 @@ _copy::run() {
         _runner::run_internal_stats --clear-from-env --env-file "${RESTIC_FLEET_ENV_FILE}" || return $?
     fi
 
+    restic-fleet::common::log_verbose "Finished copy for ${_RF_JOB_LABEL}."
     return 0
 }
 
@@ -4251,6 +4339,18 @@ _copy::cmd() {
             -h | --help)
                 _copy::usage
                 exit 0
+                ;;
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
                 ;;
             --with-stats)
                 _RF_WITH_STATS=1
@@ -4319,6 +4419,8 @@ post-upload verification, and optional repository statistics refresh.
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --with-stats                Run repository stats refresh in repository-only mode after prune succeeds
+  -q, --quiet                 Suppress informational output, warnings, and non-error stdout
+  -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
 EOF
 }
@@ -4355,7 +4457,12 @@ _prune::run() {
         "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
 
     _lock::arm_unlock
-    "${_prune_cmd[@]}" || _prune_exit=$?
+    restic-fleet::common::log_verbose "Running restic prune for ${_RF_JOB_LABEL}..."
+    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+        "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
+    else
+        "${_prune_cmd[@]}" || _prune_exit=$?
+    fi
     if [[ "${_prune_exit}" -ne 0 ]]; then
         if ! _common::is_graceful_stop "${_prune_exit}"; then
             restic-fleet::common::err "Restic prune failed (exit ${_prune_exit})."
@@ -4371,6 +4478,7 @@ _prune::run() {
     fi
 
     _runner::publish_state_idle "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
+    restic-fleet::common::log_verbose "Finished prune for ${_RF_JOB_LABEL}."
     return 0
 }
 
@@ -4390,6 +4498,18 @@ _prune::cmd() {
             -h | --help)
                 _prune::usage
                 exit 0
+                ;;
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
                 ;;
             --with-stats)
                 _RF_WITH_STATS=1
@@ -4450,6 +4570,8 @@ Options:
   --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
                               (omit for repository-only stats)
   --output <mode>             Output format: human (default) or json
+  -q, --quiet                 Suppress informational output, warnings, and human summaries (keep errors and JSON)
+  -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
 EOF
 }
@@ -4666,6 +4788,18 @@ _stats::cmd() {
                 _stats::usage
                 exit 0
                 ;;
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
+                ;;
             --output)
                 _runner::parse_output_mode "$#" "${2:-}" || exit 1
                 shift 2
@@ -4732,6 +4866,7 @@ _stats::cmd() {
             source "${EXT_DIR}/scheduler.sh"
 
             _instance_name="${RESTIC_FLEET_CONF_NAME}-${RESTIC_FLEET_ENV_NAME}"
+            restic-fleet::common::log_verbose "Querying scheduler next run for ${_instance_name}..."
             _next_run="$(
                 restic-fleet::scheduler::next_run "${_instance_name}"
             )" || _scheduler_exit=$?
@@ -4758,6 +4893,7 @@ _stats::cmd() {
         fi
     fi
 
+    restic-fleet::common::log_verbose "Running restic stats (raw-data) for ${_RF_JOB_LABEL}..."
     _stats_stdout="$("${RESTIC_CMD[@]}" --no-lock stats --mode raw-data --json)" || _stats_exit=$?
     if [[ "${_stats_exit}" -ne 0 ]]; then
         if _common::is_graceful_stop "${_stats_exit}"; then
@@ -4787,9 +4923,10 @@ _stats::cmd() {
 
     if [[ "${_RF_OUTPUT_MODE}" == "json" ]]; then
         printf '%s\n' "${_stats_json}"
-    else
+    elif [[ "${RESTIC_FLEET_QUIET:-0}" != "1" ]]; then
         _stats::format_human "${_stats_json}" "${_next_run_checked}" "${_next_run}" || exit 1
     fi
+    restic-fleet::common::log_verbose "Finished stats for ${_RF_JOB_LABEL}."
     exit 0
 }
 
@@ -5239,6 +5376,24 @@ _cli::cmd_units() {
 
 # Dispatch top-level CLI subcommands.
 main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
+                ;;
+            *) break ;;
+        esac
+    done
+
     if [[ $# -eq 0 ]]; then
         restic-fleet::common::err "Missing command."
         _cli::usage_main >&2

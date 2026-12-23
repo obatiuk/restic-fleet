@@ -17,7 +17,7 @@
 #
 # Globals initialized (preserving caller-set values when already defined):
 #   REPO_PREFLIGHT_NM_ONLINE       Enable nm-online gate (default "false").
-#   REPO_PREFLIGHT_NM_ONLINE_ARGS  Whitespace-delimited args for nm-online.
+#   REPO_PREFLIGHT_NM_ONLINE_ARGS  Whitespace-delimited args for nm-online (default "-q").
 #   REPO_PREFLIGHT_MQTT            Enable MQTT pre-flight gate (default "false").
 #   MQTT_PREFLIGHT_TOPIC           Retained MQTT topic subscribed by the gate.
 #   MQTT_PREFLIGHT_CMD             Shell command run via "bash -c" on stdin payload.
@@ -62,7 +62,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 fi
 
 REPO_PREFLIGHT_NM_ONLINE="${REPO_PREFLIGHT_NM_ONLINE:-false}"
-REPO_PREFLIGHT_NM_ONLINE_ARGS="${REPO_PREFLIGHT_NM_ONLINE_ARGS:-}"
+REPO_PREFLIGHT_NM_ONLINE_ARGS="${REPO_PREFLIGHT_NM_ONLINE_ARGS--q}"
 REPO_PREFLIGHT_MQTT="${REPO_PREFLIGHT_MQTT:-false}"
 MQTT_PREFLIGHT_TOPIC="${MQTT_PREFLIGHT_TOPIC:-}"
 MQTT_PREFLIGHT_CMD="${MQTT_PREFLIGHT_CMD:-}"
@@ -104,13 +104,16 @@ _hooks::preflight_nm_online() {
     fi
 
     local -a _nm_args=()
-    if [[ -n "${REPO_PREFLIGHT_NM_ONLINE_ARGS:-}" ]]; then
+    if [[ -z "${REPO_PREFLIGHT_NM_ONLINE_ARGS+x}" ]]; then
+        _nm_args=(-q)
+    elif [[ -n "${REPO_PREFLIGHT_NM_ONLINE_ARGS}" ]]; then
         local IFS=$' \t\n'
         read -r -d '' -a _nm_args <<<"${REPO_PREFLIGHT_NM_ONLINE_ARGS}" || true
     fi
 
     local _rc=0
-    nm-online ${_nm_args[@]+"${_nm_args[@]}"} || _rc=$?
+    restic-fleet::common::log_verbose "Checking network connectivity (nm-online)..."
+    nm-online ${_nm_args[@]+"${_nm_args[@]}"} >&2 || _rc=$?
     if [[ "${_rc}" -ne 0 ]]; then
         restic-fleet::common::err "Pre-flight nm-online check failed (exit ${_rc})."
         return "${_rc}"
@@ -161,6 +164,7 @@ _hooks::preflight_mqtt() {
 
     restic-fleet::mqtt::resolve_args || return 1
 
+    restic-fleet::common::log_verbose "Checking MQTT pre-flight topic..."
     local _topic="${MQTT_PREFLIGHT_TOPIC:-}"
     local _check_cmd="${MQTT_PREFLIGHT_CMD:-}"
 
@@ -249,6 +253,9 @@ _hooks::preflight_cmd() {
     if [[ -n "${1+x}" ]]; then
         restic-fleet::common::err "Unexpected argument for _hooks::preflight_cmd: ${1:-}"
         return 1
+    fi
+    if [[ -n "${REPO_PREFLIGHT_CMD:-}" ]]; then
+        restic-fleet::common::log_verbose "Running custom pre-flight command..."
     fi
     _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}"
 }

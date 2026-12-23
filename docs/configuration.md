@@ -110,7 +110,7 @@ Store upstream `restic` / `rclone` credentials and all `25` per-repository `REPO
 | `REPO_ARGS_COPY`                | empty `()`                                                      | `Bash` indexed array of extra flags appended to `restic copy`                                           |
 | `REPO_PREFLIGHT_MQTT`           | `false`                                                         | Set `true` on metered/cloud repos to require the `MQTT` uplink check defined in `REPO_MQTT_ENV_FILE`    |
 | `REPO_PREFLIGHT_NM_ONLINE`      | `false`                                                         | Set `true` to run NetworkManager `nm-online` before locking                                             |
-| `REPO_PREFLIGHT_NM_ONLINE_ARGS` | empty                                                           | Optional whitespace-delimited arguments passed to `nm-online`                                           |
+| `REPO_PREFLIGHT_NM_ONLINE_ARGS` | `-q` (when unset)                                               | Optional whitespace-delimited arguments passed to `nm-online` (set `""` to omit `-q`)                   |
 | `REPO_PREFLIGHT_CMD`            | empty                                                           | Custom pre-flight command executed via `bash -c` before locking; non-zero aborts                        |
 | `REPO_POST_VERIFY_CMD`          | empty                                                           | Custom post-upload verification command executed via `bash -c` after `backup`, `prune`, or `copy`       |
 | `REPO_HOST_NAME`                | short `hostname` (`%%.*`)                                       | Override host label in snapshot tags and `Home Assistant` devices (keep consistent across all repos)    |

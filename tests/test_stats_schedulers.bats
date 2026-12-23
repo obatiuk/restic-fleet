@@ -1364,3 +1364,105 @@ EOF
     assert_failure
     assert_stderr --partial "readlink -f"
 }
+
+@test "stats-schedulers: Regression: stats --output=json keeps stdout valid JSON when pre-flight writes to stdout" {
+    _setup_stats_case
+    local _nm_bin="${CASE_DIR}/nm-stdout-bin"
+    mkdir -p "${_nm_bin}"
+    write_exec "${_nm_bin}/nm-online" <<'EOF'
+#!/usr/bin/env bash
+printf 'Connecting...............   30s [online]\n'
+exit 0
+EOF
+
+    run --separate-stderr _run_stats \
+        PATH="${_nm_bin}:${MOCK_BIN}:${PATH}" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        REPO_PREFLIGHT_CMD="printf 'preflight-ready\\n'" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    assert_stderr --partial "Connecting...............   30s [online]"
+    assert_stderr --partial "preflight-ready"
+    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+    assert_equal "$(jq -er '.snapshots_count' <<<"${output}")" "12"
+}
+
+@test "stats-schedulers: Verify -v and --verbose emit phase progress on stderr without polluting JSON stdout" {
+    _setup_stats_case
+    local _nm_bin="${CASE_DIR}/nm-verbose-bin"
+    mkdir -p "${_nm_bin}"
+    write_exec "${_nm_bin}/nm-online" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+    # 1. Subcommand -v flag
+    run --separate-stderr _run_stats \
+        PATH="${_nm_bin}:${MOCK_BIN}:${PATH}" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        REPO_PREFLIGHT_CMD="true" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json \
+        -v
+    assert_success
+    assert_stderr --partial "Running pre-flight checks"
+    assert_stderr --partial "nm-online"
+    assert_stderr --partial "custom pre-flight command"
+    assert_stderr --partial "Running restic stats"
+    assert_stderr --partial "Finished stats"
+    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+
+    # 2. Leading --verbose flag before subcommand
+    run --separate-stderr env \
+        PATH="${_nm_bin}:${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        MOCK_LOG="${MOCK_LOG}" \
+        MOCK_MQTT_LOG="${MOCK_MQTT_LOG}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${FLEET_BIN}" --verbose stats \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    assert_stderr --partial "Running restic stats"
+    assert_stderr --partial "Finished stats"
+    assert_equal "$(jq -er '.snapshots_count' <<<"${output}")" "12"
+}
+
+@test "stats-schedulers: Verify -q and --quiet silence human output, warnings, and pre-flight noise while preserving JSON and errors" {
+    _setup_stats_case
+    chmod 0644 "${CASE_CFG}/.env.restic.primary-infra"
+
+    # 1. Human mode with -q after -v emits zero stdout and zero stderr (last flag wins)
+    run --separate-stderr _run_stats \
+        REPO_PREFLIGHT_CMD="printf 'noisy-preflight\\n'; printf 'noisy-stderr\\n' >&2" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        -v -q
+    assert_success
+    refute_output
+    refute_stderr
+
+    # 2. Explicit --output=json with --quiet preserves JSON stdout while silencing warnings
+    run --separate-stderr env \
+        PATH="${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        MOCK_LOG="${MOCK_LOG}" \
+        MOCK_MQTT_LOG="${MOCK_MQTT_LOG}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${FLEET_BIN}" --quiet stats \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    refute_stderr
+    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+
+    # 3. Errors still print to stderr under -q
+    run --separate-stderr _run_stats \
+        MOCK_RESTIC_EXIT_STATS=2 \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        -q
+    assert_failure 2
+    assert_stderr --partial "ERROR:"
+}

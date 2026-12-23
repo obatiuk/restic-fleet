@@ -97,6 +97,13 @@ _run_hook() {
         PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true"
     assert_success
     refute_stderr
+    assert_equal "$(cat "${_log}")" "NM_ONLINE:[-q]"
+
+    : >"${_log}"
+    _run_hook _hooks::preflight_nm_online \
+        PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true" REPO_PREFLIGHT_NM_ONLINE_ARGS=""
+    assert_success
+    refute_stderr
     assert_equal "$(cat "${_log}")" "NM_ONLINE:"
 
     : >"${_log}"
@@ -400,7 +407,7 @@ _run_hook() {
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" \
-        $'NM_ONLINE:\nMOSQUITTO_SUB:[-N][-t][status/wan][-C][1][-W][5]\nCUSTOM_CMD:primary-infra'
+        $'NM_ONLINE:[-q]\nMOSQUITTO_SUB:[-N][-t][status/wan][-C][1][-W][5]\nCUSTOM_CMD:primary-infra'
 
     : >"${_log}"
     _run_hook restic-fleet::hooks::run_preflight \
@@ -1037,4 +1044,21 @@ EOF
     refute_stderr
     assert_equal "$(cat "${_log}")" \
         "MOSQUITTO_SUB:[-N][-t][status/uplink][-C][1][-W][8]"
+}
+
+@test "hooks: Regression: preflight_nm_online redirects nm-online stdout to stderr" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/nm-stdout-bin"
+    mkdir -p "${_mock_bin}"
+    write_exec "${_mock_bin}/nm-online" <<'EOF'
+#!/usr/bin/env bash
+printf 'Connecting...............   30s [online]\n'
+exit 0
+EOF
+
+    _run_hook _hooks::preflight_nm_online \
+        PATH="${_mock_bin}:${PATH}" \
+        REPO_PREFLIGHT_NM_ONLINE="true"
+    assert_success
+    refute_output
+    assert_stderr --partial "Connecting...............   30s [online]"
 }

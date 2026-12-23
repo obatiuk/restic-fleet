@@ -1279,3 +1279,21 @@ EOF
 [--tag]
 EOF
 }
+
+@test "backup: Verify preview suppresses output under RESTIC_FLEET_QUIET=1 while still validating inputs" {
+    local _root="${BATS_TEST_TMPDIR}/quiet-root"
+    mkdir -p "${_root}/keep"
+
+    run --separate-stderr env RESTIC_FLEET_QUIET=1 "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::preview --style plain "$2" -' \
+        _ "${BACKUP_HELPERS_LIB}" "${_root}"
+    assert_success
+    refute_output
+    refute_stderr
+
+    run --separate-stderr env RESTIC_FLEET_QUIET=1 "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::preview --style plain "$2" "$3"' \
+        _ "${BACKUP_HELPERS_LIB}" "${_root}" "${_root}/missing-exclude"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+}

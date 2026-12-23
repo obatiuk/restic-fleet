@@ -312,6 +312,16 @@ EOF
     run --separate-stderr "${FLEET_BIN}" --help
     assert_success
     assert_output --partial "restic-fleet v0.0.1"
+    assert_output --partial "-q, --quiet"
+    assert_output --partial "-v, --verbose"
     assert_output --partial "-V, --version"
     refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" -v
+    assert_failure 1
+    assert_stderr --partial "ERROR: Missing command."
+
+    run --separate-stderr "${FLEET_BIN}" -q
+    assert_failure 1
+    assert_stderr --partial "ERROR: Missing command."
 }
