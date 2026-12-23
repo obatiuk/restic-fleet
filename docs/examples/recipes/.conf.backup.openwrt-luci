@@ -1,5 +1,5 @@
 # shellcheck shell=bash disable=SC2034
-# Agentless OpenWrt router backup over HTTPS LuCI without requiring SSH access.
+# Remote OpenWrt router backup over HTTPS LuCI without requiring SSH access.
 # Execution mode: Unattended (systemd-user with unlocked desktop keyring) or interactive desktop terminal.
 # Cannot run headless as root / systemd-system; uses no sudo.
 #

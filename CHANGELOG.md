@@ -4,6 +4,8 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Overhaul the README onboarding flow with platform setup sections, plain-English exit codes, simulated outputs, and
+  remote OpenWrt wording
 - Default stats and check output to human-readable summaries and add an output format option for compact JSON
 - Add preloaded command check, keyring lookup, and environment name helpers plus preview home overrides and repeatable
   exclude-file options

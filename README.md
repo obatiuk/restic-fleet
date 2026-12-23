@@ -19,27 +19,31 @@ home server, a Synology NAS, and a Mac at the same time. Each host slowly grows 
 hand-edited timers, overlapping runs collide on shared repository locks, and silent failures stay hidden until the day
 you actually need to restore a file.
 
-`restic-fleet` gives every host in your home lab or workstation setup one consistent `Bash` workflow. You keep
-repository passwords, folder lists, shared broker credentials, and schedules in separate small files, install the
-shared commands once, verify a manual backup, and let `restic-fleet` generate native background schedules for your
-platform.
+`restic-fleet` gives every host in your home lab or workstation setup one consistent
+[Bash](https://www.gnu.org/software/bash/) workflow. You keep repository passwords, folder lists, shared broker
+credentials, and schedules in separate small files, install the shared commands once, verify a manual backup, and let
+`restic-fleet` generate native background schedules for your platform.
 
 In everyday use, `restic-fleet` quietly takes care of the sharp edges:
 
-- **One workflow everywhere:** The same `restic-fleet` commands run on Linux desktops and servers, Synology DSM 7 and
-  DSM 6 NAS units, and macOS hosts.
-- **Safe shared-storage locking:** Local `flock` files keep runs on the same host from stepping on each other,
-  `--retry-lock` waits patiently for busy remote repositories, and external lock contention on `exit 11` never runs an
-  unsafe `restic unlock`.
-- **Fast daily runs and calm maintenance:** Daily jobs mark expired snapshots quickly, partial backups with unreadable
-  files on `exit 3` still finish retention and reporting, and heavier space reclamation or integrity checks run weekly
-  or monthly.
-- **Built-in safety checks:** Every file is checked for `git-crypt` ciphertext and unsafe permissions before `Bash`
-  loads it, paths with spaces pass to `restic` as intact indexed arrays, and temporary database or router dumps are
-  cleaned up automatically on exit or signal.
-- **Opt-in integrations only:** Desktop notifications, Synology alerts, network and uplink checks, post-upload
-  verification, and [Home Assistant](https://www.home-assistant.io/) `MQTT` autodiscovery all stay off until you turn
-  them on.
+- **One workflow everywhere:** The same `restic-fleet` commands run on [Linux](https://www.kernel.org/) desktops and
+  servers, [Synology DSM](https://www.synology.com/dsm) 7 and DSM 6 NAS units, and
+  [macOS](https://support.apple.com/macos) hosts.
+- **Safe shared-storage locking:** Local lock files keep runs on the same host from stepping on each other,
+  `restic --retry-lock` waits patiently when a remote repository is busy, and when another host still holds the
+  repository lock, `restic-fleet` never runs an unsafe `restic unlock`. See [Exit Codes](#exit-codes).
+- **Fast daily runs and calm maintenance:** Daily jobs only mark expired snapshots for removal instead of rebuilding
+  the repository every night. If some source files cannot be read, for example because of permissions or files
+  vanishing mid-backup, `restic` still saves a partial snapshot with a warning exit code rather than aborting;
+  `restic-fleet` finishes snapshot cleanup and reporting and marks the run as `Partial`. Heavier disk-space cleanup
+  and integrity checks run weekly or monthly. See [Exit Codes](#exit-codes).
+- **Built-in safety checks:** Every config file is checked for still-encrypted
+  [`git-crypt`](https://github.com/AGWA/git-crypt) content and unsafe permissions before `Bash` loads it, paths with
+  spaces pass straight to `restic` without breaking apart, and temporary database or router dumps are cleaned up
+  automatically when a job finishes or is stopped.
+- **Opt-in integrations only:** Desktop notifications, Synology alerts, network and metered-connection checks,
+  post-upload verification, and automatic [Home Assistant](https://www.home-assistant.io/) monitoring over
+  [`MQTT`](https://mqtt.org/) all stay off until you turn them on.
 
 ## Table of Contents
 
@@ -54,6 +58,7 @@ Read straight through from top to bottom for a first-time setup, or jump directl
 - [Command, Exit Code, and Makefile Reference](#command-exit-code-and-makefile-reference)
 - [Reference Guides](#reference-guides)
 - [Related Repositories](#related-repositories)
+- [External Projects and Tools](#external-projects-and-tools)
 - [License](#license)
 
 ## Supported Platforms
@@ -61,14 +66,17 @@ Read straight through from top to bottom for a first-time setup, or jump directl
 The same backup commands run across `Linux`, `Synology DSM`, and `macOS`, using each platform's own scheduler so
 nothing custom has to stay running in the background:
 
-- **`Linux`:** Uses `systemd`. Desktops run unprivileged user timers, and servers run system-wide timers.
+- **`Linux` desktop:** Uses [`systemd`](https://systemd.io/) user timers under your own account without `sudo`.
+- **`Linux` server:** Uses `systemd` system-wide timers for always-on hosts.
 - **`Synology DSM`:** DSM 7 uses `systemd` timers. DSM 6 has no `systemd`, so its untested setup runs the commands
   directly from DSM Task Scheduler.
-- **`macOS`:** Uses `launchd`. Daemons run system-wide for always-on hosts, and agents run under your own account
-  without `sudo`.
+- **`macOS`:** Uses
+  [`launchd`](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Introduction/Introduction.html).
+  Daemons run system-wide for always-on hosts, and agents run under your own account without `sudo`.
 
-Every platform needs `restic`, `bash` 4.1+, `make` 4+, `jq`, and `flock`. Full scheduler details, tool lists, and
-optional integrations sit at the end under
+Every platform needs `restic`, `bash` 4.1+, [`make`](https://www.gnu.org/software/make/) 4+,
+[`jq`](https://jqlang.org/), and [`flock`](https://man7.org/linux/man-pages/man1/flock.1.html). Full scheduler details,
+tool lists, and optional integrations sit at the end under
 [Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites).
 Whichever platform you use, the configuration folder looks the same - so let us start there.
 
@@ -79,11 +87,11 @@ its own small file inside a single configuration folder, such as `~/.config/rest
 
 ```text
 ~/.config/restic-fleet/             # Configuration folder, or /srv/app/restic on a server or NAS
-├── .env.restic.primary             # Where one repository lives and its password, chmod 600
+├── .env.restic.primary             # Where one repository lives and its password, owner-only chmod 600
 ├── .conf.backup.home               # Folders to back up, excludes, and snapshot retention
 ├── lst.exclude.home                # Optional list of files and folders to skip
 ├── .conf.restic-fleet              # Optional schedule for automated background jobs
-└── .env.mqtt.default               # Optional shared MQTT broker credentials, chmod 600
+└── .env.mqtt.default               # Optional shared MQTT broker credentials, owner-only chmod 600
 ```
 
 Here is what each file is for in plain English:
@@ -94,10 +102,10 @@ Here is what each file is for in plain English:
 - **`lst.exclude.<conf>`:** Optional plain-text list of patterns to leave out of that backup set.
 - **`.conf.restic-fleet`:** Your schedule - which platform scheduler to target, where these config files live, and when
   each job should run.
-- **`.env.mqtt.<env>`:** Optional shared `MQTT` broker address, credentials, and uplink check definition. The `<env>`
-  suffix is not significant, is ignored by `restic-fleet`, and is kept only for consistency with `.env.restic.<env>`;
-  `REPO_MQTT_ENV_FILE` accepts any path such as `.env.mqtt.default` or plain `.env.mqtt`. Keeping it `chmod 600` means
-  broker secrets live in one private file even when several repositories share the broker.
+- **`.env.mqtt.<env>`:** Optional shared `MQTT` broker address, credentials, and metered-connection check settings. The
+  `<env>` suffix is not significant, is ignored by `restic-fleet`, and is kept only for consistency with
+  `.env.restic.<env>`; `REPO_MQTT_ENV_FILE` accepts any path such as `.env.mqtt.default` or plain `.env.mqtt`. Keeping
+  it `chmod 600` means broker secrets live in one private file even when several repositories share the broker.
 
 Those filename suffixes also save you from typing full file paths inside your schedule:
 
@@ -129,8 +137,45 @@ where another platform differs.
 
 ### 1. Install the shared commands
 
-Make sure `restic`, `bash` 4.1+, `make` 4+, `jq`, and `flock` are installed first. You can check platform-specific
-package notes anytime under [Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites).
+Make sure `restic`, `bash` 4.1+, `make` 4+, `jq`, and `flock` are installed first. Linux desktop and server
+distributions include recent versions in their standard package managers, so you can jump straight to cloning the
+repository. On `macOS` and `Synology DSM`, follow the matching preparation section below before installing. You can
+check platform-specific package lists anytime under
+[Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites).
+
+#### Preparing macOS
+
+Apple ships older versions of `Bash` and `GNU Make` and omits `restic`, `jq`, and `flock`. Install `restic`, `bash`,
+`make`, `jq`, and `flock` with [Homebrew](https://brew.sh/). To avoid replacing Apple's built-in `make`, Homebrew
+installs GNU Make 4+ under the name `gmake`, which is why the `macOS` note below runs `gmake` instead of `make`.
+
+Once those tools are installed, continue with the clone and install steps below using `gmake` in place of `make`. For
+optional tools such as `GNU Coreutils`, see [Optional Tools](#optional-tools); for a complete starter configuration,
+see [`docs/examples/macos/`](docs/examples/macos/).
+
+#### Preparing Synology DSM
+
+`Synology DSM` is designed as a lean storage system, so it omits `restic`, `jq`, `flock`, and a current `GNU Make` 4+.
+DSM 7 already ships `Bash` 4.4 and DSM 6 ships `Bash` 4.3, so `Bash` is ready to use. To supply the missing tools -
+especially `GNU Make` 4+ if you want to run `make install` directly on the NAS - pick one of these options:
+
+- **[Entware](https://github.com/Entware/Entware):** A community package manager that installs Unix command-line tools
+  under `/opt`, keeping them separate from Synology's system files. Follow the
+  [Entware Synology installation guide](https://github.com/Entware/Entware/wiki/Install-on-Synology-NAS), then install
+  `make`, `restic-go`, `jq`, and `flock` with `opkg`. Entware places GNU Make 4+ at `/opt/bin/make`, which is why the
+  Synology note below calls `/opt/bin/make`. On DSM 7, Synology's `Container Manager` may also use `/opt/containerd`, so
+  follow the guide carefully before modifying `/opt`. When backups run, `restic-fleet` keeps native DSM paths ahead of
+  `/opt/bin` so Entware utilities never override built-in DSM commands.
+- **[SynoCommunity](https://synocommunity.com/):** Adds third-party packages straight into DSM Package Center, including
+  [Restic](https://synocommunity.com/package/restic) and
+  [SynoCli Development Tools](https://synocommunity.com/package/synocli-dev), which bundles `GNU Make` 4+. Because
+  SynoCommunity does not provide standalone `jq` or `flock` packages, pair it with Entware for those two tools.
+- **Stage files from another machine:** Because `restic-fleet` is pure shell scripts with nothing to compile, you do not
+  need `make` on the NAS at all. On any `Linux` or `macOS` host with `GNU Make` 4+, run
+  `make install PREFIX=/usr/local DESTDIR=/tmp/restic-stage` and copy the staged `/usr/local` files onto the NAS. You
+  still need `restic`, `jq`, and `flock` installed on the NAS itself to run backups.
+
+For a complete starter configuration, see [`docs/examples/synology-dsm/`](docs/examples/synology-dsm/).
 
 Clone the repository and install the standalone `restic-fleet` binary, optional extensions, and optional `units` command
 under `~/.local`. Make sure `$HOME/.local/bin` is on your `PATH` so `restic-fleet` works from any shell:
@@ -141,68 +186,56 @@ cd restic-fleet
 make install PREFIX="$HOME/.local"
 ```
 
-On a Linux server, install system-wide into `/usr/local` instead:
+If you want a minimal core-only install or only selected extensions and commands, see
+[Minimal or Selective Installs](#minimal-or-selective-installs).
 
-```bash
-sudo make install PREFIX=/usr/local
-```
+> **Linux server:** Install system-wide into `/usr/local` instead of `~/.local`, using `sudo` when your account cannot
+> write to `/usr/local`:
+>
+> ```bash
+> sudo make install PREFIX=/usr/local
+> ```
 
-For minimal deployments that need only core backups, checks, pruning, copies, stats, and diagnostics without hooks,
-notifications, `MQTT`, or unit management, install only the standalone binary:
+> **macOS:** Run `gmake` instead of `make` so Homebrew's GNU Make 4+ is used instead of Apple's older built-in `make`.
+> See [Preparing macOS](#preparing-macos).
 
-```bash
-make install-core PREFIX="$HOME/.local"
-```
-
-To add a subset of optional runtime extensions under `lib/restic-fleet/extensions/`, pass a space-separated
-`EXTENSIONS` list choosing from `hooks`, `mqtt`, `notify`, and `scheduler`:
-
-```bash
-make install-extensions EXTENSIONS="notify mqtt" PREFIX="$HOME/.local"
-```
-
-To add the optional `units` CLI subcommand under `lib/restic-fleet/commands/units/`, run:
-
-```bash
-make install-commands COMMANDS="units" PREFIX="$HOME/.local"
-```
-
-> **macOS:** Run `gmake` instead of `make` when the built-in `make` is older than version 4.
-
-> **Synology DSM:** Install system-wide into `/usr/local`, and run `/opt/bin/make` when the built-in `make` is older
-> than version 4.
+> **Synology DSM:** Install system-wide into `/usr/local`. If you installed GNU Make 4+ via Entware, run `/opt/bin/make`
+> instead of `make`; if you used SynoCommunity's `SynoCli Development Tools`, run its `make` on your `PATH`; or stage
+> files from another machine with `DESTDIR` and copy them into `/usr/local`. See
+> [Preparing Synology DSM](#preparing-synology-dsm).
 
 ### 2. Create one repository file and lock it down
 
-Create your configuration folder and add `~/.config/restic-fleet/.env.restic.primary`. You can also copy and edit
-[`docs/examples/fedora-desktop/.env.restic.primary`](docs/examples/fedora-desktop/.env.restic.primary):
+- **Step 1:** Create `~/.config/restic-fleet` to hold your configuration files.
+- **Step 2:** Create `~/.config/restic-fleet/.env.restic.primary` with your repository location and password. Replace
+  the placeholder path and password with your own values. If you prefer to start from
+  [`docs/examples/fedora-desktop/.env.restic.primary`](docs/examples/fedora-desktop/.env.restic.primary), uncomment the
+  `cp` line instead and edit the copied values in place.
+- **Step 3:** Restrict permissions on the file to owner read and write only so other local accounts cannot read your
+  password. Every `restic-fleet` command checks file and parent-folder permissions before loading a config; it refuses
+  world-writable paths and warns when a secret file is readable by others.
+- **Step 4:** Initialize the repository once if it does not exist yet. Passing `-r` makes `restic` prompt for the
+  password interactively instead of using `set -a` and `set +a`, because `set -a` exports every variable in a sourced
+  file to all later commands in your shell session and `set +a` does not un-export variables that were already exported.
+  Restic's [Preparing a new repository](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) guide
+  covers URL formats for SFTP, S3, Backblaze B2, REST servers, and [`rclone`](https://rclone.org/) remotes.
 
 ```bash
+# Step 1: Create the configuration directory.
 mkdir -p ~/.config/restic-fleet
-```
 
-```bash
-RESTIC_REPOSITORY="/mnt/backup-drive/restic-primary"
-RESTIC_PASSWORD="REPLACE_WITH_STRONG_PASSWORD"
-```
+# Step 2: Create ~/.config/restic-fleet/.env.restic.primary using one of the two options below.
+# Option 2a: Copy the Fedora desktop starter from your restic-fleet checkout, then edit its URL and password.
+# cp docs/examples/fedora-desktop/.env.restic.primary ~/.config/restic-fleet/.env.restic.primary
+# Option 2b: Save these two lines into ~/.config/restic-fleet/.env.restic.primary with your own values.
+# RESTIC_REPOSITORY="/mnt/backup-drive/restic-primary"
+# RESTIC_PASSWORD="REPLACE_WITH_STRONG_PASSWORD"
 
-Lock down permissions right away so other local accounts cannot read your repository password. Every `restic-fleet`
-command checks file and parent-folder permissions before loading a config; it refuses world-writable paths and warns
-when a secret file is readable by others:
-
-```bash
+# Step 3: Restrict file permissions so only your account can read and edit the password.
 chmod 600 ~/.config/restic-fleet/.env.restic.primary
-```
 
-If this repository does not exist yet, initialize it once. Restic's
-[Preparing a new repository](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) guide covers URL
-formats for SFTP, S3, Backblaze B2, REST servers, and `rclone` remotes:
-
-```bash
-set -a
-source ~/.config/restic-fleet/.env.restic.primary
-set +a
-restic init
+# Step 4: Initialize the repository once using the same path and password as in .env.restic.primary.
+restic -r /mnt/backup-drive/restic-primary init
 ```
 
 ### 3. Choose what to back up
@@ -226,8 +259,8 @@ Next, create `~/.config/restic-fleet/.conf.backup.home`, following
 [`docs/examples/fedora-desktop/.conf.backup.home`](docs/examples/fedora-desktop/.conf.backup.home):
 
 ```bash
-# Reclaim space right after each backup on a single-host repository.
-# Switch to "forget" once multiple hosts share this repository.
+# Delete expired snapshots and reclaim disk space right after each backup on a single-host repository.
+# Switch to "forget" once multiple hosts share this repository so daily runs only mark old snapshots.
 BACKUP_PRUNE_MODE="forget-prune"
 _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
@@ -243,8 +276,9 @@ unset _exclude_file
 
 Those three built-in `restic-fleet::backup::*` calls do the repetitive work for you with no extra `source` line: they
 tag snapshots with your operating system, print a sorted `[+]` and `[-]` preview of which top-level folders are
-included or skipped, and fill in the `BACKUP_ARGS_*` `Bash` indexed arrays. Using indexed arrays keeps paths
-containing spaces intact and sets up standard daily, weekly, monthly, and yearly snapshot retention automatically.
+included or skipped as shown in [4. Run your first backup by hand](#4-run-your-first-backup-by-hand), and fill in the
+`BACKUP_ARGS_*` `Bash` indexed arrays. Using indexed arrays keeps paths containing spaces intact and sets up standard
+daily, weekly, monthly, and yearly snapshot retention automatically.
 
 If you ever want complete manual control, skip those helper calls and assign `BACKUP_ARGS_BACKUP`,
 `BACKUP_ARGS_COMPARE`, `BACKUP_ARGS_FORGET`, and `BACKUP_ARGS_STATS` directly; both styles are shown in the
@@ -261,7 +295,24 @@ restic-fleet backup \
     --conf-file ~/.config/restic-fleet/.conf.backup.home
 ```
 
-Once that finishes with `exit 0`, your data is safely backed up and you are ready to automate it.
+The block below is simulated example output with placeholder paths and values; your real output will differ based on
+your folders and `restic` version. The `[+]` and `[-]` preview lists top-level entries as included or skipped, with
+excluded lines dimmed on interactive terminals and prefixed with `<7>` under `journald`. On the first run, snapshot
+comparison is skipped until at least two snapshots exist, and `restic forget --prune` output follows:
+
+```text
+Top-level backup scope for '/home/alice':
+  [-] /home/alice/.cache       (excluded)
+  [+] /home/alice/.config
+  [+] /home/alice/.local
+  [+] /home/alice/Documents
+  [-] /home/alice/Downloads    (excluded)
+  [+] /home/alice/Pictures
+Skipping snapshot diff: fewer than 2 snapshots found (1).
+```
+
+Once that finishes cleanly with exit code `0`, meaning no errors, your data is safely backed up and you are ready to
+automate it.
 
 ### 5. Put it on a schedule
 
@@ -308,21 +359,47 @@ restic-fleet units status \
     --prefix "$HOME/.local"
 ```
 
+The block below is simulated example output from `restic-fleet units status` with placeholder timestamps and timer
+details:
+
+```text
+NEXT                         LEFT   LAST PASSED UNIT                                   ACTIVATES
+Thu 2026-12-24 00:14:22 UTC  11h    -    -      restic-backup-daily@home-primary.timer restic-backup-daily@home-primary.service
+Fri 2027-01-01 00:37:09 UTC  8 days -    -      restic-check-monthly@primary.timer     restic-check-monthly@primary.service
+
+2 timers listed.
+```
+
 > **Synology DSM 6:** Support is untested on live DSM 6 hosts. Skip `.conf.restic-fleet` and run `restic-fleet backup`
 > directly from DSM Control Panel Task Scheduler using `--config-dir` and `--instance`.
 
 ### 6. Check repository stats and the next scheduled run
 
-Finally, run `restic-fleet stats` against `home-primary` to confirm raw-data repository statistics print cleanly as
-`JSON`:
+Finally, run `restic-fleet stats` against `home-primary` to confirm stored repository size and snapshot statistics
+print a readable summary:
 
 ```bash
 restic-fleet stats --config-dir ~/.config/restic-fleet --instance home-primary
 ```
 
+The block below is simulated example output with placeholder numbers:
+
+```text
+Repository size:   10.00 GiB (10737418240 bytes)
+Uncompressed size: 14.00 GiB (15032385536 bytes)
+Compression:       1.4x (28.57% saved, 100% processed)
+Blobs:             4567
+Snapshots:         12
+Next run:          2026-12-13T01:00:00Z
+```
+
+Pass `--output=json` to `restic-fleet stats` or `restic-fleet check` when a script needs compact `JSON` output. `MQTT`
+payloads always stay compact `JSON`.
+
 When you pass `--instance` or `--backup-conf-name`, `restic-fleet stats` also checks active `systemd` system and user
 timers matching your backup job so it can publish the earliest upcoming `next_start` timestamp over `MQTT`. If no
-matching timer exists, it publishes `null` without error.
+matching timer exists, it prints `none` locally when the scheduler extension is installed and publishes `null` over
+`MQTT` without error.
 
 > **Synology DSM 6 and macOS:** Hosts without `systemctl` skip timer lookup and publish `null` for `next_start`.
 
@@ -360,15 +437,15 @@ restic-fleet::job::copy \
 
 ### Share One Repository Across Multiple Hosts
 
-When a laptop, a server, and a NAS all write to the same repository, letting every host run `prune` wastes time and
-creates unnecessary lock contention. Switch each host's `.conf.backup.*` to `BACKUP_PRUNE_MODE="forget"` so daily
-backups stay fast, serialize overlapping jobs on each host with `SCHED_FLOCK_FILE`, and schedule
-`restic-fleet::job::prune` weekly on a single always-on server. Staggering start windows across hosts keeps remote
-storage calm; see
+When a laptop, a server, and a NAS all write to the same repository, letting every host reclaim disk space with `prune`
+wastes time and causes hosts to wait on each other's locks. Switch each host's `.conf.backup.*` to
+`BACKUP_PRUNE_MODE="forget"` so daily backups only mark expired snapshots, set `SCHED_FLOCK_FILE` so jobs on the same
+host wait their turn on one lock file, and schedule `restic-fleet::job::prune` weekly on a single always-on server.
+Staggering start windows across hosts keeps remote storage calm; see
 [Multi-Host Staggered Scheduling Guidance](docs/schedulers.md#multi-host-staggered-scheduling-guidance).
 
-If you manage several machines from an infrastructure Git repository, add `restic-fleet` as a read-only submodule so
-every host runs the exact same pinned version:
+If you manage several machines from an infrastructure [Git](https://git-scm.com/) repository, add `restic-fleet` as a
+read-only submodule so every host runs the exact same pinned version:
 
 ```bash
 make -C vendor/restic-fleet install PREFIX=/usr/local
@@ -379,18 +456,19 @@ restic-fleet units enable --config /srv/app/restic/.conf.restic-fleet --workdir 
 ### Notifications, Uplink Checks, and Post-Upload Verification
 
 All alerts and safety hooks live right inside `.env.restic.<env>` so each repository controls its own rules. For
-example, a laptop can use desktop popups and wait for NetworkManager, while an offsite cloud repository pauses uploads
-during metered cellular failover and verifies uploaded data afterward:
+example, a laptop can use desktop popups and wait for [NetworkManager](https://networkmanager.dev/), while an offsite
+cloud repository pauses uploads during metered cellular failover and verifies uploaded data afterward:
 
-- **Notifications:** Set `REPO_NOTIFY_BACKENDS` to any space-separated mix of `notify-send`, `synology`, `mqtt`, or
-  `exec`. If a notification tool is missing or temporarily fails, `restic-fleet` logs a warning without breaking your
-  backup.
-- **Network and custom pre-flight checks:** Enable `REPO_PREFLIGHT_NM_ONLINE="true"` on desktops, or point
-  `REPO_PREFLIGHT_CMD` at your own mount or reachability check.
+- **Notifications:** Set `REPO_NOTIFY_BACKENDS` to any space-separated mix of
+  [`notify-send`](https://gitlab.gnome.org/GNOME/libnotify) for Linux desktop popups, `synology` for DSM alerts, `mqtt`
+  for broker messages, or `exec` for your own custom command. If a notification tool is missing or temporarily fails,
+  `restic-fleet` logs a warning without breaking your backup.
+- **Network and custom pre-flight checks:** Enable `REPO_PREFLIGHT_NM_ONLINE="true"` on desktops to wait for
+  NetworkManager to report online, or point `REPO_PREFLIGHT_CMD` at your own mount or reachability check.
 - **Pause cloud uploads on metered failover:** Define `MQTT_PREFLIGHT_TOPIC` and `MQTT_PREFLIGHT_CMD` once in
   `.env.mqtt.<env>`, then set `REPO_PREFLIGHT_MQTT="true"` only inside cloud `.env.restic.<env>` files. `restic-fleet`
-  reads one retained message from the broker and passes its free-form body to `MQTT_PREFLIGHT_CMD` on `stdin`; if the
-  check exits non-zero, cloud uploads skip cleanly while local LAN backups keep running.
+  reads the broker's last saved retained message on that topic and passes its body to `MQTT_PREFLIGHT_CMD` on `stdin`;
+  if that command returns a non-zero failure status, cloud uploads skip cleanly while local LAN backups keep running.
 - **Post-upload verification:** Set `REPO_POST_VERIFY_CMD` to verify remote storage after `backup`, `prune`, or `copy`
   before the job reports success.
 
@@ -410,7 +488,7 @@ exit codes, and secret scoping rules.
 ### Optional Home Assistant Monitoring over `MQTT`
 
 If you already run [Home Assistant](https://www.home-assistant.io/) and an `MQTT` broker, adding two lines to
-`.env.restic.<env>` turns on retained autodiscovery with zero manual YAML:
+`.env.restic.<env>` turns on automatic device setup using retained `MQTT` messages, with zero manual YAML:
 
 ```bash
 REPO_MQTT_ENABLED="true"
@@ -422,12 +500,42 @@ config file so it never shows up in process listings. Each run creates or update
 
 - One `Restic Backup: <conf>/<env>@<host>` device per backup job on each host, reporting state, size, compression,
   errors, and `next_start`.
-- One shared `Restic Repository: <env>` device linked via `via_device`, reporting repository-wide stats plus `check`,
-  `stats`, and `prune` states.
+- One shared `Restic Repository: <env>` device linked as each backup device's parent via `via_device`, reporting
+  repository-wide stats plus `check`, `stats`, and `prune` states.
 
-`restic backup --json` is stream-filtered line by line in constant memory, and `restic-fleet stats` buffers its `JSON`
-output before publishing so slow cloud scans never drop the broker connection. Full topic names and payloads live in the
+`restic backup --json` is filtered one line at a time so large backups stay light on memory, and `restic-fleet stats`
+waits for the full `JSON` response before opening the broker connection so slow cloud scans never drop it. Full topic
+names and payloads live in the
 [Telemetry & Discovery Contract](docs/configuration.md#opt-in-home-assistant-mqtt-autodiscovery--next-run-discovery).
+
+### Minimal or Selective Installs
+
+Run these targets from your `restic-fleet` checkout when you do not want the full `make install` bundle. On `macOS`,
+substitute `gmake` for `make`; on `Synology DSM`, use `/opt/bin/make` for Entware; and for a system-wide `Linux`
+server install, pass `PREFIX=/usr/local` with `sudo` when required. See
+[1. Install the shared commands](#1-install-the-shared-commands) for full platform details.
+
+- **Step 1:** Install only the standalone `restic-fleet` binary for minimal deployments that need core backups, checks,
+  pruning, copies, stats, and diagnostics without hooks, notifications, `MQTT`, or unit management.
+- **Step 2:** Optionally add runtime extensions under `lib/restic-fleet/extensions/`. Pass a space-separated
+  `EXTENSIONS` list choosing from `hooks` for pre-flight and post-upload checks, `mqtt` for broker reporting, `notify`
+  for alerts, and `scheduler` for next-run timer lookup.
+- **Step 3:** Optionally add the `units` CLI subcommand under `lib/restic-fleet/commands/units/` to generate and
+  manage native background schedules.
+
+```bash
+# Run from your restic-fleet checkout. Use gmake on macOS, /opt/bin/make on Synology DSM with Entware,
+# or prefix with sudo and set PREFIX=/usr/local for a system-wide Linux server install.
+
+# Step 1: Install only the standalone core binary.
+make install-core PREFIX="$HOME/.local"
+
+# Step 2: Optional - add selected runtime extensions: hooks, mqtt, notify, or scheduler.
+make install-extensions EXTENSIONS="notify mqtt" PREFIX="$HOME/.local"
+
+# Step 3: Optional - add the units CLI subcommand for scheduler management.
+make install-commands COMMANDS="units" PREFIX="$HOME/.local"
+```
 
 ## Examples
 
@@ -439,82 +547,137 @@ platform starter folder includes matching `.env.restic.*`, `.env.mqtt.default`, 
 ### Platform Starters
 
 - [`docs/examples/fedora-desktop/`](docs/examples/fedora-desktop/) - `systemd-user` workstation backups with
-  `nm-online` checks, `notify-send` alerts, GNOME suspend inhibition, and idle I/O priority.
+  [`nm-online`](https://networkmanager.dev/docs/api/latest/nm-online.html) checks, `notify-send` alerts,
+  [GNOME session](https://gitlab.gnome.org/GNOME/gnome-session) suspend inhibition, and idle I/O priority.
 - [`docs/examples/fedora-server/`](docs/examples/fedora-server/) - `systemd-system` server backups with
-  `/run/restic-fleet.flock` serialization, mount guards, weekly `prune`, a monthly cold-backup custom job, and `rclone`
-  post-upload verification.
+  `/run/restic-fleet.flock` serialization, checks that backup disks are mounted first, weekly `prune`, a monthly custom
+  job that stops apps for a full backup, and `rclone` post-upload verification.
 - [`docs/examples/synology-dsm/`](docs/examples/synology-dsm/) - `systemd-219` schedules for DSM 7, untested DSM 6 Task
-  Scheduler notes, DSM Log Center alerts, `[#]recycle` exclude handling, and live `synoconfbkp` `.dss` exports.
-- [`docs/examples/macos/`](docs/examples/macos/) - `launchd-daemon` plists under `~/.config/restic-fleet` with
-  `~/Library/Caches` lock serialization, `$HOME` backups, Homebrew `PATH` setup, `~/Library/Logs` rotation limits, and
-  a monthly Homebrew bundle custom job.
+  Scheduler notes, DSM Log Center alerts, `[#]recycle` exclude handling, and live Synology `.dss` configuration exports
+  via `synoconfbkp`.
+- [`docs/examples/macos/`](docs/examples/macos/) - `launchd-daemon` plists under `~/.config/restic-fleet` with a lock
+  file in `~/Library/Caches` to prevent overlapping jobs, `$HOME` backups, Homebrew `PATH` setup, `~/Library/Logs`
+  rotation limits, and a monthly Homebrew bundle custom job.
 
 ### Standalone Task Recipes
 
 All task recipes sit under [`docs/examples/recipes/`](docs/examples/recipes/) so you can mix them into any platform
 starter. Each `.conf.backup.*` and `.env.restic.*` file declares its execution mode at the top; see
 [Execution Modes & `sudo` Pitfalls](docs/configuration.md#execution-modes--sudo-pitfalls) for which examples need
-`root`, an unlocked desktop keyring, or manual `NOPASSWD` `sudo`:
+`root`, an unlocked desktop keyring, or manual `NOPASSWD` `sudo`.
+
+#### Desktop Keyring Credentials
+
+Use this repository file when you would rather keep repository URLs and passwords inside an unlocked `Linux` desktop
+Secret Service keyring instead of a plain-text `.env.restic.<env>` file. Because headless `systemd-system` and `root`
+services cannot reach a user keyring session, stick to `SCHED_BACKEND="systemd-user"` or an interactive desktop
+terminal; on headless servers, use `chmod 600` files or `git-crypt` instead.
 
 - [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring) - Reads repository URLs and
-  passwords from the Linux desktop Secret Service keyring via `secret-tool` under `systemd-user`, deriving the lookup
-  name automatically from the `.env.restic.<env>` filename suffix via preloaded `restic-fleet::*` helpers. For
-  interactive shell use, run `source "$(command -v restic-fleet)"` first.
-- Host PostgreSQL backups: [`docs/examples/recipes/.conf.backup.postgres`](docs/examples/recipes/.conf.backup.postgres)
-  for a staged full-cluster `pg_dumpall` dump,
-  [`docs/examples/recipes/.conf.backup.postgres-per-db`](docs/examples/recipes/.conf.backup.postgres-per-db) for staged
-  `globals.sql` plus per-database `pg_dump` files, and
-  [`docs/examples/recipes/.conf.backup.postgres-stream`](docs/examples/recipes/.conf.backup.postgres-stream) for
-  zero-disk Restic 0.17+ `--stdin-from-command` streaming as described in Restic's
-  [Reading data from stdin](https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin) guide.
-- Containerized PostgreSQL backups under Podman or Docker:
-  [`.conf.backup.postgres-podman`](docs/examples/recipes/.conf.backup.postgres-podman) for staged explicit databases,
-  [`.conf.backup.postgres-podman-auto`](docs/examples/recipes/.conf.backup.postgres-podman-auto) for staged dynamic
-  database discovery via `psql`, and
-  [`.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) for zero-disk
-  Restic 0.17+ `--stdin-from-command` streaming.
-- [`docs/examples/recipes/.conf.backup.openwrt`](docs/examples/recipes/.conf.backup.openwrt) and
-  [`docs/examples/recipes/.conf.backup.openwrt-luci`](docs/examples/recipes/.conf.backup.openwrt-luci) - Agentless
-  OpenWrt router backups pulled either over `SSH` via `sysupgrade -b -` or streamed over `HTTPS` LuCI with
-  `secret-tool` credentials.
-- [`docs/examples/recipes/.conf.backup.system`](docs/examples/recipes/.conf.backup.system) - Manual privileged backups
-  of `/root`, `/opt`, and `/etc` invoked as a regular user with scoped `sudo --preserve-env=...`, documenting
-  environment preservation, `$HOME` scoping, and cache ownership pitfalls.
+  passwords via [`secret-tool`](https://gitlab.gnome.org/GNOME/libsecret), deriving the lookup name automatically from
+  the `.env.restic.<env>` filename suffix using preloaded `restic-fleet::*` helpers. For interactive shell use, run
+  `source "$(command -v restic-fleet)"` first.
+
+#### Live Host PostgreSQL Backups
+
+Never back up live [PostgreSQL](https://www.postgresql.org/) data directories such as `/var/lib/postgresql` while the
+server is running, because copying active files in place can leave an unrecoverable cluster. These host recipes run
+logical dumps using `sudo -u postgres` for local socket peer authentication, either interactively with `sudo` or
+unattended under `root` services without `NoNewPrivileges=yes`. To drop `sudo` entirely, run the service as
+`User=postgres` or use `PGHOST`, `PGUSER`, and `PGPASSFILE`.
+
+- [`docs/examples/recipes/.conf.backup.postgres`](docs/examples/recipes/.conf.backup.postgres) - Writes a staged
+  full-cluster `pg_dumpall` dump to a private temporary folder; works on any Restic version.
+- [`docs/examples/recipes/.conf.backup.postgres-per-db`](docs/examples/recipes/.conf.backup.postgres-per-db) - Stages
+  `globals.sql` from `pg_dumpall --globals-only` plus one plain SQL dump per database for selective restores and better
+  Restic block deduplication across snapshots.
+- [`docs/examples/recipes/.conf.backup.postgres-stream`](docs/examples/recipes/.conf.backup.postgres-stream) - Streams
+  the cluster dump directly into Restic 0.17+ with zero local staging disk via `--stdin-from-command`, as described in
+  Restic's [Reading data from stdin](https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin)
+  guide.
+
+#### Live Containerized PostgreSQL Backups
+
+When [PostgreSQL](https://www.postgresql.org/) runs inside [Podman](https://podman.io/) or
+[Docker](https://www.docker.com/), these recipes run dumps from outside the container as the container owner with no
+`sudo`. Use `systemd-user` with lingering enabled for rootless `Podman`, or `root` and `systemd-system` for rootful
+`Podman` or `Docker`.
+
+- [`docs/examples/recipes/.conf.backup.postgres-podman`](docs/examples/recipes/.conf.backup.postgres-podman) - Stages
+  `globals.sql` plus plain SQL dumps for an explicit list of databases so you control exactly what is backed up.
+- [`docs/examples/recipes/.conf.backup.postgres-podman-auto`](docs/examples/recipes/.conf.backup.postgres-podman-auto) -
+  Queries `psql` dynamically to discover and stage every non-template database without updating the list as databases
+  come and go.
+- [`docs/examples/recipes/.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) -
+  Streams the cluster dump straight into Restic 0.17+ via `--stdin-from-command` with zero local staging disk.
+
+#### Remote OpenWrt Router Backups
+
+Routers rarely have enough storage or CPU to host a backup client directly. These recipes pull configuration archives
+from [OpenWrt](https://openwrt.org/) routers remotely from a `Linux`, `macOS`, or NAS backup host, so nothing extra
+needs to run `restic` on the router itself.
+
+- [`docs/examples/recipes/.conf.backup.openwrt`](docs/examples/recipes/.conf.backup.openwrt) - Pulls an archive over
+  `SSH` via `sysupgrade -b -` along with OpenWrt release metadata and installed package lists for rebuilding after a
+  fresh firmware flash. Runs unattended anywhere a passwordless `SSH` key is configured.
+- [`docs/examples/recipes/.conf.backup.openwrt-luci`](docs/examples/recipes/.conf.backup.openwrt-luci) - Streams backups
+  over `HTTPS` through OpenWrt's [LuCI](https://openwrt.org/docs/guide-user/luci/start) web interface using Restic
+  0.17+ `--stdin-from-command` and zero temporary files. Reads credentials from the desktop keyring via `secret-tool`
+  under `systemd-user` or an interactive desktop terminal, and optionally queries `luci-mod-rpc` for firmware version
+  tags.
+
+#### Privileged System Directory Backups
+
+System folders such as `/root`, `/opt`, and `/etc` require elevated read permissions, yet running `sudo restic-fleet`
+directly shifts `HOME` to `/root`, drops desktop keyring sessions, runs config shell code as `root`, and leaves
+root-owned logs and locks behind. This manual recipe keeps the wrapper unprivileged and elevates only the `restic`
+command.
+
+- [`docs/examples/recipes/.conf.backup.system`](docs/examples/recipes/.conf.backup.system) - Runs from a regular user
+  account using scoped `sudo --preserve-env=...`, and documents `env_reset` variable preservation, `$HOME` scoping for
+  `restic-fleet::backup::preview --sudo --home /root`, and separate cache ownership pitfalls.
 
 ## Supported Platforms and Prerequisites
 
 Every platform runs the exact same `restic-fleet` binary and hands scheduling off to its native service manager or task
 scheduler:
 
-| Platform         | Scheduler Mode                 | Where Schedules Live                             | Key Differences                                                         |
-| :--------------- | :----------------------------- | :----------------------------------------------- | :---------------------------------------------------------------------- |
-| `Linux` desktop  | `SCHED_BACKEND=systemd-user`   | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user` | Unprivileged, catches up after sleep, optional suspend inhibition       |
-| `Linux` server   | `SCHED_BACKEND=systemd-system` | `/etc/systemd/system`                            | `systemd` 245+ timers, randomized delays, mount guards, SELinux relabel |
-| `Synology DSM 7` | `SCHED_BACKEND=systemd-219`    | `/etc/systemd/system`                            | `systemd` 219 with `shuf` jitter; DSM paths stay ahead of `/opt/bin`    |
-| `Synology DSM 6` | DSM Task Scheduler             | DSM Control Panel                                | Untested; CLI only on `Bash` 4.3, no `restic-fleet units`               |
-| `macOS` server   | `SCHED_BACKEND=launchd-daemon` | `/Library/LaunchDaemons`                         | Runs logged out, Homebrew `Bash` 4.1+, rotates logs with `gzip`           |
-| `macOS` desktop  | `SCHED_BACKEND=launchd-agent`  | `~/Library/LaunchAgents`                         | Runs as your user without `sudo`, uses Homebrew `Bash` 4.1+, rotates logs |
+| Platform         | Scheduler Mode                 | Where Schedules Live                             | Key Differences                                                                                                |
+| :--------------- | :----------------------------- | :----------------------------------------------- | :------------------------------------------------------------------------------------------------------------- |
+| `Linux` desktop  | `SCHED_BACKEND=systemd-user`   | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user` | Unprivileged, catches up after sleep, optional suspend inhibition                                              |
+| `Linux` server   | `SCHED_BACKEND=systemd-system` | `/etc/systemd/system`                            | `systemd` 245+ timers, randomized delays, mount checks, automatic [SELinux](https://selinuxproject.github.io/) |
+| `Synology DSM 7` | `SCHED_BACKEND=systemd-219`    | `/etc/systemd/system`                            | `systemd` 219 with random `shuf` delays; DSM paths stay ahead of `/opt/bin`                                    |
+| `Synology DSM 6` | DSM Task Scheduler             | DSM Control Panel                                | Untested; CLI only on `Bash` 4.3, no `restic-fleet units`                                                      |
+| `macOS` server   | `SCHED_BACKEND=launchd-daemon` | `/Library/LaunchDaemons`                         | Runs logged out, Homebrew `Bash` 4.1+, rotates logs with [`gzip`](https://www.gnu.org/software/gzip/)          |
+| `macOS` desktop  | `SCHED_BACKEND=launchd-agent`  | `~/Library/LaunchAgents`                         | Runs as your user without `sudo`, uses Homebrew `Bash` 4.1+, rotates logs                                      |
 
 ### Required Tools
 
-- **Core tools:** [`restic`](https://restic.net/), [`bash`](https://www.gnu.org/software/bash/) 4.1+,
-  [`make`](https://www.gnu.org/software/make/) 4+, [`jq`](https://jqlang.org/), and
-  [`flock`](https://man7.org/linux/man-pages/man1/flock.1.html).
+- **Core tools:** [`restic`](https://restic.net/) for backups, [`bash`](https://www.gnu.org/software/bash/) 4.1+ to run
+  the scripts, [`make`](https://www.gnu.org/software/make/) 4+ to install files, [`jq`](https://jqlang.org/) to process
+  `JSON` output, and [`flock`](https://man7.org/linux/man-pages/man1/flock.1.html) for local lock files.
 - **Built-in OS tools:** `awk`, `date`, `find`, `readlink`, and `sort`, plus `systemctl` on `Linux` and
   `Synology DSM 7`, or `plutil` and `launchctl` on `macOS`.
 
-> **Synology DSM:** Install `restic`, `jq`, `flock`, and Entware `make` 4+ when installing directly on the NAS. `Bash`
-> 4.4 is built in on DSM 7 and `Bash` 4.3 on DSM 6; DSM 6 has no `systemctl`.
+> **Linux server:** Install `restic`, `bash` 4.1+, `make` 4+, `jq`, and `flock` with your distribution package manager.
+> `systemd` 245+ is standard on current server distributions, and `SELinux` labels are restored automatically during
+> `make install` when `DESTDIR` is empty.
 
-> **macOS:** Install `restic`, `bash` 4.1+, `make` 4+, `flock`, and `jq` via [Homebrew](https://brew.sh/).
+> **Synology DSM:** Install `restic-go`, `jq`, `flock`, and `make` via [Entware](https://github.com/Entware/Entware),
+> optionally using [SynoCommunity](https://synocommunity.com/) for `Restic` and `GNU Make` 4+, or stage the installation
+> from another machine with `DESTDIR`. `Bash` 4.4 is built in on DSM 7 and `Bash` 4.3 on DSM 6; DSM 6 has no
+> `systemctl`. See [Preparing Synology DSM](#preparing-synology-dsm).
+
+> **macOS:** Install `restic`, `bash` 4.1+, `make` 4+, `flock`, and `jq` via [Homebrew](https://brew.sh/). See
+> [Preparing macOS](#preparing-macos).
 
 ### Optional Tools
 
-- **MQTT telemetry, alerts, and uplink checks:** [`mosquitto_pub`](https://mosquitto.org/man/mosquitto_pub-1.html) and
+- **MQTT telemetry, alerts, and metered-connection checks:** [`mosquitto_pub`](https://mosquitto.org/man/mosquitto_pub-1.html) and
   [`mosquitto_sub`](https://mosquitto.org/man/mosquitto_sub-1.html) from [Eclipse Mosquitto](https://mosquitto.org/).
 - **Cloud remotes and post-upload checks:** [`rclone`](https://rclone.org/).
-- **Bounded unlock timeouts:** `timeout` on `Linux` and `Synology DSM`, or Homebrew `coreutils` for `gdate` and
-  `timeout` on `macOS`.
+- **Timeouts for automatic `restic unlock`:** `timeout` on `Linux` and `Synology DSM`, or Homebrew
+  [GNU Coreutils](https://www.gnu.org/software/coreutils/) for `gdate` and `timeout` on `macOS`.
 - **Linux desktop sessions:** [`notify-send`](https://gitlab.gnome.org/GNOME/libnotify) for alerts,
   [`nm-online`](https://networkmanager.dev/docs/api/latest/nm-online.html) for network checks,
   [`gnome-session-inhibit`](https://gitlab.gnome.org/GNOME/gnome-session) to prevent sleep during backups, and
@@ -530,53 +693,57 @@ scheduler:
 You can call any subcommand directly from your terminal for ad-hoc backups, diagnostics, scheduler management, or
 Synology DSM 6 Task Scheduler entries:
 
-| Command               | What It Does                                                   | Primary Flags                                                                             |
-| :-------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
-| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats` |
-| `restic-fleet stats`  | Collects buffered raw-data stats and discovers next timer run  | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`                          |
-| `restic-fleet check`  | Verifies repository integrity and samples stored data          | `--env-file`, `--subset <size\|none>`                                                     |
-| `restic-fleet prune`  | Reclaims space from forgotten snapshots                        | `--env-file`, `--with-stats`                                                              |
-| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo  | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                        |
-| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                         |
-| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units      | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`      |
+| Command               | What It Does                                                       | Primary Flags                                                                              |
+| :-------------------- | :----------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check     | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats`  |
+| `restic-fleet stats`  | Collects repository size stats and discovers the next timer run    | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`, `--output <human\|json>` |
+| `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`                            |
+| `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`                                                               |
+| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                         |
+| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                          |
+| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`       |
 
 To browse snapshots or restore files interactively, source `.env.restic.<env>` and follow Restic's
 [Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide.
 
 ### Exit Codes
 
-Every command returns consistent exit codes so schedulers, wrapper scripts, and alerting tools know what happened:
+Every command returns consistent exit codes so schedulers, wrapper scripts, and alerting tools know what happened.
+Codes `3` and `11` come straight from `restic`; see Restic's official
+[Exit codes](https://restic.readthedocs.io/en/stable/075_scripting.html#exit-codes) guide for the full upstream list.
+State labels such as `Idle`, `Partial`, `Skipped`, and `Running` apply when `Home Assistant` `MQTT` monitoring is turned
+on:
 
-| Exit Code      | What Happened                                                                                                              |
-| :------------- | :------------------------------------------------------------------------------------------------------------------------- |
-| `0`            | Command and all enabled follow-up steps succeeded, publishing `Idle`                                                       |
-| `1`            | Invalid CLI flag, permission or ciphertext error, missing prerequisite, JSON failure, or non-zero `check` error count      |
-| `3`            | `backup` saved a snapshot with unreadable source files, completed retention and stats, published `Partial`, and warned     |
-| `11`           | External repository lock held after `--retry-lock`; `restic unlock` is skipped; `backup`/`copy` fail, `check`/`prune` skip |
-| `143`          | Graceful `SIGTERM` stop; cleans temp files, reverts active `Running` state to `Idle`, and warns                            |
-| Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh             |
+| Exit Code      | Meaning                               | What `restic-fleet` Does                                                                                               |
+| :------------- | :------------------------------------ | :--------------------------------------------------------------------------------------------------------------------- |
+| `0`            | Success                               | Command and all enabled follow-up steps finished cleanly; sets state to `Idle`                                         |
+| `1`            | Setup, validation, or check error     | Fails on bad flags, unsafe permissions, locked `git-crypt` files, missing tools, bad `JSON`, or `restic check` errors  |
+| `3`            | Partial backup from `restic backup`   | Some files were unreadable; finishes snapshot cleanup and stats, sets `Partial`, and warns; fatal on follow-up steps   |
+| `11`           | Repository locked by another host     | Waited through `--retry-lock` and skips `restic unlock` for safety; `backup` and `copy` fail, `check` and `prune` skip |
+| `143`          | Stop request via `SIGTERM`            | Sent by `systemctl stop` or shutdown; unlocks if active, cleans temp files, reverts `Running` to `Idle`, and warns     |
+| Other non-zero | Any other upstream or hook failure    | Passes through the exact code from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh      |
 
 ### Common `Makefile` Targets
 
 Use `make` from your `restic-fleet` checkout to install or remove files and run checks:
 
-| `Makefile` Target    | Action                                                                                        |
-| :------------------- | :-------------------------------------------------------------------------------------------- |
-| `install`            | Install core, selected `EXTENSIONS`, and selected `COMMANDS`, all by default                  |
-| `install-core`       | Install only the standalone `restic-fleet` binary into `PREFIX/bin`                           |
-| `install-extensions` | Install selected `EXTENSIONS` into `PREFIX/lib/restic-fleet/extensions`                       |
-| `install-commands`   | Install selected `COMMANDS` such as `units` into `PREFIX/lib/restic-fleet/commands`           |
-| `uninstall`          | Remove installed `restic-fleet` binary, extensions, commands, and empty directories           |
-| `check`              | Run `shellcheck`, `shfmt -d`, `build/check-pii.sh`, and the isolated Bats unit test suite     |
-| `help`               | Print a grouped summary of available `Makefile` targets                                       |
+| `Makefile` Target    | Action                                                                                                                                                                        |
+| :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `install`            | Install core, selected `EXTENSIONS`, and selected `COMMANDS`, all by default                                                                                                  |
+| `install-core`       | Install only the standalone `restic-fleet` binary into `PREFIX/bin`                                                                                                           |
+| `install-extensions` | Install selected `EXTENSIONS` into `PREFIX/lib/restic-fleet/extensions`                                                                                                       |
+| `install-commands`   | Install selected `COMMANDS` such as `units` into `PREFIX/lib/restic-fleet/commands`                                                                                           |
+| `uninstall`          | Remove installed `restic-fleet` binary, extensions, commands, and empty directories                                                                                           |
+| `check`              | Run [`shellcheck`](https://www.shellcheck.net/), [`shfmt`](https://github.com/mvdan/sh), `build/check-pii.sh`, and [Bats](https://github.com/bats-core/bats-core) unit tests  |
+| `help`               | Print a grouped summary of available `Makefile` targets                                                                                                                       |
 
 `Makefile` manages only file installation and checks; scheduler lifecycle actions run through `restic-fleet units`.
 When removing an installation that manages live schedules, run `restic-fleet units uninstall` with your manifest
 options before running `make uninstall` so managed units are disabled and removed first. `restic-fleet doctor` reports
 the core runtime as self-contained and lists optional extensions and the `units` command as installed or absent without
 failing when unused; it exits `1` only when required tools are missing or `--config` points to a configuration that
-enables a missing extension. When `units` runs, `commands/units/manage.sh` is sourced in-process inside a subshell to
-reuse loaded core helpers directly.
+enables a missing extension. When `units` runs, it loads `commands/units/manage.sh` in the same process so it can reuse
+loaded core helpers directly.
 
 ## Reference Guides
 
@@ -602,6 +769,51 @@ If your home network uses an LTE modem for internet failover,
 Pair it with `MQTT_PREFLIGHT_TOPIC` and `MQTT_PREFLIGHT_CMD` in `.env.mqtt.<env>` plus `REPO_PREFLIGHT_MQTT="true"` in
 cloud repository files, and offsite cloud uploads pause automatically on metered cellular data while local LAN backups
 carry on uninterrupted.
+
+## External Projects and Tools
+
+Every external project, platform, and tool mentioned in this README is listed here with its official upstream link:
+
+- [Bash](https://www.gnu.org/software/bash/) - shell interpreter running `restic-fleet` and its config files.
+- [Bats](https://github.com/bats-core/bats-core) - automated shell testing framework used by `make check`.
+- [Docker](https://www.docker.com/) - container runtime supported by the PostgreSQL container recipes.
+- [Eclipse Mosquitto](https://mosquitto.org/) - `MQTT` tools providing `mosquitto_pub` and `mosquitto_sub`.
+- [Entware](https://github.com/Entware/Entware) - community package manager installing Unix tools under `/opt`, with
+  its [Synology DSM install guide](https://github.com/Entware/Entware/wiki/Install-on-Synology-NAS).
+- [`flock`](https://man7.org/linux/man-pages/man1/flock.1.html) - local file-locking utility from `util-linux`.
+- [Git](https://git-scm.com/) - version control system used for cloning and submodule deployments.
+- [`git-crypt`](https://github.com/AGWA/git-crypt) - transparent Git file encryption checked before loading configs.
+- [GNOME session](https://gitlab.gnome.org/GNOME/gnome-session) - desktop tool providing `gnome-session-inhibit`.
+- [GNU Coreutils](https://www.gnu.org/software/coreutils/) - utilities providing `timeout` and macOS `gdate`.
+- [GNU Make](https://www.gnu.org/software/make/) - build tool driving installation, uninstall, and verification.
+- [`gzip`](https://www.gnu.org/software/gzip/) - compression utility used for macOS `launchd` log rotation.
+- [Home Assistant](https://www.home-assistant.io/) - home automation platform receiving optional `MQTT` discovery.
+- [Homebrew](https://brew.sh/) - macOS package manager supplying `Bash`, `GNU Make` as `gmake`, `restic`, `jq`, and
+  `flock`.
+- [`jq`](https://jqlang.org/) - command-line `JSON` processor used for telemetry and stats handling.
+- [`launchd`](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Introduction/Introduction.html) -
+  macOS background daemon and agent scheduler.
+- [libnotify](https://gitlab.gnome.org/GNOME/libnotify) - Linux desktop alert library providing `notify-send`.
+- [libsecret](https://gitlab.gnome.org/GNOME/libsecret) - Linux Secret Service client providing `secret-tool`.
+- [libxml2](https://gitlab.gnome.org/GNOME/libxml2) - XML toolkit providing `xmllint` for plist validation on Linux.
+- [Linux](https://www.kernel.org/) - operating system kernel supporting desktop and server `systemd` setups.
+- [LuCI](https://openwrt.org/docs/guide-user/luci/start) - OpenWrt web interface used by the `HTTPS` backup recipe.
+- [macOS](https://support.apple.com/macos) - Apple desktop and server operating system using `launchd`.
+- [`MQTT`](https://mqtt.org/) - lightweight publish-subscribe messaging protocol for telemetry and uplink gating.
+- [NetworkManager](https://networkmanager.dev/) - Linux network manager providing `nm-online`.
+- [OpenWrt](https://openwrt.org/) - router firmware targeted by the remote router backup recipes.
+- [Podman](https://podman.io/) - container runtime supported by the PostgreSQL container recipes.
+- [PostgreSQL](https://www.postgresql.org/) - relational database covered by the host and container backup recipes.
+- [`rclone`](https://rclone.org/) - cloud storage sync tool used for remote backends and post-upload checks.
+- [Restic](https://restic.net/) - deduplicating encrypted backup engine wrapped by `restic-fleet`.
+- [SELinux](https://selinuxproject.github.io/) - Linux security framework handled automatically during `make install`.
+- [ShellCheck](https://www.shellcheck.net/) - static analysis tool checking shell scripts in `make check`.
+- [`shfmt`](https://github.com/mvdan/sh) - shell script formatter verified during `make check`.
+- [SynoCommunity](https://synocommunity.com/) - DSM Package Center community source offering
+  [Restic](https://synocommunity.com/package/restic) and
+  [SynoCli Development Tools](https://synocommunity.com/package/synocli-dev).
+- [Synology DSM](https://www.synology.com/dsm) - DiskStation Manager NAS operating system for DSM 7 and DSM 6.
+- [`systemd`](https://systemd.io/) - Linux and Synology DSM 7 service and timer manager.
 
 ## License
 

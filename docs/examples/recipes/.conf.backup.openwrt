@@ -1,5 +1,5 @@
 # shellcheck shell=bash disable=SC2034
-# Agentless OpenWrt router backup pulled over SSH from a Linux, macOS, or NAS host.
+# Remote OpenWrt router backup pulled over SSH from a Linux, macOS, or NAS host.
 # Execution mode: Unattended (any scheduler backend or interactive user with passwordless SSH key; no sudo).
 #
 # What this recipe backs up:
