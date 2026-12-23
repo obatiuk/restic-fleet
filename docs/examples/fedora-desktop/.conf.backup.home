@@ -1,11 +1,8 @@
 # shellcheck shell=bash disable=SC2034
 # Backup specification for $HOME on a Fedora desktop.
+# Execution mode: Unattended (systemd-user, regular user; no sudo).
 # Copy to ~/.config/restic-fleet/.conf.backup.home and pair with an `.env.restic.<env>` file
 # using `--instance home-<env>`.
-
-# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
-# shellcheck source=src/lib/backup-helpers.sh
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
 
 # Run `forget --prune` right after each backup on dedicated single-machine desktop repositories;
 # switch to "forget" when multiple hosts share the target repository.

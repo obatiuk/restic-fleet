@@ -5,13 +5,14 @@ previewing rendered units with `DESTDIR`, or planning staggered multi-host fleet
 
 ## Manifest Structure (`.conf.restic-fleet`)
 
-`scripts/manage-units.sh` reads a declarative `Bash` manifest (`.conf.restic-fleet`), validates every directive against
-the selected `SCHED_BACKEND`, renders `__TOKEN__` templates via `scripts/render-template.awk` (`POSIX` `awk`),
-validates rendered units, diff-installs changes, prunes orphaned units, and reloads the scheduler.
+`restic-fleet units` sources `src/lib/commands/units/manage.sh` in-process inside a subshell, reads a declarative
+`Bash` manifest (`.conf.restic-fleet`), validates every directive against the selected `SCHED_BACKEND`, renders
+`__TOKEN__` templates via `src/lib/commands/units/render-template.awk` (`POSIX` `awk`), validates rendered units,
+diff-installs changes, prunes orphaned units, and reloads the scheduler.
 
 Relative paths in `SCHED_CONFIG_DIR`, `SCHED_UNIT_DIR`, `SCHED_MANIFEST_FILE`, `SCHED_WORKING_DIR`, `SCHED_CACHE_DIR`,
 `SCHED_XDG_CACHE_HOME`, `LAUNCHD_LOG_DIR`, and per-job `--working-dir` and `--cache-dir` options are resolved relative
-to `--workdir` (`WORKDIR` in `Makefile`).
+to `--workdir`.
 
 ### Global Manifest Variables (`41` Directives)
 
@@ -62,8 +63,8 @@ to `--workdir` (`WORKDIR` in `Makefile`).
 ## Job Declarations (`restic-fleet::job::*`)
 
 Declare scheduled jobs in `.conf.restic-fleet` by calling the namespaced `restic-fleet::job::*` functions provided by
-`scripts/manage-units.sh` during manifest loading. Every option accepts both `--flag value` and `--flag=value`, and
-validation errors report the exact `<file>:<line>` location in `.conf.restic-fleet`.
+`src/lib/commands/units/manage.sh` during manifest loading. Every option accepts both `--flag value` and
+`--flag=value`, and validation errors report the exact `<file>:<line>` location in `.conf.restic-fleet`.
 
 | Function                    | Required Flags                                               | Rendered `systemd` Units                                       | Rendered `launchd` Plist                        |
 | :-------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------- | :---------------------------------------------- |
@@ -126,14 +127,17 @@ Boolean options use standard GNU `--flag` (`true`) and `--no-flag` (`false`) syn
 | `--label <label>`                  | All (`launchd-*`)                       | Overrides the generated `launchd` plist `<key>Label</key>` and filename                        |
 | `--description <text>`             | `custom` (`systemd-*`)                  | Custom `[Unit]` `Description=` for custom jobs (ignored by `launchd-*`)                        |
 | `--with-stats` / `--no-with-stats` | `backup`, `prune`, `copy`               | Appends `--with-stats` (`--no-with-stats` suppresses `launchd` default)                        |
-| `--tag <tag>`                      | `copy`                                  | Repeatable; passes `--tag <tag>` to `restic-copy`                                              |
-| `--host <host>`                    | `copy`                                  | Repeatable; passes `--host <host>` to `restic-copy`                                            |
-| `-- <arg>...`                      | `backup`, `check`, `prune`, `copy`      | Literal extra flags appended to the agent command (for example `-- --prune-mode forget-prune`) |
+| `--tag <tag>`                      | `copy`                                  | Repeatable; passes `--tag <tag>` to `restic-fleet copy`                                        |
+| `--host <host>`                    | `copy`                                  | Repeatable; passes `--host <host>` to `restic-fleet copy`                                      |
+| `-- <arg>...`                      | `backup`, `check`, `prune`, `copy`      | Literal extra flags appended to the command (for example `-- --prune-mode forget-prune`)       |
 
 On `systemd`, whenever jobs in the same template group differ in calendar, timer options, or service options (or set
-per-job overrides such as `--cache-dir`), `manage-units.sh` emits a minimal `<unit>.d/10-restic-fleet.conf` drop-in.
+per-job overrides such as `--cache-dir`), `restic-fleet units` emits a minimal `<unit>.d/10-restic-fleet.conf` drop-in.
 Conflicting service options (including `--cache-dir`) or `--from` values for the same instance across schedules fail
 validation immediately.
+
+All rendered `ExecStart=` lines and `launchd` `<key>ProgramArguments</key>` entries invoke `<BIN_DIR>/restic-fleet`
+followed by the subcommand (`backup`, `check`, `copy`, `prune`, or `stats`).
 
 ## Opt-In Cache Directory Isolation
 
@@ -144,7 +148,7 @@ OS cache directory.
 
 ### Isolation Modes (`SCHED_CACHE_ISOLATION`)
 
-When `SCHED_CACHE_DIR` is set, `manage-units.sh` injects `RESTIC_CACHE_DIR` into rendered `systemd` service templates
+When `SCHED_CACHE_DIR` is set, `restic-fleet units` injects `RESTIC_CACHE_DIR` into rendered `systemd` service templates
 (including `restic-stats@.service`), `systemd` custom services, and `launchd` plists according to
 `SCHED_CACHE_ISOLATION` (defaulting to `user-env`):
 
@@ -196,7 +200,7 @@ For `user` and `user-env` isolation, `<user>` defaults per `SCHED_BACKEND` unles
      in [docs/configuration.md](configuration.md) for runtime environment details.
 - **Triggered `restic-stats@` units & drop-ins**: On `systemd`, `restic-stats@.service` inherits the template
   `XDG_CACHE_HOME` and isolated `RESTIC_CACHE_DIR` (`%i` matches `restic-backup@%i.service`). When a `backup` job sets
-  `--cache-dir <dir>` and `SCHED_STATS_ENABLED="true"`, `manage-units.sh` emits matching
+  `--cache-dir <dir>` and `SCHED_STATS_ENABLED="true"`, `restic-fleet units` emits matching
   `Environment="RESTIC_CACHE_DIR=..."` drop-ins for both `restic-backup@<instance>.service.d/10-restic-fleet.conf` and
   `restic-stats@<instance>.service.d/10-restic-fleet.conf`. On `launchd`, inline `--with-stats` inherits the backup
   plist's `EnvironmentVariables`.
@@ -249,7 +253,8 @@ Commented `launchd` priority equivalent (`launchd-daemon` and `launchd-agent`):
 > - **`NoNewPrivileges=yes` breaks `sudo` and `setcap`**: Blocks privilege acquisition across `execve(2)`, which breaks
 >   `sudo` in `REPO_RESTIC_CMD`, `sudo` inside hook or notification commands, and `restic` binaries granted capabilities
 >   with `setcap` (for example `cap_dac_read_search+ep`). Omit `NoNewPrivileges=yes` whenever any step uses `sudo` or
->   file capabilities.
+>   file capabilities. See [Execution Modes & `sudo` Pitfalls](configuration.md#execution-modes--sudo-pitfalls) for
+>   `NOPASSWD`, `env_reset`, cache-ownership, and no-TTY notes.
 > - **`ProtectHome=` breaks `/root/.cache` and home backups**: `ProtectHome=yes` and `ProtectHome=read-only` block
 >   writes to `/root/.cache/restic` (the default cache path when running as `root`) and hide or freeze `/home` and
 >   `/root`. Leave `ProtectHome=` unset when backing up `/home` or `/root`, and set `SCHED_CACHE_DIR` (plus
@@ -280,13 +285,14 @@ Compatibility notes by scheduler dialect:
 ### `systemd-219` (`Synology DSM 7`) & `Synology DSM 6` Note
 
 - **Synology DSM 6 (`Bash 4.3`, Upstart; untested on live DSM 6 hosts)**: DSM 6 does not include `systemd`, so
-  `scripts/manage-units.sh` is not used on DSM 6. Install the runtime scripts with `make install-scripts` and invoke
-  `restic-backup`, `restic-check`, `restic-prune`, `restic-copy`, and `restic-stats` directly from DSM Task Scheduler
-  against your `.env.restic.*` and `.conf.backup.*` files (`restic-stats` cleanly publishes `next_start: null` when
-  `systemctl` is absent).
+  `restic-fleet units` is not used on DSM 6. Install only the standalone core with `make install-core` (plus any
+  opted-in runtime extensions via `make install-extensions EXTENSIONS="hooks mqtt notify"`) and invoke
+  `restic-fleet backup`, `restic-fleet check`, `restic-fleet prune`, `restic-fleet copy`, and `restic-fleet stats`
+  directly from DSM Task Scheduler against your `.env.restic.*` and `.conf.backup.*` files (`restic-fleet stats` cleanly
+  publishes `next_start: null` when `systemctl` is absent or omits it when `scheduler.sh` is not installed).
 - **`systemd 219` guards (`Synology DSM 7`)**: `systemd 219` does not support `RandomizedDelaySec=`, `ExecCondition=`,
   `StartLimitIntervalSec=`, active `Restart=` policies on `Type=oneshot` services (introduced in `systemd 244+`), or
-  `CacheDirectory=` / `CacheDirectoryMode=` (introduced in `systemd 235+`); `manage-units.sh` rejects all of them in
+  `CacheDirectory=` / `CacheDirectoryMode=` (introduced in `systemd 235+`); `restic-fleet units` rejects all of them in
   manifest variables, `--randomized-delay`, `SYSTEMD_SERVICE_EXTRA`/`SYSTEMD_UNIT_EXTRA`, and rendered unit validation.
   Use `SCHED_CACHE_DIR` for explicit cache isolation on `systemd-219`.
 - `SYSTEMD_START_LIMIT_BURST` and `SYSTEMD_START_LIMIT_INTERVAL_SEC` (finite durations or `0`) remain supported on
@@ -312,8 +318,8 @@ Compatibility notes by scheduler dialect:
   while `StartLimitIntervalSec=` and `StartLimitBurst=` render in `[Unit]`. Size `SYSTEMD_START_LIMIT_INTERVAL_SEC`
   above `SYSTEMD_RESTART_SEC * SYSTEMD_START_LIMIT_BURST` so rapid failure loops trip the burst cap. `Restart=always`
   and `Restart=on-success` are rejected because `systemd` forbids them on `Type=oneshot` services.
-- When `DESTDIR` is empty and `SELinux` is enforcing (`selinuxenabled`), `install-scripts` and `install-units`
-  automatically run `restorecon -RF` on installed files.
+- When `DESTDIR` is empty and `SELinux` is enforcing (`selinuxenabled`), `install-core`, `install-extensions`,
+  `install-commands`, `install`, and `restic-fleet units install` automatically run `restorecon -RF` on installed files.
 
 ### `systemd-user` (`Linux` Desktops)
 
@@ -344,7 +350,8 @@ Compatibility notes by scheduler dialect:
     `<dict>` entries.
 - When `SCHED_STATS_ENABLED="true"` (default), `restic-fleet::job::backup` entries automatically pass `--with-stats`
   inline unless overridden with `--no-with-stats`.
-- `enable-units` runs `launchctl bootout` (ignoring unloaded errors), `launchctl bootstrap`, and `launchctl enable`
+- `restic-fleet units enable` runs `launchctl bootout` (ignoring unloaded errors), `launchctl bootstrap`, and
+  `launchctl enable`
   against `system` (`launchd-daemon`) or `gui/<uid>` (`launchd-agent`; override with `LAUNCHD_AGENT_UID` if needed).
 - Setting `LAUNCHD_LOG_DIR` populates `StandardOutPath`, `StandardErrorPath`, and `RESTIC_FLEET_LOG_DIR` (activating
   automatic `gzip` `copytruncate` rotation inside every agent), while optional `LAUNCHD_LOG_MAX_BYTES` and
@@ -370,34 +377,41 @@ Compatibility notes by scheduler dialect:
 
 ## Lifecycle, Orphan Pruning & `DESTDIR` Staging
 
-- **Manifest tracking & orphan cleanup**: Every `install-units` run writes a sorted list of managed relative paths to
-  `.restic-fleet.manifest` (or `SCHED_MANIFEST_FILE`). When you rename or remove a job from `.conf.restic-fleet`, the
-  next `install-units` run stops/disables the obsolete unit (on live installs), deletes the orphaned unit or drop-in
-  file, removes empty `.d` directories, and reloads `systemd` only when files changed.
-- **Drift verification**: `make check-units CONFIG=... WORKDIR=... PREFIX=...` checks that every required `restic-*`
-  binary exists and is executable, every installed unit matches rendered output byte-for-byte, and
-  `.restic-fleet.manifest` contains no missing or orphaned entries.
+- **Manifest tracking & orphan cleanup**: Every `restic-fleet units install` run writes a sorted list of managed
+  relative paths to `.restic-fleet.manifest` (or `SCHED_MANIFEST_FILE`). When you rename or remove a job from
+  `.conf.restic-fleet`, the next `restic-fleet units install` run stops/disables the obsolete unit (on live installs),
+  deletes the orphaned unit or drop-in file, removes empty `.d` directories, and reloads `systemd` only when files
+  changed.
+- **Drift verification**: `restic-fleet units check --config ... --workdir ... --prefix ...` checks that `restic-fleet`
+  exists and is executable, every installed unit matches rendered output byte-for-byte, and `.restic-fleet.manifest`
+  contains no missing or orphaned entries.
 - **Dry-run rendering & `DESTDIR` staging**:
   - Use `render` to inspect generated units in a scratch directory without installing:
 
 ```bash
-./scripts/manage-units.sh render \
+./src/bin/restic-fleet units render \
     --config docs/examples/fedora-server/.conf.restic-fleet \
     --workdir docs/examples/fedora-server \
     --prefix /usr/local \
     --output-dir /tmp/rendered-units
 ```
 
-  - Or use `DESTDIR` with `Makefile` targets (`install-scripts`, `install-units`, `check-units`, `uninstall-units`) to
-    test a full installation layout without touching system paths or invoking live `systemctl`, `launchctl`, or
-    `restorecon`:
+  - Or combine `DESTDIR` with `Makefile` file-install targets (`install`, `install-core`, `install-extensions`,
+    `install-commands`) and `restic-fleet units <action> --destdir /tmp/restic-stage` to test a full or selective
+    installation layout without touching system paths or invoking live `systemctl`, `launchctl`, or `restorecon`:
 
 ```bash
-make install-scripts install-units check-units \
-    CONFIG=docs/examples/fedora-server/.conf.restic-fleet \
-    WORKDIR=docs/examples/fedora-server \
-    PREFIX=/usr/local \
-    DESTDIR=/tmp/restic-stage
+make install PREFIX=/usr/local DESTDIR=/tmp/restic-stage
+/tmp/restic-stage/usr/local/bin/restic-fleet units install \
+    --config docs/examples/fedora-server/.conf.restic-fleet \
+    --workdir docs/examples/fedora-server \
+    --prefix /usr/local \
+    --destdir /tmp/restic-stage
+/tmp/restic-stage/usr/local/bin/restic-fleet units check \
+    --config docs/examples/fedora-server/.conf.restic-fleet \
+    --workdir docs/examples/fedora-server \
+    --prefix /usr/local \
+    --destdir /tmp/restic-stage
 ```
 
 ## Multi-Host Staggered Scheduling Guidance
@@ -408,9 +422,10 @@ When multiple hosts share the same remote repositories (for example `primary-inf
 1. **Stagger daily backups by host**: Give each host its own start window separated by `60-90` minutes and apply small
    jitter (`30-60s`).
 2. **Decouple `forget` from `prune`**: Set `BACKUP_PRUNE_MODE="forget"` in `.conf.backup.*` on every host and schedule
-   weekly `restic-fleet::job::prune` (`restic-prune`) on **one** dedicated server host in an isolated off-peak window.
-3. **Isolate `check` and cold-backup custom jobs**: Schedule monthly `restic-fleet::job::check` (`restic-check`) and
-   monthly application-stop `restic-fleet::job::custom` jobs on distinct days/hours, and share a host-local
+   weekly `restic-fleet::job::prune` (`restic-fleet prune`) on **one** dedicated server host in an isolated off-peak
+   window.
+3. **Isolate `check` and cold-backup custom jobs**: Schedule monthly `restic-fleet::job::check` (`restic-fleet check`)
+   and monthly application-stop `restic-fleet::job::custom` jobs on distinct days/hours, and share a host-local
    `SCHED_FLOCK_FILE` across all jobs on the same machine.
 
 Example conflict-free `4`-host fleet layout (all times local):

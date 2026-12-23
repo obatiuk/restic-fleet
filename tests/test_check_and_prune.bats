@@ -4,9 +4,7 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    CHECK_BIN="${REPO_ROOT}/src/bin/restic-check"
-    PRUNE_BIN="${REPO_ROOT}/src/bin/restic-prune"
-    COPY_BIN="${REPO_ROOT}/src/bin/restic-copy"
+    FLEET_BIN="${REPO_ROOT}/src/bin/restic-fleet"
 
     CASE_DIR="${BATS_TEST_TMPDIR}/case"
     CASE_CFG="${CASE_DIR}/cfg"
@@ -23,7 +21,8 @@ EOF
 
 _run_agent() {
     local _bin="$1"
-    shift
+    local _subcmd="$2"
+    shift 2
     local _host_path="${PATH}"
     local _bin_path="${MOCK_BIN}"
     local -a _env=()
@@ -45,19 +44,19 @@ _run_agent() {
         REPO_LOCK_FILE="${CASE_LOCK}" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         ${_env[@]+"${_env[@]}"} \
-        "${_bin}" "$@"
+        "${_bin}" "${_subcmd}" "$@"
 }
 
 _run_check() {
-    _run_agent "${CHECK_BIN}" "$@"
+    _run_agent "${FLEET_BIN}" check "$@"
 }
 
 _run_prune() {
-    _run_agent "${PRUNE_BIN}" "$@"
+    _run_agent "${FLEET_BIN}" prune "$@"
 }
 
 _run_copy() {
-    _run_agent "${COPY_BIN}" "$@"
+    _run_agent "${FLEET_BIN}" copy "$@"
 }
 
 _write_cloud_env() {
@@ -67,7 +66,7 @@ RESTIC_PASSWORD="synthetic-target-password"
 EOF
 }
 
-@test "check-prune: Verify restic-check --help documents options and rejects unknown or removed flags" {
+@test "check-prune: Verify restic-fleet check --help documents options and rejects unknown or removed flags" {
     run --separate-stderr _run_check --help
     assert_success
     assert_output --partial "Usage:"
@@ -102,7 +101,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Verify restic-check --env-file forms, repo env settings, and log rotation" {
+@test "check-prune: Verify restic-fleet check --env-file forms, repo env settings, and log rotation" {
     local _log_dir="${CASE_DIR}/logs"
     mkdir -p "${_log_dir}"
     printf '012345678901234567890123456789\n' >"${_log_dir}/check.log"
@@ -139,7 +138,7 @@ EOF
     assert_output --partial "[--retry-lock][45m][check][--read-data-subset][2G][--json]"
 }
 
-@test "check-prune: Verify restic-check subset defaults, CLI overrides, empty omission, retry-lock, and extra args" {
+@test "check-prune: Verify restic-fleet check subset defaults, CLI overrides, empty omission, retry-lock, and extra args" {
     # 1. Default subset (1G) and default retry-lock (30m)
     run --separate-stderr _run_check --env-file "${CASE_CFG}/.env.restic.primary-infra"
     assert_success
@@ -195,7 +194,7 @@ EOF
     refute_output --partial "[--read-data-subset]"
 }
 
-@test "check-prune: Verify restic-check enriches summary JSON with last_checked and publishes Running to Idle" {
+@test "check-prune: Verify restic-fleet check enriches summary JSON with last_checked and publishes Running to Idle" {
     run --separate-stderr _run_check \
         REPO_MQTT_ENABLED="true" \
         MQTT_HOST="mqtt.example.com" \
@@ -243,7 +242,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "check-prune: Verify restic-check exit 11 skips unlock and state publish while transitioning to Skipped" {
+@test "check-prune: Verify restic-fleet check exit 11 skips unlock and state publish while transitioning to Skipped" {
     local _chk='{"message_type":"summary","num_errors":1,'
     _chk+='"suggest_repair_index":false,"suggest_prune":false}'
     run --separate-stderr _run_check \
@@ -274,7 +273,7 @@ EOF
     refute_output --partial "restic-backup-"
 }
 
-@test "check-prune: Verify restic-check failure with summary publishes state, Failure, unlock, and notify" {
+@test "check-prune: Verify restic-fleet check failure with summary publishes state, Failure, unlock, and notify" {
     local _summary='{"message_type":"summary","num_errors":2,"broken_packs":["pack123"],'
     _summary+='"suggest_repair_index":true,"suggest_prune":false}'
     run --separate-stderr _run_check \
@@ -327,7 +326,7 @@ EOF
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "check-prune: Verify restic-check runs without summary JSON skip repo state publish across failure and exit 0" {
+@test "check-prune: Verify restic-fleet check runs without summary JSON skip repo state publish across failure and exit 0" {
     run --separate-stderr _run_check \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="notify-send" \
@@ -367,7 +366,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
 }
 
-@test "check-prune: Verify restic-check extracts and enriches summary JSON mixed with non-JSON output" {
+@test "check-prune: Verify restic-fleet check extracts and enriches summary JSON mixed with non-JSON output" {
     local _noisy_out
     _noisy_out="$(
         cat <<'EOF'
@@ -395,7 +394,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "check-prune: Verify restic-check MQTT-disabled, Skipped, multi-word cmd, lock contention, and prefix" {
+@test "check-prune: Verify restic-fleet check MQTT-disabled, Skipped, multi-word cmd, lock contention, and prefix" {
     # 1. REPO_MQTT_ENABLED=false default
     run --separate-stderr _run_check \
         MOCK_DATE_UTC="2026-12-13T06:45:00Z" \
@@ -473,12 +472,12 @@ EOF
     refute_output --partial "RESTIC("
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 
-    # 5. Installed prefix layout (<prefix>/bin/restic-check + lib/restic-fleet)
+    # 5. Installed prefix layout (<prefix>/bin/restic-fleet + lib/restic-fleet)
     mock_reset_logs
     local _prefix="${CASE_DIR}/prefix"
-    setup_prefix_layout "${_prefix}" "${CHECK_BIN}"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_agent "${_prefix}/bin/restic-check" \
+    run --separate-stderr _run_agent "${_prefix}/bin/restic-fleet" check \
         REPO_MQTT_ENABLED="true" \
         MOCK_DATE_UTC="2026-12-13T07:00:00Z" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
@@ -488,7 +487,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "check-prune: Verify restic-check metered MQTT pre-flight gate, broker errors, and state publish failure" {
+@test "check-prune: Verify restic-fleet check metered MQTT pre-flight gate, broker errors, and state publish failure" {
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
     # 1. Metered-link MQTT pre-flight rejects run -> publishes config and check_state Skipped without touching /state
@@ -539,7 +538,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
 }
 
-@test "check-prune: Verify restic-check derives last_checked from date and ignores RESTIC_CHECK_TIMESTAMP" {
+@test "check-prune: Verify restic-fleet check derives last_checked from date and ignores RESTIC_CHECK_TIMESTAMP" {
     run --separate-stderr _run_check \
         REPO_MQTT_ENABLED="true" \
         MOCK_DATE_UTC="2026-12-20T12:34:56Z" \
@@ -570,7 +569,7 @@ EOF
     assert_output --partial "[Restic Check: primary-infra@nas01]"
 }
 
-@test "check-prune: Verify restic-prune --help documents options and rejects unknown, removed, or empty flags" {
+@test "check-prune: Verify restic-fleet prune --help documents options and rejects unknown, removed, or empty flags" {
     run --separate-stderr _run_prune --help
     assert_success
     assert_output --partial "Usage:"
@@ -609,7 +608,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Verify restic-prune --env-file forms, log rotation, lifecycle state, retry-lock, and extra args" {
+@test "check-prune: Verify restic-fleet prune --env-file forms, log rotation, lifecycle state, retry-lock, and extra args" {
     local _log_dir="${CASE_DIR}/logs"
     mkdir -p "${_log_dir}"
     printf '012345678901234567890123456789\n' >"${_log_dir}/prune.log"
@@ -671,7 +670,7 @@ EOF
     assert_output --partial "[--retry-lock][45m][prune][--max-unused][5%][--repack-cacheable-only]"
 }
 
-@test "check-prune: Verify restic-prune exit 11 skips unlock and publishes Skipped while non-11 publishes Failure" {
+@test "check-prune: Verify restic-fleet prune exit 11 skips unlock and publishes Skipped while non-11 publishes Failure" {
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
     # 1. Exit 11: skips unlock, logs Warning, transitions prune_state Running -> Skipped, notifies warn, exits 11
@@ -722,14 +721,14 @@ EOF
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "check-prune: Verify restic-prune post-verify hook ordering, --with-stats integration, and failure handling" {
+@test "check-prune: Verify restic-fleet prune post-verify hook ordering, --with-stats integration, and failure handling" {
     local _order_log="${CASE_DIR}/order.log"
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
     local _staged="${CASE_DIR}/staged-prune"
-    setup_prefix_layout "${_staged}" "${PRUNE_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # 1. Post-verify pass + stub --with-stats forwarding --env-file
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    # 1. Post-verify pass + internal --with-stats running raw-data stats
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         MOCK_RESTIC_ON_PRUNE_CMD="printf 'prune\n' >> '${_order_log}'" \
         REPO_POST_VERIFY_CMD="printf 'verify\n' >> '${_order_log}'" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
@@ -737,9 +736,11 @@ EOF
     assert_success
     assert_equal "$(cat "${_order_log}")" $'prune\nverify'
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.primary-infra]"
+    local _exp="RESTIC(stats|repo=sftp:alice@backup.example.com:/srv/restic/primary-infra|from=):"
+    _exp+="[--no-lock][stats][--mode][raw-data][--json]"
+    assert_output --partial "${_exp}"
 
-    # 2. Explicit mode (--env-file) with real bin/restic-stats end-to-end integration (Idle strictly after stats)
+    # 2. Explicit mode (--env-file) with internal stats end-to-end integration (Idle strictly after stats)
     mock_reset_logs
     run --separate-stderr _run_prune \
         REPO_MQTT_ENABLED="true" \
@@ -748,8 +749,6 @@ EOF
         --with-stats
     assert_success
     run cat "${MOCK_LOG}"
-    local _exp="RESTIC(stats|repo=sftp:alice@backup.example.com:/srv/restic/primary-infra|from=):"
-    _exp+="[--no-lock][stats][--mode][raw-data][--json]"
     assert_output --partial "${_exp}"
 
     assert_equal "$(mock_mqtt_count)" "7"
@@ -766,7 +765,7 @@ EOF
 
     # 3. Post-verify failure aborts BEFORE --with-stats, publishes Failure (not Idle), skips unlock, notifies err
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="notify-send" \
         REPO_POST_VERIFY_CMD="exit 9" \
@@ -778,30 +777,33 @@ EOF
 
     run cat "${MOCK_LOG}"
     assert_output --partial "RESTIC(prune|"
-    refute_output --partial "RESTIC_STATS:"
+    refute_output --partial "RESTIC(stats|"
     refute_output --partial "RESTIC(unlock|"
     refute_output --partial "TIMEOUT:"
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 
     # 4. --with-stats failure publishes Failure (not Idle), notifies err, preserves exit code, skips spurious unlock
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="notify-send" \
-        MOCK_RESTIC_STATS_EXIT=7 \
+        MOCK_RESTIC_EXIT_STATS=7 \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 7
-    assert_equal "$(mock_mqtt_count)" "3"
-    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_count)" "6"
+    assert_equal "$(mock_mqtt_topic 5)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 5)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_topic 6)" "${_repo_base}/prune_state"
+    assert_equal "$(mock_mqtt_payload 6)" '{"state":"Failure"}'
 
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.primary-infra]"
+    assert_output --partial "RESTIC(stats|"
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "check-prune: Verify restic-prune pre-flight Skipped, lock contention, multi-word command, and prefix layout" {
+@test "check-prune: Verify restic-fleet prune pre-flight Skipped, lock contention, multi-word command, and prefix layout" {
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
     # 1. Pre-flight failure aborts BEFORE acquiring lock or invoking restic and publishes retained Skipped state
@@ -869,12 +871,12 @@ EOF
     assert_output --partial "TIMEOUT:[15][fake-sudo][--preserve-env=RESTIC_REPOSITORY][restic][unlock]"
     assert_output --partial "RESTIC(unlock|"
 
-    # 4. Installed prefix layout (<prefix>/bin/restic-prune + restic-stats + lib/restic-fleet)
+    # 4. Installed prefix layout (<prefix>/bin/restic-fleet + lib/restic-fleet)
     mock_reset_logs
     local _prefix="${CASE_DIR}/prefix"
-    setup_prefix_layout "${_prefix}" "${PRUNE_BIN}" "${REPO_ROOT}/src/bin/restic-stats"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_agent "${_prefix}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_prefix}/bin/restic-fleet" prune \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
@@ -886,7 +888,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 7)" '{"state":"Idle"}'
 }
 
-@test "check-prune: Verify restic-prune metered MQTT pre-flight gate, broker errors, and MQTT-disabled skip" {
+@test "check-prune: Verify restic-fleet prune metered MQTT pre-flight gate, broker errors, and MQTT-disabled skip" {
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
     # 1. Metered-link MQTT pre-flight rejects run -> publishes config and prune_state Skipped without touching /state
@@ -925,7 +927,7 @@ EOF
     assert_equal "$(mock_mqtt_count)" "0"
 }
 
-@test "check-prune: Verify restic-copy --help, invalid or missing flags, encrypted source, and empty repo guards" {
+@test "check-prune: Verify restic-fleet copy --help, invalid or missing flags, encrypted source, and empty repo guards" {
     _write_cloud_env
 
     # 1. Help exits 0, documents every copy flag, and omits removed aliases
@@ -1011,7 +1013,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Verify restic-copy maps isolated RESTIC_FROM_* credentials without clobbering target env" {
+@test "check-prune: Verify restic-fleet copy maps isolated RESTIC_FROM_* credentials without clobbering target env" {
     local _env_dump="${CASE_DIR}/copy-env.txt"
     local _dump_cmd="printf 'TARGET_REPO=%s\nTARGET_PASS=%s\nTARGET_PFILE=%s\n"
     _dump_cmd+="TARGET_PCMD=%s\nTARGET_KHINT=%s\nFROM_REPO=%s\nFROM_PASS=%s\n"
@@ -1105,7 +1107,7 @@ EOF
     assert_output --partial "FROM_PASS=source-password"
 }
 
-@test "check-prune: Verify restic-copy repeatable --tag and --host filters, REPO_ARGS_COPY, and --retry-lock" {
+@test "check-prune: Verify restic-fleet copy repeatable --tag and --host filters, REPO_ARGS_COPY, and --retry-lock" {
     _write_cloud_env
 
     # 1. Default --retry-lock 30m with repeatable --tag, --host, and REPO_ARGS_COPY
@@ -1153,7 +1155,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Verify restic-copy exit 11 skips unlock while non-11 runs bounded unlock and notifies" {
+@test "check-prune: Verify restic-fleet copy exit 11 skips unlock while non-11 runs bounded unlock and notifies" {
     _write_cloud_env
 
     # 1. Exit 11: skips unlock, logs Warning, notifies err, exits 11
@@ -1183,15 +1185,15 @@ EOF
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "check-prune: Verify restic-copy post-verify, --with-stats, pre-flight, multi-word command, and prefix layout" {
+@test "check-prune: Verify restic-fleet copy post-verify, --with-stats, pre-flight, multi-word command, and prefix layout" {
     _write_cloud_env
 
     local _order_log="${CASE_DIR}/order.log"
     local _staged="${CASE_DIR}/staged-copy"
-    setup_prefix_layout "${_staged}" "${COPY_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # 1. Post-verify pass + stub --with-stats on target repo
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    # 1. Post-verify pass + internal --with-stats on target repo (without leaking RESTIC_FROM_*)
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         MOCK_RESTIC_ON_COPY_CMD="printf 'copy\n' >> '${_order_log}'" \
         REPO_POST_VERIFY_CMD="printf 'verify\n' >> '${_order_log}'" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
@@ -1200,9 +1202,10 @@ EOF
     assert_success
     assert_equal "$(cat "${_order_log}")" $'copy\nverify'
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.cloud-infra]"
+    assert_output --partial \
+        "RESTIC(stats|repo=rclone:cloud:/restic/cloud-infra|from=):[--no-lock][stats][--mode][raw-data][--json]"
 
-    # 2. Explicit mode with real bin/restic-stats on target repo (without leaking RESTIC_FROM_*)
+    # 2. Explicit mode with internal stats on target repo (without leaking RESTIC_FROM_*)
     mock_reset_logs
     run --separate-stderr _run_copy \
         REPO_MQTT_ENABLED="true" \
@@ -1221,7 +1224,7 @@ EOF
 
     # 3. Post-verify failure aborts BEFORE --with-stats, skips spurious unlock, notifies err
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="notify-send" \
         REPO_POST_VERIFY_CMD="exit 9" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
@@ -1229,21 +1232,21 @@ EOF
         --with-stats
     assert_failure 9
     run cat "${MOCK_LOG}"
-    refute_output --partial "RESTIC_STATS:"
+    refute_output --partial "RESTIC(stats|"
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 
     # 4. --with-stats failure notifies err, preserves exit code, skips spurious unlock
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="notify-send" \
-        MOCK_RESTIC_STATS_EXIT=5 \
+        MOCK_RESTIC_EXIT_STATS=5 \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 5
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.cloud-infra]"
+    assert_output --partial "RESTIC(stats|"
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 
@@ -1286,12 +1289,12 @@ EOF
         "TIMEOUT:[15][fake-sudo][--preserve-env=RESTIC_REPOSITORY,RESTIC_FROM_REPOSITORY][restic][unlock]"
     assert_output --partial "RESTIC(unlock|"
 
-    # 7. Installed prefix layout (<prefix>/bin/restic-copy + restic-stats + lib/restic-fleet)
+    # 7. Installed prefix layout (<prefix>/bin/restic-fleet + lib/restic-fleet)
     mock_reset_logs
     local _prefix="${CASE_DIR}/prefix"
-    setup_prefix_layout "${_prefix}" "${COPY_BIN}" "${REPO_ROOT}/src/bin/restic-stats"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_agent "${_prefix}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_prefix}/bin/restic-fleet" copy \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
@@ -1302,7 +1305,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "check-prune: Regression: restic-copy exposes source RESTIC_FLEET_* context to --from-env-file" {
+@test "check-prune: Regression: restic-fleet copy exposes source RESTIC_FLEET_* context to --from-env-file" {
     # 1. Source env in a separate directory sees source context vars and no leaked target REST credentials,
     #    while parent target context and target REST credentials stay intact.
     local _target_cfg="${CASE_DIR}/target-cfg"
@@ -1344,9 +1347,9 @@ EOF
     _parent_dump_cmd+="> '${_parent_ctx_dump}'"
 
     local _staged="${CASE_DIR}/staged-copy"
-    setup_prefix_layout "${_staged}" "${COPY_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         MOCK_RESTIC_ON_COPY_CMD="${_parent_dump_cmd}" \
         --env-file "${_target_cfg}/.env.restic.cloud-dst" \
         --from-env-file "${_source_cfg}/.env.restic.primary-src" \
@@ -1374,9 +1377,10 @@ EOF
     assert_output --partial "PARENT_REST_PASS=target-rest-pass"
 
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${_target_cfg}/.env.restic.cloud-dst]"
+    assert_output --partial \
+        "RESTIC(stats|repo=rclone:cloud:/restic/cloud-dst|from=):[--no-lock][stats][--mode][raw-data][--json]"
 
-    # 2. End-to-end restic-copy with copies of docs/examples/recipes/.env.restic.example and stubbed secret-tool
+    # 2. End-to-end restic-fleet copy with copies of docs/examples/recipes/.env.restic.keyring and stubbed secret-tool
     mock_reset_logs
     local _keyring_cfg="${CASE_DIR}/keyring-cfg"
     local _keyring_home="${CASE_DIR}/keyring-home"
@@ -1412,9 +1416,9 @@ case "${_type}" in
 esac
 EOF
 
-    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.example" "${_keyring_cfg}/.env.restic.cloud"
-    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.example" "${_keyring_cfg}/.env.restic.primary"
-    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.example" "${_keyring_cfg}/.env.restic.s3.prod"
+    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.keyring" "${_keyring_cfg}/.env.restic.cloud"
+    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.keyring" "${_keyring_cfg}/.env.restic.primary"
+    cp "${REPO_ROOT}/docs/examples/recipes/.env.restic.keyring" "${_keyring_cfg}/.env.restic.s3.prod"
 
     local _keyring_dump_cmd="printf 'TARGET_REPO=%s\nTARGET_PASS=%s\n"
     _keyring_dump_cmd+="TARGET_REST_USER=%s\nTARGET_REST_PASS=%s\n"
@@ -1426,6 +1430,7 @@ EOF
 
     run --separate-stderr _run_copy \
         HOME="${_keyring_home}" \
+        REPO_LOCK_FILE="" \
         XDG_RUNTIME_DIR="" \
         XDG_CACHE_HOME="" \
         MOCK_RESTIC_ON_COPY_CMD="${_keyring_dump_cmd}" \
@@ -1433,7 +1438,7 @@ EOF
         --from-env-file "${_keyring_cfg}/.env.restic.primary"
 
     assert_success
-    assert [ -f "${_keyring_home}/.cache/restic-fleet/.env.restic.cloud.flock" ]
+    assert [ -f "${_keyring_home}/.cache/restic-fleet/restic-fleet-cloud.lock" ]
 
     run cat "${_keyring_dump}"
     assert_output --partial "TARGET_REPO=rest:https://backup.example.com:8000/alice/cloud"
@@ -1448,20 +1453,31 @@ EOF
     _exp+="|from=rest:https://backup.example.com:8000/alice/primary):[--retry-lock][30m][copy]"
     assert_output --partial "${_exp}"
 
-    # 3. Interactive re-sourcing primary -> cloud -> s3.prod in one shell with USER unset under set -euo pipefail
+    # 3. Bare-shell source fails clearly until restic-fleet is loaded
     run --separate-stderr env -u USER -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME -u RESTIC_CACHE_DIR \
-        -u RESTIC_FLEET_ENV_NAME \
+        -u RESTIC_FLEET_ENV_NAME -u REPO_LOCK_FILE \
+        PATH="${MOCK_BIN}:${PATH}" \
+        HOME="${_keyring_home}" \
+        bash -c 'set -euo pipefail; source "$1"' _ "${_keyring_cfg}/.env.restic.primary"
+    assert_failure 1
+    assert_stderr --partial "Load restic-fleet first"
+
+    # 4. Interactive re-sourcing primary -> cloud -> s3.prod after sourcing restic-fleet
+    run --separate-stderr env -u USER -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME -u RESTIC_CACHE_DIR \
+        -u RESTIC_FLEET_ENV_NAME -u REPO_LOCK_FILE \
         PATH="${MOCK_BIN}:${PATH}" \
         HOME="${_keyring_home}" \
         bash -c '
             set -euo pipefail
             source "$1"
-            printf "1:%s|%s|%s|%s\n" \
-                "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE}" "${RESTIC_CACHE_DIR-<unset>}"
             source "$2"
-            printf "2:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE}"
+            printf "1:%s|%s|%s|%s\n" \
+                "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" \
+                "${REPO_LOCK_FILE:-<empty>}" "${RESTIC_CACHE_DIR-<unset>}"
             source "$3"
-            printf "3:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE}"
+            printf "2:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
+            source "$4"
+            printf "3:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
             for _v in _env_file_name _derived_env_name _lock_dir _cache_user _lookup_base _secrets_loaded; do
                 if [[ -n "${!_v+x}" ]]; then
                     printf "LEAKED_VAR=%s\n" "${_v}" >&2
@@ -1475,66 +1491,66 @@ EOF
                 fi
             done
         ' _ \
+        "${FLEET_BIN}" \
         "${_keyring_cfg}/.env.restic.primary" \
         "${_keyring_cfg}/.env.restic.cloud" \
         "${_keyring_cfg}/.env.restic.s3.prod"
     assert_success
     refute_stderr
-    local _lock_base="${_keyring_home}/.cache/restic-fleet"
-    local _exp="1:primary|rest:https://backup.example.com:8000/alice/primary"
-    _exp+="|${_lock_base}/.env.restic.primary.flock|<unset>"
+    local _exp="1:primary|rest:https://backup.example.com:8000/alice/primary|<empty>|<unset>"
     assert_line --index 0 "${_exp}"
-    assert_line --index 1 \
-        "2:cloud|rest:https://backup.example.com:8000/alice/cloud|${_lock_base}/.env.restic.cloud.flock"
-    assert_line --index 2 \
-        "3:s3.prod|rest:https://backup.example.com:8000/alice/s3.prod|${_lock_base}/.env.restic.s3.prod.flock"
+    assert_line --index 1 "2:cloud|rest:https://backup.example.com:8000/alice/cloud|<empty>"
+    assert_line --index 2 "3:s3.prod|rest:https://backup.example.com:8000/alice/s3.prod|<empty>"
 }
 
-@test "check-prune: Verify prune and copy --with-stats use sibling restic-stats" {
+@test "check-prune: Verify prune and copy --with-stats run internal stats and ignore RESTIC_STATS_BIN" {
     _write_cloud_env
 
     local _staged="${CASE_DIR}/staged-sibling"
-    setup_prefix_layout "${_staged}" "${PRUNE_BIN}" "${COPY_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
+        RESTIC_STATS_BIN="${MOCK_BIN}/restic-stats" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_success
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.primary-infra]"
+    assert_output --partial \
+        "RESTIC(stats|repo=sftp:alice@backup.example.com:/srv/restic/primary-infra|from=):[--no-lock][stats][--mode][raw-data][--json]"
+    refute_output --partial "RESTIC_STATS:"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
+        RESTIC_STATS_BIN="${MOCK_BIN}/restic-stats" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_success
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.cloud-infra]"
+    assert_output --partial \
+        "RESTIC(stats|repo=rclone:cloud:/restic/cloud-infra|from=):[--no-lock][stats][--mode][raw-data][--json]"
+    refute_output --partial "RESTIC_STATS:"
 
-    # Missing sibling restic-stats fails closed
-    local _missing_stage="${CASE_DIR}/staged-no-stats"
-    setup_prefix_layout "${_missing_stage}" "${PRUNE_BIN}" "${COPY_BIN}"
-    local _missing_stage_real
-    _missing_stage_real="$(cd -P -- "${_missing_stage}" && pwd -P)"
-
+    # Internal stats failures fail closed without spurious unlock
     mock_reset_logs
-    run --separate-stderr _run_agent "${_missing_stage}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
+        MOCK_RESTIC_EXIT_STATS=1 \
+        RESTIC_STATS_BIN="${MOCK_BIN}/restic-stats" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
     refute_output --partial "RESTIC(unlock|"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_missing_stage}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
+        MOCK_RESTIC_EXIT_STATS=1 \
+        RESTIC_STATS_BIN="${MOCK_BIN}/restic-stats" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
     refute_output --partial "RESTIC(unlock|"
@@ -1630,7 +1646,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Regression: restic-check keeps REPO_ARGS_CHECK spaces intact and rejects strings" {
+@test "check-prune: Regression: restic-fleet check keeps REPO_ARGS_CHECK spaces intact and rejects strings" {
     cp "${CASE_CFG}/.env.restic.primary-infra" "${CASE_DIR}/primary-infra.base"
 
     # 1. Array elements containing spaces reach restic check intact without word splitting
@@ -1687,7 +1703,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Regression: restic-prune keeps REPO_ARGS_PRUNE spaces intact and rejects strings" {
+@test "check-prune: Regression: restic-fleet prune keeps REPO_ARGS_PRUNE spaces intact and rejects strings" {
     cp "${CASE_CFG}/.env.restic.primary-infra" "${CASE_DIR}/primary-infra.base"
 
     # 1. Array elements containing spaces reach restic prune intact without word splitting
@@ -1744,7 +1760,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "check-prune: Regression: restic-copy keeps REPO_ARGS_COPY spaces intact and rejects strings" {
+@test "check-prune: Regression: restic-fleet copy keeps REPO_ARGS_COPY spaces intact and rejects strings" {
     _write_cloud_env
     cat >>"${CASE_CFG}/.env.restic.primary-infra" <<'EOF'
 REPO_ARGS_COPY=(--ignored-from-source "/Users/alice/Source Only Cache")
@@ -1812,7 +1828,7 @@ EOF
 
 @test "check-prune: Verify exit 11 policy per agent" {
     _write_cloud_env
-    local _backup_bin="${REPO_ROOT}/src/bin/restic-backup"
+    local _backup_bin="${REPO_ROOT}/src/bin/restic-fleet"
     local _notify_hook="${CASE_DIR}/notify-exit11.sh"
     write_exec "${_notify_hook}" <<EOF
 #!${BASH}
@@ -1823,8 +1839,8 @@ EOF
 BACKUP_ARGS_BACKUP=(/etc/hosts)
 EOF
 
-    # 1. restic-backup (fail policy): Failure state + err alert, never runs restic unlock
-    run --separate-stderr _run_agent "${_backup_bin}" \
+    # 1. restic-fleet backup (fail policy): Failure state + err alert, never runs restic unlock
+    run --separate-stderr _run_agent "${_backup_bin}" backup \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
@@ -1841,7 +1857,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "${_exp_bkp}"
 
-    # 2. restic-check (skip policy): Skipped state + warn alert, skips /state summary and restic unlock
+    # 2. restic-fleet check (skip policy): Skipped state + warn alert, skips /state summary and restic unlock
     mock_reset_logs
     local _chk_json='{"message_type":"summary","num_errors":4,"suggest_repair_index":true,"suggest_prune":false}'
     run --separate-stderr _run_check \
@@ -1863,7 +1879,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "${_exp_chk}"
 
-    # 3. restic-prune (skip policy): Skipped state + warn alert, never runs restic unlock
+    # 3. restic-fleet prune (skip policy): Skipped state + warn alert, never runs restic unlock
     mock_reset_logs
     run --separate-stderr _run_prune \
         REPO_MQTT_ENABLED="true" \
@@ -1881,7 +1897,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial "${_exp_prn}"
 
-    # 4. restic-copy (fail policy): err alert, zero MQTT discovery/state messages, never runs restic unlock
+    # 4. restic-fleet copy (fail policy): err alert, zero MQTT discovery/state messages, never runs restic unlock
     mock_reset_logs
     run --separate-stderr _run_copy \
         REPO_MQTT_ENABLED="true" \
@@ -1909,9 +1925,9 @@ printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
     local _staged="${CASE_DIR}/staged-exit-shared"
-    setup_prefix_layout "${_staged}" "${CHECK_BIN}" "${PRUNE_BIN}" "${COPY_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # 1. restic-check SIGTERM (143): bounded unlock, Warning without ERROR, check_state -> Idle, warn alert
+    # 1. restic-fleet check SIGTERM (143): bounded unlock, Warning without ERROR, check_state -> Idle, warn alert
     run --separate-stderr _run_check \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
@@ -1929,7 +1945,7 @@ EOF
     assert_output --partial \
         "NOTIFY_EXEC:[warn][Restic Check: primary-infra@myhost][Repository check stopped (SIGTERM, exit 143).]"
 
-    # 2. restic-prune SIGTERM (143): bounded unlock, Warning without ERROR, prune_state -> Idle, warn alert
+    # 2. restic-fleet prune SIGTERM (143): bounded unlock, Warning without ERROR, prune_state -> Idle, warn alert
     mock_reset_logs
     run --separate-stderr _run_prune \
         REPO_MQTT_ENABLED="true" \
@@ -1948,7 +1964,7 @@ EOF
     assert_output --partial \
         "NOTIFY_EXEC:[warn][Restic Prune: primary-infra@myhost][Repository prune stopped (SIGTERM, exit 143).]"
 
-    # 3. restic-copy SIGTERM (143): bounded unlock, Warning without ERROR, zero MQTT messages, warn alert
+    # 3. restic-fleet copy SIGTERM (143): bounded unlock, Warning without ERROR, zero MQTT messages, warn alert
     mock_reset_logs
     run --separate-stderr _run_copy \
         REPO_MQTT_ENABLED="true" \
@@ -1982,7 +1998,7 @@ EOF
         "NOTIFY_EXEC:[err][Restic Check: primary-infra@myhost][Repository check reported 2 error(s) (exit 1).]"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         REPO_POST_VERIFY_CMD="exit 9" \
@@ -1993,10 +2009,10 @@ EOF
         "NOTIFY_EXEC:[err][Restic Prune: primary-infra@myhost][Post-upload verification failed (exit 9).]"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
-        MOCK_RESTIC_STATS_EXIT=7 \
+        MOCK_RESTIC_EXIT_STATS=7 \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 7
@@ -2005,7 +2021,7 @@ EOF
         "NOTIFY_EXEC:[err][Restic Prune: primary-infra@myhost][Repository stats refresh failed (exit 7).]"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         REPO_POST_VERIFY_CMD="exit 9" \
@@ -2017,10 +2033,10 @@ EOF
         "NOTIFY_EXEC:[err][Restic Copy: primary-infra->cloud-infra@myhost][Post-upload verification failed (exit 9).]"
 
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
-        MOCK_RESTIC_STATS_EXIT=5 \
+        MOCK_RESTIC_EXIT_STATS=5 \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
@@ -2040,10 +2056,10 @@ printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
     local _staged="${CASE_DIR}/staged-followup-11"
-    setup_prefix_layout "${_staged}" "${PRUNE_BIN}" "${COPY_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # 1. restic-prune succeeds, REPO_POST_VERIFY_CMD exits 11 -> prune_state Failure (not Skipped) + err alerts
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    # 1. restic-fleet prune succeeds, REPO_POST_VERIFY_CMD exits 11 -> prune_state Failure (not Skipped) + err alerts
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="synology mqtt exec" \
         REPO_NOTIFY_MQTT_TOPIC="home/alerts/restic" \
@@ -2067,23 +2083,25 @@ EOF
     assert_output --partial \
         "NOTIFY_EXEC:[err][Restic Prune: primary-infra@myhost][Post-upload verification failed (exit 11).]"
 
-    # 2. restic-prune succeeds, --with-stats exits 11 -> prune_state Failure (not Skipped) + err alerts
+    # 2. restic-fleet prune succeeds, --with-stats exits 11 -> prune_state Failure (not Skipped) + err alerts
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-prune" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" prune \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="synology mqtt exec" \
         REPO_NOTIFY_MQTT_TOPIC="home/alerts/restic" \
         REPO_NOTIFY_MQTT_SEVERITIES="err" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
-        MOCK_RESTIC_STATS_EXIT=11 \
+        MOCK_RESTIC_EXIT_STATS=11 \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
     assert_failure 11
-    assert_equal "$(mock_mqtt_count)" "4"
-    assert_equal "$(mock_mqtt_topic 3)" "${_repo_base}/prune_state"
-    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
-    assert_equal "$(mock_mqtt_topic 4)" "home/alerts/restic"
-    assert_equal "$(mock_mqtt_payload 4)" \
+    assert_equal "$(mock_mqtt_count)" "8"
+    assert_equal "$(mock_mqtt_topic 5)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 5)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_topic 7)" "${_repo_base}/prune_state"
+    assert_equal "$(mock_mqtt_payload 7)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_topic 8)" "home/alerts/restic"
+    assert_equal "$(mock_mqtt_payload 8)" \
         '{"title":"Restic Prune: primary-infra@myhost","message":"Repository stats refresh failed (exit 11)."}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
@@ -2091,9 +2109,9 @@ EOF
     assert_output --partial \
         "NOTIFY_EXEC:[err][Restic Prune: primary-infra@myhost][Repository stats refresh failed (exit 11).]"
 
-    # 3. restic-copy succeeds, REPO_POST_VERIFY_CMD exits 11 -> preserves Post-upload verification failed reason
+    # 3. restic-fleet copy succeeds, REPO_POST_VERIFY_CMD exits 11 -> preserves Post-upload verification failed reason
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         REPO_POST_VERIFY_CMD="exit 11" \
@@ -2107,12 +2125,12 @@ EOF
     assert_output --partial "${_exp_copy_verify}"
     refute_output --partial "repository lock held by another host"
 
-    # 4. restic-copy succeeds, --with-stats exits 11 -> preserves Repository stats refresh failed reason
+    # 4. restic-fleet copy succeeds, --with-stats exits 11 -> preserves Repository stats refresh failed reason
     mock_reset_logs
-    run --separate-stderr _run_agent "${_staged}/bin/restic-copy" \
+    run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
-        MOCK_RESTIC_STATS_EXIT=11 \
+        MOCK_RESTIC_EXIT_STATS=11 \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --with-stats
@@ -2133,7 +2151,7 @@ EOF
 printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
-    # 1. restic-check succeeds, /state MQTT publish exits 11 -> check_state Failure + err alert (not Skipped/warn)
+    # 1. restic-fleet check succeeds, /state MQTT publish exits 11 -> check_state Failure + err alert (not Skipped/warn)
     run --separate-stderr _run_check \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
@@ -2150,7 +2168,7 @@ EOF
         "NOTIFY_EXEC:[err][Restic Check: primary-infra@myhost][MQTT publish failed (exit 11).]"
     refute_output --partial "repository lock held by another host"
 
-    # 2. restic-prune /config MQTT publish exits 11 -> prune_state Failure + err alert (never runs restic or unlock)
+    # 2. restic-fleet prune /config MQTT publish exits 11 -> prune_state Failure + err alert (never runs restic or unlock)
     mock_reset_logs
     run --separate-stderr _run_prune \
         REPO_MQTT_ENABLED="true" \
@@ -2169,7 +2187,7 @@ EOF
     refute_output --partial "repository lock held by another host"
 }
 
-@test "check-prune: Verify restic-copy enforces REPO_MQTT_ENV_FILE pre-flight gate and scopes child secrets" {
+@test "check-prune: Verify restic-fleet copy enforces REPO_MQTT_ENV_FILE pre-flight gate and scopes child secrets" {
     _write_cloud_env
     local _mqtt_env="${CASE_CFG}/.env.mqtt"
     local _hook_report="${CASE_DIR}/copy-hook-secrets.txt"
@@ -2262,7 +2280,7 @@ EOF
     assert_equal "$(cat "${_notify_report}")" "err|rclone:cloud:/restic/cloud-infra|||||"
 }
 
-@test "check-prune: Regression: restic-check enriches summaries larger than 128 KiB without ARG_MAX failure" {
+@test "check-prune: Regression: restic-fleet check enriches summaries larger than 128 KiB without ARG_MAX failure" {
     local _big_pad _summary_file _big_bin
     _big_pad="$(printf '%*s' 180000 '' | tr ' ' 'x')"
     _summary_file="${CASE_DIR}/big-check-summary.json"
@@ -2284,7 +2302,7 @@ EOF
     assert_success
 }
 
-@test "check-prune: Regression: restic-copy accepts relative leading-hyphen --from-env-file directories" {
+@test "check-prune: Regression: restic-fleet copy accepts relative leading-hyphen --from-env-file directories" {
     _write_cloud_env
     local _rel_dir="${CASE_DIR}/-from-dir"
     mkdir -p "${_rel_dir}"
@@ -2294,13 +2312,13 @@ EOF
     # Run from CASE_DIR so -from-dir is a relative leading-hyphen path
     run --separate-stderr bash -euo pipefail -c '
         cd "$1"
-        exec env PATH="$2" MOCK_LOG="$3" "$4" --env-file "$5" --from-env-file "-from-dir/.env.restic.src"
-    ' _ "${CASE_DIR}" "${MOCK_BIN}:${PATH}" "${MOCK_LOG}" "${COPY_BIN}" "${CASE_CFG}/.env.restic.cloud-infra"
+        exec env PATH="$2" MOCK_LOG="$3" "$4" copy --env-file "$5" --from-env-file "-from-dir/.env.restic.src"
+    ' _ "${CASE_DIR}" "${MOCK_BIN}:${PATH}" "${MOCK_LOG}" "${FLEET_BIN}" "${CASE_CFG}/.env.restic.cloud-infra"
     assert_success
     refute_stderr --partial "dirname: invalid option"
 }
 
-@test "check-prune: Regression: restic-check and restic-copy fail fast when readlink -f is unavailable" {
+@test "check-prune: Regression: restic-fleet check and copy fail fast when readlink -f is unavailable" {
     local _no_readlink="${CASE_DIR}/no-readlink-bin"
     mkdir -p "${_no_readlink}"
     cat >"${_no_readlink}/readlink" <<'EOF'
@@ -2309,15 +2327,15 @@ exit 1
 EOF
     chmod 0755 "${_no_readlink}/readlink"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${CHECK_BIN}" --help
+    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${FLEET_BIN}" check --help
     assert_failure
     assert_stderr --partial "readlink -f"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${COPY_BIN}" --help
+    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${FLEET_BIN}" copy --help
     assert_failure
     assert_stderr --partial "readlink -f"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${PRUNE_BIN}" --help
+    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${FLEET_BIN}" prune --help
     assert_failure
     assert_stderr --partial "readlink -f"
 }

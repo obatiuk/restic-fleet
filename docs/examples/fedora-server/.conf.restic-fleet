@@ -1,7 +1,7 @@
 # shellcheck shell=bash disable=SC2034
 # Example Fedora Server schedule manifest (`systemd-system` dialect).
 # Preview rendered unit files safely into /tmp without touching /etc/systemd/system:
-#   ./scripts/manage-units.sh render \
+#   ./src/bin/restic-fleet units render \
 #       --config docs/examples/fedora-server/.conf.restic-fleet \
 #       --workdir docs/examples/fedora-server \
 #       --prefix /usr/local \

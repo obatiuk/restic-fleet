@@ -1,4 +1,4 @@
-# Exclude patterns for $HOME backups (src/lib/backup-helpers.sh expands $HOME and $XDG_* variables)
+# Exclude patterns for $HOME backups (restic-fleet expands $HOME and $XDG_* variables)
 $XDG_CACHE_HOME
 $HOME/.local/share/Trash
 $HOME/Downloads

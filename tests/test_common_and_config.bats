@@ -4,9 +4,9 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    COMMON_LIB="${REPO_ROOT}/src/lib/common.sh"
-    CONFIG_LIB="${REPO_ROOT}/src/lib/config.sh"
-    MQTT_LIB="${REPO_ROOT}/src/lib/mqtt.sh"
+    COMMON_LIB="${REPO_ROOT}/src/bin/restic-fleet"
+    CONFIG_LIB="${REPO_ROOT}/src/bin/restic-fleet"
+    MQTT_LIB="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
 }
 
 _assert_path_before() {
@@ -27,7 +27,7 @@ _assert_path_before() {
 
 _run_parse_args() {
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; shift; restic-fleet::config::parse_args "$@"' _ "${CONFIG_LIB}" "$@"
+        'source "$1"; shift; _config::parse_args "$@"' _ "${CONFIG_LIB}" "$@"
 }
 
 @test "common-config: Verify portable logging helpers write expected prefixes and streams even with custom IFS" {
@@ -52,7 +52,7 @@ _run_parse_args() {
     assert_stderr "ERROR: fatal failure"
 }
 
-@test "common-config: Verify public namespaced API functions are declared on lib/common.sh and lib/config.sh" {
+@test "common-config: Verify public namespaced API functions are declared on restic-fleet" {
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         source "$2"
@@ -62,21 +62,21 @@ _run_parse_args() {
             restic-fleet::common::info \
             restic-fleet::common::detect_platform \
             restic-fleet::common::bootstrap_platform \
-            restic-fleet::common::parse_restic_command \
-            restic-fleet::common::validate_restic_command \
+            _common::parse_restic_command \
+            _common::validate_restic_command \
             restic-fleet::common::assert_decrypted \
-            restic-fleet::common::rotate_logs \
+            _common::rotate_logs \
             restic-fleet::common::resolve_path \
-            restic-fleet::config::reset_state \
-            restic-fleet::config::derive_env_name \
-            restic-fleet::config::derive_conf_name \
-            restic-fleet::config::resolve_instance \
-            restic-fleet::config::parse_args \
-            restic-fleet::config::load \
-            restic-fleet::config::init \
+            _config::reset_state \
+            _config::derive_env_name \
+            _config::derive_conf_name \
+            _config::resolve_instance \
+            _config::parse_args \
+            _config::load \
+            _config::init \
             restic-fleet::config::register_temp_file \
-            restic-fleet::config::cleanup_temp_files \
-            restic-fleet::config::install_temp_cleanup_trap; do
+            _config::cleanup_temp_files \
+            _config::install_temp_cleanup_trap; do
             declare -F "${_fn}" >/dev/null
         done
         ! declare -F restic-fleet::common::load_mqtt_env >/dev/null
@@ -175,7 +175,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             restic-fleet::common::bootstrap_platform \
-                "/usr/local/bin/restic-backup" "--config-dir" "/tmp/my dir" "--instance" "srv-primary"
+                "/usr/local/bin/restic-fleet" "--config-dir" "/tmp/my dir" "--instance" "srv-primary"
             printf "SHOULD_NOT_REACH\n"
         ' _ "${COMMON_LIB}"
     assert_success
@@ -184,7 +184,7 @@ EOF
     _exp_reexec+=":/opt/homebrew/bin:/usr/local/bin:${_uname_bin}:/usr/bin:/bin"
     assert_output --partial "${_exp_reexec}"
     assert_output --partial "REEXEC_GUARD=1"
-    assert_output --partial "ARG=/usr/local/bin/restic-backup"
+    assert_output --partial "ARG=/usr/local/bin/restic-fleet"
     assert_output --partial "ARG=/tmp/my dir"
     assert_output --partial "ARG=srv-primary"
     refute_output --partial "SHOULD_NOT_REACH"
@@ -195,7 +195,7 @@ EOF
         MOCK_UNAME_S="Darwin" RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
         RESTIC_FLEET_HOMEBREW_BASH="${BATS_TEST_TMPDIR}/missing-brew-bash" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-backup"' \
+            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-fleet"' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -206,7 +206,7 @@ EOF
         MOCK_UNAME_S="Darwin" RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
         RESTIC_FLEET_HOMEBREW_BASH="${_mock_brew_bash}" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-backup"' \
+            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-fleet"' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -232,8 +232,8 @@ EOF
     run --separate-stderr env -u REPO_RESTIC_CMD -u RESTIC_COMMAND PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::parse_restic_command
-            restic-fleet::common::validate_restic_command
+            _common::parse_restic_command
+            _common::validate_restic_command
             printf "LEN=%d|CMD0=%s\n" "${#RESTIC_CMD[@]}" "${RESTIC_CMD[0]}"
             "${RESTIC_CMD[@]}" version
         ' _ "${COMMON_LIB}"
@@ -247,8 +247,8 @@ EOF
         REPO_RESTIC_CMD="sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD restic" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::parse_restic_command
-            restic-fleet::common::validate_restic_command
+            _common::parse_restic_command
+            _common::validate_restic_command
             printf "LEN=%d|CMD0=%s|CMD1=%s|CMD2=%s\n" \
                 "${#RESTIC_CMD[@]}" "${RESTIC_CMD[0]}" "${RESTIC_CMD[1]}" "${RESTIC_CMD[2]}"
             "${RESTIC_CMD[@]}" backup "/srv/my data" --tag "host=myhost"
@@ -263,21 +263,21 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" MOCK_EXIT_CODE="11" REPO_RESTIC_CMD="sudo restic" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::parse_restic_command
-            restic-fleet::common::validate_restic_command
+            _common::parse_restic_command
+            _common::validate_restic_command
             "${RESTIC_CMD[@]}" check
         ' _ "${COMMON_LIB}"
     assert_failure 11
 
     run --separate-stderr env REPO_RESTIC_CMD="no-such-restic-binary-xyz --flag" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::parse_restic_command; restic-fleet::common::validate_restic_command' \
+        'source "$1"; _common::parse_restic_command; _common::validate_restic_command' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr env REPO_RESTIC_CMD="   " \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::parse_restic_command' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::parse_restic_command' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "REPO_RESTIC_CMD"
 }
@@ -313,12 +313,12 @@ EOF
 
 @test "common-config: Verify rotate_logs threshold, copytruncate inode, generation cap, and no-op behavior" {
     run --separate-stderr env -u RESTIC_FLEET_LOG_DIR -u RESTIC_LOG_DIR \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
 
     run --separate-stderr env RESTIC_FLEET_LOG_DIR="${BATS_TEST_TMPDIR}/nonexistent-logs" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
 
@@ -338,7 +338,7 @@ EOF
 
     run --separate-stderr env \
         RESTIC_FLEET_LOG_DIR="${_log_dir}" RESTIC_FLEET_LOG_MAX_BYTES="32" RESTIC_FLEET_LOG_MAX_GENERATIONS="3" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
 
@@ -355,7 +355,7 @@ EOF
         printf '%s-0123456789abcdef0123456789abcdef\n' "${_gen}" >"${_app_log}"
         run --separate-stderr env \
             RESTIC_FLEET_LOG_DIR="${_log_dir}" RESTIC_FLEET_LOG_MAX_BYTES="32" RESTIC_FLEET_LOG_MAX_GENERATIONS="3" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+            "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
         assert_success
         refute_stderr
     done
@@ -366,12 +366,12 @@ EOF
     refute [ -f "${_app_log}.4.gz" ]
 
     run --separate-stderr env RESTIC_FLEET_LOG_DIR="${_log_dir}" RESTIC_FLEET_LOG_MAX_BYTES="bad" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_LOG_MAX_BYTES"
 
     run --separate-stderr env RESTIC_FLEET_LOG_DIR="${_log_dir}" RESTIC_FLEET_LOG_MAX_GENERATIONS="bad" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_LOG_MAX_GENERATIONS"
 }
@@ -389,7 +389,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::parse_args backup --config-dir "$2/" --instance "srv-primary-infra"
+        _config::parse_args backup --config-dir "$2/" --instance "srv-primary-infra"
         printf "%s|%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_CONF_NAME}" "${RESTIC_FLEET_ENV_NAME}" \
             "${RESTIC_FLEET_CONF_FILE}" "${RESTIC_FLEET_ENV_FILE}" "${RESTIC_FLEET_CONFIG_DIR}"
@@ -400,7 +400,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::parse_args backup --config-dir "$2" --instance "srv-db-primary-infra"
+        _config::parse_args backup --config-dir "$2" --instance "srv-db-primary-infra"
         printf "%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_CONF_NAME}" "${RESTIC_FLEET_ENV_NAME}" \
             "${RESTIC_FLEET_CONF_FILE}" "${RESTIC_FLEET_ENV_FILE}"
@@ -411,7 +411,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::parse_args backup --config-dir "$2" --instance "srv-db-staging"
+        _config::parse_args backup --config-dir "$2" --instance "srv-db-staging"
         printf "%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_CONF_NAME}" "${RESTIC_FLEET_ENV_NAME}" \
             "${RESTIC_FLEET_CONF_FILE}" "${RESTIC_FLEET_ENV_FILE}"
@@ -450,7 +450,7 @@ EOF
     rm -f "${_marker}"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init backup \
+        _config::init backup \
             --env-file "$2/.env.restic.primary-infra" \
             --conf-file "$2/.conf.backup.srv" \
             --with-stats --prune-mode forget
@@ -466,7 +466,7 @@ EOF
     rm -f "${_marker}"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init stats --env-file "$2/.env.restic.primary-infra" --backup-conf-name srv
+        _config::init stats --env-file "$2/.env.restic.primary-infra" --backup-conf-name srv
         printf "%s|%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_CONF_NAME}" "${RESTIC_FLEET_ENV_NAME}" \
             "${RESTIC_FLEET_CONF_FILE}" "${RESTIC_FLEET_INSTANCE}" "${ENV_TAG}"
@@ -479,7 +479,7 @@ EOF
     rm -f "${_marker}"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init stats --config-dir "$2" --instance "srv-primary-infra"
+        _config::init stats --config-dir "$2" --instance "srv-primary-infra"
         printf "%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_CONF_NAME}" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_FLEET_ENV_FILE}" "${ENV_TAG}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
@@ -490,7 +490,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init check --env-file="$2/.env.restic.primary-infra" --subset 1G
+        _config::init check --env-file="$2/.env.restic.primary-infra" --subset 1G
         printf "%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_FLEET_CONF_NAME}" "${ENV_TAG}" "${BACKUP_EXTRA_ARGS[*]}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
@@ -500,7 +500,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init prune --env-file "$2/.env.restic.cloud-infra" --with-stats
+        _config::init prune --env-file "$2/.env.restic.cloud-infra" --with-stats
         printf "%s|%s|%s|%s\n" \
             "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_FLEET_CONF_NAME}" "${ENV_TAG}" "${BACKUP_EXTRA_ARGS[*]}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
@@ -510,7 +510,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init copy \
+        _config::init copy \
             --env-file "$2/.env.restic.cloud-infra" \
             --from-env-file "$2/.env.restic.primary-infra" \
             --tag daily
@@ -569,7 +569,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary-infra"
+        _config::init backup --config-dir "$2" --instance "srv-primary-infra"
         _child_env="$(bash -c '\''printf "%s|%s|%s|%s" "${REPO_MQTT_ENABLED:-}" "${RESTIC_REPOSITORY:-}" \
             "${RESTIC_PASSWORD:-}" "${CONF_LOCAL_ONLY:-unset}"'\'')"
         printf "%s|%s|%s|%s|%s|%s|%s\n" \
@@ -588,7 +588,7 @@ EOF
     cp "${_cfg_dir}/.env.restic.primary-infra" "${_cfg_dir}/.conf.backup.srv" "${_crypt_dir}/"
     write_git_crypt_file "${_crypt_dir}/.env.restic.primary-infra"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
+        'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
     assert_failure
     assert_stderr --partial "git-crypt"
@@ -596,13 +596,13 @@ EOF
     cp "${_cfg_dir}/.env.restic.primary-infra" "${_crypt_dir}/"
     write_git_crypt_file "${_crypt_dir}/.conf.backup.srv"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
+        'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
     assert_failure
     assert_stderr --partial "git-crypt"
 
     write_git_crypt_file "${_crypt_dir}/.env.restic.source-encrypted"
-    local _cmd='source "$1"; restic-fleet::config::init copy --env-file "$2/.env.restic.primary-infra" '
+    local _cmd='source "$1"; _config::init copy --env-file "$2/.env.restic.primary-infra" '
     _cmd+='--from-env-file "$2/.env.restic.source-encrypted"'
     run --separate-stderr "${BASH}" -euo pipefail -c "${_cmd}" \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
@@ -623,8 +623,8 @@ EOF
         source "$1"
         restic-fleet::config::register_temp_file "$2" "$3"
         BACKUP_TEMP_FILES+=("/" "" "$4")
-        restic-fleet::config::cleanup_temp_files
-        restic-fleet::config::cleanup_temp_files
+        _config::cleanup_temp_files
+        _config::cleanup_temp_files
     ' _ "${CONFIG_LIB}" "${_f1}" "${_d1}" "${BATS_TEST_TMPDIR}/already-gone"
     assert_success
     assert_path_absent "${_f1}"
@@ -633,7 +633,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::install_temp_cleanup_trap
+        _config::install_temp_cleanup_trap
         restic-fleet::config::register_temp_file "$2"
         exit 7
     ' _ "${CONFIG_LIB}" "${_f2}"
@@ -658,7 +658,7 @@ EOF
 
     run --separate-stderr env PATH="${bin_dir}" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs --lock --jq
+        _common::check_prereqs --lock --jq
     ' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
@@ -667,7 +667,7 @@ EOF
     rm -f "${bin_dir}/flock"
     run --separate-stderr env PATH="${bin_dir}" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs --lock
+        _common::check_prereqs --lock
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'flock' command not found. Aborting!"
@@ -680,7 +680,7 @@ EOF
 
     run --separate-stderr env -u MQTT_ENABLED PATH="${bin_dir}" REPO_MQTT_ENABLED="true" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'mosquitto_pub' command not found. Aborting!"
@@ -688,7 +688,7 @@ EOF
     run --separate-stderr env PATH="${bin_dir}" RESTIC_FLEET_LOG_DIR="${BATS_TEST_TMPDIR}/logs" \
         "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'gzip' command not found. Aborting!"
@@ -696,7 +696,7 @@ EOF
     run --separate-stderr env -u BACKUP_PREFLIGHT_NM_ONLINE \
         PATH="${bin_dir}" REPO_PREFLIGHT_NM_ONLINE="true" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'nm-online' command not found. Aborting!"
@@ -708,14 +708,14 @@ EOF
         MQTT_PREFLIGHT_CMD="jq -e '.ok == true'" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::check_prereqs
+            _common::check_prereqs
         ' _ "${COMMON_LIB}"
     assert_success
 
     run --separate-stderr env -u BACKUP_PREFLIGHT_MQTT \
         PATH="${bin_dir}" REPO_PREFLIGHT_MQTT="true" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'mosquitto_sub' command not found. Aborting!"
@@ -729,7 +729,7 @@ EOF
     run --separate-stderr env -u BACKUP_PREFLIGHT_MQTT \
         PATH="${bin_dir}" REPO_PREFLIGHT_MQTT="true" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
@@ -738,7 +738,7 @@ EOF
     run --separate-stderr env -u NOTIFY_BACKENDS \
         PATH="${bin_dir}" REPO_NOTIFY_BACKENDS="mqtt" "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::check_prereqs
+        _common::check_prereqs
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "'jq' command not found. Aborting!"
@@ -767,7 +767,7 @@ EOF
     local _arg
     for _arg in "sudo restic" "restic" ""; do
         run --separate-stderr env REPO_RESTIC_CMD="restic" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::parse_restic_command "$2"' \
+            "${BASH}" -euo pipefail -c 'source "$1"; _common::parse_restic_command "$2"' \
             _ "${COMMON_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -777,8 +777,8 @@ EOF
         rm -f "${_marker}"
         run --separate-stderr "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::config::parse_args backup --config-dir "$2" --instance "srv-primary"
-            restic-fleet::config::load "$3"
+            _config::parse_args backup --config-dir "$2" --instance "srv-primary"
+            _config::load "$3"
         ' _ "${CONFIG_LIB}" "${_cfg_dir}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -789,10 +789,10 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_RESTIC_CMD="restic" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::validate_restic_command
+            _common::validate_restic_command
             printf "FIRST=%s\n" "${RESTIC_CMD[*]}"
             REPO_RESTIC_CMD="sudo restic"
-            restic-fleet::common::validate_restic_command
+            _common::validate_restic_command
             printf "SECOND=%s\n" "${RESTIC_CMD[*]}"
         ' _ "${COMMON_LIB}"
     assert_success
@@ -800,7 +800,7 @@ EOF
     assert_output $'FIRST=restic\nSECOND=sudo restic'
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::config::reset_state; restic-fleet::config::load' _ "${CONFIG_LIB}"
+        'source "$1"; _config::reset_state; _config::load' _ "${CONFIG_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_ENV_FILE"
 
@@ -808,8 +808,8 @@ EOF
     rm -f "${_marker}"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::parse_args stats --config-dir "$2" --instance "srv-primary"
-        restic-fleet::config::load
+        _config::parse_args stats --config-dir "$2" --instance "srv-primary"
+        _config::load
         printf "STATS_REPO=%s\n" "${RESTIC_REPOSITORY}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
     assert_success
@@ -819,8 +819,8 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::parse_args backup --config-dir "$2" --instance "srv-primary"
-        restic-fleet::config::load
+        _config::parse_args backup --config-dir "$2" --instance "srv-primary"
+        _config::load
         printf "BACKUP_REPO=%s\n" "${RESTIC_REPOSITORY}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
     assert_success
@@ -900,7 +900,7 @@ EOF
     local _arg
     for _arg in "extra" ""; do
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
+            'source "$1"; _mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
 
@@ -1151,7 +1151,7 @@ EOF
         rm -f "${_marker}" "${_conf_marker}"
         chmod "${_mode}" "${_safe_dir}/.env.restic.primary"
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary"' \
+            'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary"' \
             _ "${CONFIG_LIB}" "${_safe_dir}"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -1164,7 +1164,7 @@ EOF
     rm -f "${_conf_marker}"
     chmod 0666 "${_safe_dir}/.conf.backup.srv"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary"' \
+        'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary"' \
         _ "${CONFIG_LIB}" "${_safe_dir}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1196,7 +1196,7 @@ EOF
     chmod 0666 "${_safe_dir}/.env.restic.from-ww"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init copy \
+        _config::init copy \
             --env-file "$2/.env.restic.primary" \
             --from-env-file "$2/.env.restic.from-ww"
     ' _ "${CONFIG_LIB}" "${_safe_dir}"
@@ -1211,7 +1211,7 @@ EOF
     chmod 0666 "${_safe_dir}/.env.mqtt.ww"
     run --separate-stderr env -u MQTT_ENABLED -u MQTT_ENV_FILE \
         REPO_MQTT_ENABLED="true" REPO_MQTT_ENV_FILE="${_safe_dir}/.env.mqtt.ww" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::load_env' _ "${MQTT_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _mqtt::load_env' _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     assert_path_absent "${_marker}"
@@ -1265,7 +1265,7 @@ EOF
     chmod 0664 "${_cfg_dir}/.conf.backup.srv"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary"
+        _config::init backup --config-dir "$2" --instance "srv-primary"
         printf "%s\n" "${RESTIC_ARGS_BACKUP[*]}"
     ' _ "${CONFIG_LIB}" "${_cfg_dir}"
     assert_success
@@ -1311,8 +1311,8 @@ EOF
         run --separate-stderr "${BASH}" -euo pipefail -c '
             source "$1"
             declare -F restic-fleet::common::check_file_perms >/dev/null
-            restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary"
-            restic-fleet::config::init copy \
+            _config::init backup --config-dir "$2" --instance "srv-primary"
+            _config::init copy \
                 --env-file "$2/.env.restic.secondary" \
                 --from-env-file "$2/.env.restic.primary"
             printf "OK\n"
@@ -1364,7 +1364,7 @@ EOF
     chmod 0640 "${_cfg_dir}/.env.restic.primary"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init copy \
+        _config::init copy \
             --env-file "$2/.env.restic.dest" \
             --from-env-file "$2/.env.restic.primary"
         printf "%s\n" "${RESTIC_FLEET_FROM_ENV_NAME}"
@@ -1399,7 +1399,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::init backup --config-dir "$2" --instance "srv-primary"
+        _config::init backup --config-dir "$2" --instance "srv-primary"
         printf "%s|%s\n" "${RESTIC_REPOSITORY}" "${RESTIC_ARGS_BACKUP[*]}"
     ' _ "${CONFIG_LIB}" "${_dir_link}"
     assert_success
@@ -1442,7 +1442,7 @@ EOF
             printf "REPO=%s||%s\n" "${MQTT_PASSWORD}" "${_child1}"
 
             source "$4"
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             _child2="$("$3" -c '\''printf "%s|%s" "${MQTT_HOST:-}" "${MQTT_PASSWORD+set}"'\'')"
             printf "SHARED=%s||%s\n" "${MQTT_PASSWORD}" "${_child2}"
         ' _ "${COMMON_LIB}" "${_cfg_dir}" "${BASH}" "${MQTT_LIB}"
@@ -1464,9 +1464,9 @@ EOF
 printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
-    local _mqtt_lib="${REPO_ROOT}/src/lib/mqtt.sh"
-    local _notify_lib="${REPO_ROOT}/src/lib/notify.sh"
-    local _lock_lib="${REPO_ROOT}/src/lib/lock.sh"
+    local _mqtt_lib="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
+    local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
+    local _lock_lib="${REPO_ROOT}/src/bin/restic-fleet"
 
     # 1. Exit 0 is a silent no-op even when MQTT, lock_acquired, and mqtt_running are active
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
@@ -1477,7 +1477,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"; source "$4"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 0 \
                 --signal "" \
                 --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
@@ -1500,7 +1500,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 143 \
                 --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
                 --lock-acquired 1 \
@@ -1525,7 +1525,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"; source "$4"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Check: primary@myhost" "Repository check" skip 1 \
                 --signal "TERM" \
                 --state-topic "homeassistant/device/restic-repo-primary/check_state" \
@@ -1548,7 +1548,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"; source "$4"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 143 \
                 --signal "INT" \
                 --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
@@ -1572,7 +1572,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 11 \
                 --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
                 --lock-acquired 1
@@ -1597,11 +1597,11 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
                 --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
                 --lock-acquired 1
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
                 --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
                 --lock-acquired 0
@@ -1629,8 +1629,8 @@ EOF
 printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
-    local _mqtt_lib="${REPO_ROOT}/src/lib/mqtt.sh"
-    local _notify_lib="${REPO_ROOT}/src/lib/notify.sh"
+    local _mqtt_lib="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
+    local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
 
     # 1. Generic failure honors lock_acquired (0 skips MQTT, 1 publishes Failure) and formats "<action> failed"
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
@@ -1641,12 +1641,12 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 7 \
                 --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
                 --lock-acquired 0 \
                 --reason ""
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 7 \
                 --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
                 --lock-acquired 1
@@ -1669,11 +1669,11 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Copy: src->dst@myhost" "Repository copy" fail 9 \
                 --state-topic "" \
                 --reason "Post-upload verification failed"
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Check: primary@myhost" "Repository check" skip 1 \
                 --state-topic "homeassistant/device/restic-repo-primary/check_state" \
                 --lock-acquired 1 \
@@ -1701,7 +1701,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 4 \
                 --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
                 --lock-acquired 1
@@ -1713,16 +1713,16 @@ EOF
     # 4. Missing required args, invalid policy, invalid boolean flags, or unknown options fail closed
     local _bad_case
     for _bad_case in \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail' \
-        'restic-fleet::common::report_job_exit "" "Backup" fail 1' \
-        'restic-fleet::common::report_job_exit "Label" "" fail 1' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" bogus 11' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 1 --lock-acquired 2' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 1 --mqtt-running yes' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 1 --signal' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 1 --state-topic' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 1 --reason' \
-        'restic-fleet::common::report_job_exit "Label" "Backup" fail 0 --unknown'; do
+        '_common::report_job_exit "Label" "Backup" fail' \
+        '_common::report_job_exit "" "Backup" fail 1' \
+        '_common::report_job_exit "Label" "" fail 1' \
+        '_common::report_job_exit "Label" "Backup" bogus 11' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --lock-acquired 2' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --mqtt-running yes' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --signal' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --state-topic' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --reason' \
+        '_common::report_job_exit "Label" "Backup" fail 0 --unknown'; do
         run --separate-stderr "${BASH}" -euo pipefail -c \
             "source \"\$1\"; ${_bad_case}" _ "${COMMON_LIB}"
         assert_failure 1
@@ -1740,8 +1740,8 @@ EOF
 printf 'NOTIFY_EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${MOCK_LOG}"
 EOF
 
-    local _mqtt_lib="${REPO_ROOT}/src/lib/mqtt.sh"
-    local _notify_lib="${REPO_ROOT}/src/lib/notify.sh"
+    local _mqtt_lib="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
+    local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
 
     # 1. "skip" policy with exit 11 and non-empty --reason publishes Failure (not Skipped) and fires err alerts
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_MQTT_TOPIC -u NOTIFY_MQTT_SEVERITIES \
@@ -1755,7 +1755,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"; source "$3"
             restic-fleet::mqtt::init
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
                 --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
                 --lock-acquired 1 \
@@ -1785,7 +1785,7 @@ EOF
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
             source "$1"; source "$2"
-            restic-fleet::common::report_job_exit \
+            _common::report_job_exit \
                 "Restic Copy: src->dst@myhost" "Repository copy" fail 11 \
                 --lock-acquired 1 \
                 --reason "Repository stats refresh failed"
@@ -1831,7 +1831,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
-        restic-fleet::config::init copy --env-file "-plain.env" --from-env-file "-encrypted.env"
+        _config::init copy --env-file "-plain.env" --from-env-file "-encrypted.env"
     ' _ "${CONFIG_LIB}" "${_work}"
     assert_failure 1
     assert_stderr --partial "git-crypt"
@@ -1846,7 +1846,7 @@ EOF
         RESTIC_FLEET_LOG_DIR="${_log_dir}" \
         RESTIC_FLEET_LOG_MAX_BYTES="08" \
         RESTIC_FLEET_LOG_MAX_GENERATIONS="08" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
     assert_equal "$(wc -c <"${_log_dir}/small.log" | tr -d ' ')" "2"
@@ -1857,7 +1857,7 @@ EOF
         RESTIC_FLEET_LOG_DIR="${_log_dir}" \
         RESTIC_FLEET_LOG_MAX_BYTES="08" \
         RESTIC_FLEET_LOG_MAX_GENERATIONS="08" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::rotate_logs' _ "${COMMON_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _common::rotate_logs' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
     assert [ -f "${_log_dir}/big.log.1.gz" ]
@@ -1880,4 +1880,312 @@ EOF
     assert_success
     refute_stderr
     assert_output "SEEN="
+}
+
+@test "common-config: Verify restic-fleet::common::dir_not_world_writable checks dirs and symlinks safely" {
+    local _safe_dir="${BATS_TEST_TMPDIR}/safe-dir"
+    local _ww_dir="${BATS_TEST_TMPDIR}/ww-dir"
+    local _link_safe="${BATS_TEST_TMPDIR}/link-safe"
+    local _link_ww="${BATS_TEST_TMPDIR}/link-ww"
+    local _reg_file="${BATS_TEST_TMPDIR}/reg-file"
+    mkdir -m 0700 "${_safe_dir}"
+    mkdir -m 0777 "${_ww_dir}"
+    chmod 0777 "${_ww_dir}"
+    ln -s "${_safe_dir}" "${_link_safe}"
+    ln -s "${_ww_dir}" "${_link_ww}"
+    printf 'file\n' >"${_reg_file}"
+    chmod 0600 "${_reg_file}"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        _check() {
+            local _label="$1" _path="$2"
+            if restic-fleet::common::dir_not_world_writable "${_path}"; then
+                printf "%s=0\n" "${_label}"
+            else
+                printf "%s=1\n" "${_label}"
+            fi
+        }
+        _check safe "$2"
+        _check ww "$3"
+        _check link_safe "$4"
+        _check link_ww "$5"
+        _check missing "$6"
+        _check file "$7"
+        cd "$8"
+        _check rel_safe "safe-dir"
+        _check rel_ww "ww-dir"
+    ' _ "${COMMON_LIB}" \
+        "${_safe_dir}" "${_ww_dir}" "${_link_safe}" "${_link_ww}" \
+        "${BATS_TEST_TMPDIR}/does-not-exist" "${_reg_file}" "${BATS_TEST_TMPDIR}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+safe=0
+ww=1
+link_safe=0
+link_ww=1
+missing=1
+file=1
+rel_safe=0
+rel_ww=1
+EOF
+}
+
+@test "common-config: Verify restic-fleet::common::run_with_scrubbed_env isolates secrets and preserves contract" {
+    local _probe="${BATS_TEST_TMPDIR}/probe-env.sh"
+    write_exec "${_probe}" <<EOF
+#!${BASH}
+printf 'ARGS=[%s][%s]\n' "\$1" "\$2"
+printf 'SCRUBBED=%s|%s|%s|%s|%s\n' \
+    "\${MQTT_PASSWORD-<UNSET>}" \
+    "\${RESTIC_FROM_PASSWORD-<UNSET>}" \
+    "\${RESTIC_FROM_PASSWORD_FILE-<UNSET>}" \
+    "\${RESTIC_FROM_PASSWORD_COMMAND-<UNSET>}" \
+    "\${RESTIC_FROM_KEY_HINT-<UNSET>}"
+printf 'KEPT=%s|%s\n' "\${RESTIC_REPOSITORY-}" "\${RESTIC_PASSWORD-}"
+exit "\${MOCK_PROBE_RC:-0}"
+EOF
+
+    # 1. All 5 secret vars unset in child, target RESTIC_* kept, parent vars preserved, spaced args intact
+    run --separate-stderr env \
+        MQTT_PASSWORD="mqtt-secret" \
+        RESTIC_FROM_PASSWORD="from-pw" \
+        RESTIC_FROM_PASSWORD_FILE="/tmp/from-pw-file" \
+        RESTIC_FROM_PASSWORD_COMMAND="echo from" \
+        RESTIC_FROM_KEY_HINT="from-key" \
+        RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/repo" \
+        RESTIC_PASSWORD="target-pw" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::run_with_scrubbed_env "$2" "arg one" "arg two"
+            printf "PARENT=%s|%s|%s|%s|%s\n" \
+                "${MQTT_PASSWORD}" "${RESTIC_FROM_PASSWORD}" "${RESTIC_FROM_PASSWORD_FILE}" \
+                "${RESTIC_FROM_PASSWORD_COMMAND}" "${RESTIC_FROM_KEY_HINT}"
+        ' _ "${COMMON_LIB}" "${_probe}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+ARGS=[arg one][arg two]
+SCRUBBED=<UNSET>|<UNSET>|<UNSET>|<UNSET>|<UNSET>
+KEPT=sftp:alice@backup.example.com:/srv/repo|target-pw
+PARENT=mqtt-secret|from-pw|/tmp/from-pw-file|echo from|from-key
+EOF
+
+    # 2. Non-zero exit code propagates unchanged
+    run --separate-stderr env MOCK_PROBE_RC="42" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::run_with_scrubbed_env "$2" "a" "b"
+        ' _ "${COMMON_LIB}" "${_probe}"
+    assert_failure 42
+    refute_stderr
+
+    # 3. Missing command fails non-zero
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        restic-fleet::common::run_with_scrubbed_env
+    ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+}
+
+@test "common-config: Verify restic-fleet::common::require_cmd accepts multiple commands and fails fast on missing" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/req-cmd-bin"
+    write_exec "${_mock_bin}/stub-tool" <<EOF
+#!${BASH}
+exit 0
+EOF
+
+    # 1. Multiple present commands succeed quietly
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::require_cmd bash stub-tool
+            printf "REQ_OK\n"
+        ' _ "${COMMON_LIB}"
+    assert_success
+    assert_output "REQ_OK"
+    refute_stderr
+
+    # 2. Missing command among multiple fails exit 1 with exact message
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::require_cmd bash missing-cmd-xyz stub-tool
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "'missing-cmd-xyz' command not found"
+
+    # 3. Zero arguments fail exit 1 with stderr error
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        restic-fleet::common::require_cmd
+    ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+}
+
+@test "common-config: Verify restic-fleet::config::derive_env_name strips env prefixes and preserves dotted names" {
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        printf "1=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.restic.primary)"
+        printf "2=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.restic.s3.prod)"
+        printf "3=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.foo)"
+        printf "4=%s\n" "$(restic-fleet::config::derive_env_name /cfg/bar.env)"
+        printf "5=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.baz)"
+        printf "6=%s\n" "$(_config::derive_env_name /cfg/.env.restic.legacy)"
+    ' _ "${CONFIG_LIB}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+1=primary
+2=s3.prod
+3=foo
+4=bar
+5=baz
+6=legacy
+EOF
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        restic-fleet::config::derive_env_name ""
+    ' _ "${CONFIG_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+}
+
+@test "common-config: Verify restic-fleet::common::secret_tool_lookup assigns or exports values safely" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/st-bin"
+    local _empty_bin="${BATS_TEST_TMPDIR}/st-empty-bin"
+    mkdir -p "${_empty_bin}"
+    local _log="${BATS_TEST_TMPDIR}/st-args.log"
+    write_exec "${_mock_bin}/secret-tool" <<EOF
+#!${BASH}
+printf '%s\n' "\$*" >"${_log}"
+if [[ -n "\${MOCK_ST_ERR:-}" ]]; then
+    printf '%s\n' "\${MOCK_ST_ERR}" >&2
+fi
+if [[ "\${MOCK_ST_RC:-0}" -ne 0 ]]; then
+    exit "\${MOCK_ST_RC}"
+fi
+printf '%s' "\${MOCK_ST_OUT-}"
+EOF
+
+    # 1. Assign without --export (special chars + _secret_output target + zero _rf_st_* leak)
+    local _secret_val='p$ss "with" spaces'\''!'
+    run --separate-stderr env \
+        PATH="${_mock_bin}:${PATH}" \
+        MOCK_ST_OUT="${_secret_val}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup \
+                _secret_output service backup app_id restic repository s3.prod type password
+            _decl="$(declare -p _secret_output)"
+            case "${_decl}" in
+                "declare -x"* | "declare -"*"x"*) printf "UNEXPECTED_EXPORT\n"; exit 1 ;;
+            esac
+            printf "VAL=[%s]\n" "${_secret_output}"
+            if compgen -v _rf_st_ >/dev/null 2>&1; then
+                printf "LEAKED_RF_ST\n"
+                exit 1
+            fi
+        ' _ "${COMMON_LIB}"
+    assert_success
+    refute_stderr
+    assert_output "VAL=[${_secret_val}]"
+    assert_equal "$(cat "${_log}")" "lookup service backup app_id restic repository s3.prod type password"
+
+    # 2. Assign with --export sets -x flag without printing secret
+    run --separate-stderr env \
+        PATH="${_mock_bin}:${PATH}" \
+        MOCK_ST_OUT="exported-secret-value" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup --export \
+                MY_SECRET service backup app_id restic repository s3.prod type password
+            _decl="$(declare -p MY_SECRET)"
+            case "${_decl}" in
+                "declare -x "* | "declare -"*"x "*) printf "EXPORTED_OK\n" ;;
+                *) printf "NOT_EXPORTED:%s\n" "${_decl}"; exit 1 ;;
+            esac
+        ' _ "${COMMON_LIB}"
+    assert_success
+    assert_output "EXPORTED_OK"
+    refute_output --partial "exported-secret-value"
+    refute_stderr
+
+    # 3. Missing secret-tool fails closed
+    run --separate-stderr env PATH="${_empty_bin}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup MY_VAR service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "secret-tool"
+
+    # 4. Non-zero exit from secret-tool captures stderr diagnostics
+    run --separate-stderr env \
+        PATH="${_mock_bin}:${PATH}" \
+        MOCK_ST_RC=2 \
+        MOCK_ST_ERR="keyring locked" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup MY_VAR service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "MY_VAR"
+    assert_stderr --partial "keyring locked"
+
+    # 5. Empty output fails closed
+    run --separate-stderr env \
+        PATH="${_mock_bin}:${PATH}" \
+        MOCK_ST_OUT="" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup MY_VAR service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "MY_VAR"
+
+    # 6. Invalid var name, shadowed _rf_st_* name, odd attr/value count, and missing args fail exit 1
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup 1BAD service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup a=b service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup _rf_st_out service backup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup MY_VAR service
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::common::secret_tool_lookup
+        ' _ "${COMMON_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
 }

@@ -1,9 +1,9 @@
 # shellcheck shell=bash disable=SC2034
 # Example Synology DSM 7 schedule manifest (`systemd-219` dialect).
 # Note: Synology DSM 6 does not include systemd and is untested on live DSM 6 hosts; on DSM 6, invoke
-# `restic-backup` and maintenance agents directly from DSM Task Scheduler using `.env.restic.*` and `.conf.backup.*`.
+# `restic-fleet backup` and maintenance commands directly from DSM Task Scheduler using `.env.restic.*` and `.conf.backup.*`.
 # Preview rendered unit files safely into /tmp without touching /etc/systemd/system:
-#   ./scripts/manage-units.sh render \
+#   ./src/bin/restic-fleet units render \
 #       --config docs/examples/synology-dsm/.conf.restic-fleet \
 #       --workdir docs/examples/synology-dsm \
 #       --prefix /usr/local \

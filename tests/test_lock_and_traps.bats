@@ -4,8 +4,8 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    LOCK_LIB="${REPO_ROOT}/src/lib/lock.sh"
-    CONFIG_LIB="${REPO_ROOT}/src/lib/config.sh"
+    LOCK_LIB="${REPO_ROOT}/src/bin/restic-fleet"
+    CONFIG_LIB="${REPO_ROOT}/src/bin/restic-fleet"
 }
 
 teardown() {
@@ -68,36 +68,36 @@ _run_exit_meta_case() {
             _cb_file="$2"
             _on_exit_meta() {
                 local _graceful="no"
-                if restic-fleet::lock::is_graceful_stop "$1" "${2:-}"; then
+                if _common::is_graceful_stop "$1" "${2:-}"; then
                     _graceful="yes"
                 fi
                 printf "ARGC=%d|RC=%s|ARG2=%s|ENV_SIG=%s|GRACEFUL=%s\n" \
                     "$#" "$1" "${2:-}" "${RESTIC_EXIT_SIGNAL}" "${_graceful}" >>"${_cb_file}"
             }
             RESTIC_EXIT_CALLBACK="_on_exit_meta"
-            restic-fleet::lock::install_exit_trap
+            _lock::install_exit_trap
             exit "$3"
         ' _ "${LOCK_LIB}" "${_cb_log}" "${_rc}"
 }
 
-@test "lock-traps: Verify lib/lock.sh auto-sources common.sh and is idempotent" {
+@test "lock-traps: Verify restic-fleet lock API stays self-contained and is idempotent" {
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         source "$1"
         declare -F restic-fleet::common::err >/dev/null
-        declare -F restic-fleet::common::parse_restic_command >/dev/null
-        declare -F restic-fleet::lock::resolve_file >/dev/null
-        declare -F restic-fleet::lock::arm_unlock >/dev/null
-        declare -F restic-fleet::lock::disarm_unlock >/dev/null
-        declare -F restic-fleet::lock::unlock >/dev/null
-        declare -F restic-fleet::lock::on_exit >/dev/null
-        declare -F restic-fleet::lock::defer_parent_signals >/dev/null
-        declare -F restic-fleet::lock::restore_parent_signals >/dev/null
-        declare -F restic-fleet::lock::acquire >/dev/null
-        declare -F restic-fleet::lock::release >/dev/null
-        declare -F restic-fleet::lock::install_exit_trap >/dev/null
-        declare -F restic-fleet::lock::is_graceful_stop >/dev/null
-        declare -F restic-fleet::lock::run_with_lock >/dev/null
+        declare -F _common::parse_restic_command >/dev/null
+        declare -F _lock::resolve_file >/dev/null
+        declare -F _lock::arm_unlock >/dev/null
+        declare -F _lock::disarm_unlock >/dev/null
+        declare -F _lock::unlock >/dev/null
+        declare -F _lock::on_exit >/dev/null
+        declare -F _lock::defer_parent_signals >/dev/null
+        declare -F _lock::restore_parent_signals >/dev/null
+        declare -F _lock::acquire >/dev/null
+        declare -F _lock::release >/dev/null
+        declare -F _lock::install_exit_trap >/dev/null
+        declare -F _common::is_graceful_stop >/dev/null
+        declare -F _lock::run_with_lock >/dev/null
         printf "OK\n"
     ' _ "${LOCK_LIB}"
     assert_success
@@ -124,7 +124,7 @@ _run_exit_meta_case() {
         HOME="${_home_ok}" \
         RESTIC_FLEET_ENV_NAME="primary-infra" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_xdg_ok}/restic-fleet-primary-infra.lock"
     refute_stderr
@@ -135,7 +135,7 @@ _run_exit_meta_case() {
         HOME="${_home_ok}" \
         RESTIC_FLEET_ENV_NAME="" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_xdg_ok}/restic-fleet-default.lock"
     refute_stderr
@@ -144,7 +144,7 @@ _run_exit_meta_case() {
         XDG_RUNTIME_DIR="${_xdg_ok}" \
         RESTIC_FLEET_ENV_NAME="cloud/prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_xdg_ok}/restic-fleet-cloud_prod.lock"
     refute_stderr
@@ -156,7 +156,7 @@ _run_exit_meta_case() {
         HOME="${_home_ok}" \
         RESTIC_FLEET_ENV_NAME="cloud-infra" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_sys_ok}/restic-fleet-cloud-infra.lock"
     refute_stderr
@@ -167,7 +167,7 @@ _run_exit_meta_case() {
         HOME="${_home_ok}" \
         RESTIC_FLEET_ENV_NAME="cloud-infra" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_home_ok}/.cache/restic-fleet/restic-fleet-cloud-infra.lock"
     refute_stderr
@@ -177,7 +177,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="" \
         RESTIC_FLEET_ENV_NAME="secondary" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "/tmp/restic-fleet-secondary.lock"
     refute_stderr
@@ -189,7 +189,7 @@ _run_exit_meta_case() {
             HOME="${_ro_home}" \
             RESTIC_FLEET_ENV_NAME="secondary" \
             REPO_LOCK_FILE="" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+            "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
         assert_success
         assert_output "/tmp/restic-fleet-secondary.lock"
         refute_stderr
@@ -200,13 +200,13 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ok}" \
         RESTIC_FLEET_ENV_NAME="primary-infra" \
         REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/explicit-env.lock" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${BATS_TEST_TMPDIR}/explicit-env.lock"
     refute_stderr
 
     run --separate-stderr env REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/explicit-env.lock" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file "$2"' \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file "$2"' \
         _ "${LOCK_LIB}" "${BATS_TEST_TMPDIR}/arg.lock"
     assert_success
     assert_output "${BATS_TEST_TMPDIR}/arg.lock"
@@ -240,7 +240,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ww}:${_sym_to_ww}:${_sys_run}/:${_sys_var_run}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_sys_run}/restic-fleet-prod.lock"
     refute_stderr
@@ -254,7 +254,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ww}:${BATS_TEST_TMPDIR}/missing-sys:${_sym_to_safe}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_sym_to_safe}/restic-fleet-prod.lock"
     refute_stderr
@@ -271,7 +271,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_home_dir}/.cache/restic-fleet/restic-fleet-prod.lock"
     refute_stderr
@@ -288,7 +288,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "${_xdg_cache}/restic-fleet/restic-fleet-prod.lock"
     refute_stderr
@@ -304,7 +304,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "/tmp/restic-fleet-prod.lock"
     refute_stderr
@@ -317,7 +317,7 @@ _run_exit_meta_case() {
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::resolve_file' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
     assert_success
     assert_output "/tmp/restic-fleet-prod.lock"
     refute_stderr
@@ -331,9 +331,9 @@ _run_exit_meta_case() {
     run --separate-stderr env REPO_LOCK_FILE="${_lock_file}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::lock::acquire
-            restic-fleet::lock::release
-            restic-fleet::lock::run_with_lock --disarmed true
+            _lock::acquire
+            _lock::release
+            _lock::run_with_lock --disarmed true
         ' _ "${LOCK_LIB}"
     assert_success
     refute_stderr
@@ -364,7 +364,7 @@ EOF
     run --separate-stderr env REPO_LOCK_FILE="${_sym_lock}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            if restic-fleet::lock::acquire; then
+            if _lock::acquire; then
                 exit 99
             fi
             [[ -z "${RESTIC_LOCK_FD}" ]]
@@ -374,7 +374,7 @@ EOF
     assert_equal "$(cat "${_victim}")" "PRECIOUS-VICTIM-CONTENT"
 
     run --separate-stderr env REPO_LOCK_FILE="${_dangling_lock}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     assert_path_absent "${_dangling_target}"
@@ -384,7 +384,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _body() { printf "RAN_UNDER_SYMLINK\n"; }
-            restic-fleet::lock::run_with_lock _body
+            _lock::run_with_lock _body
         ' _ "${LOCK_LIB}"
     assert_failure
     assert_output ""
@@ -393,12 +393,12 @@ EOF
     assert_equal "$(cat "${_victim}")" "PRECIOUS-VICTIM-CONTENT"
 
     run --separate-stderr env REPO_LOCK_FILE="${_dir_lock}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr env REPO_LOCK_FILE="${_fifo_lock}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 }
@@ -413,7 +413,7 @@ EOF
     bash -euo pipefail -c '
         source "$1"
         REPO_LOCK_FILE="$2"
-        restic-fleet::lock::acquire
+        _lock::acquire
         _fd="${RESTIC_LOCK_FD}"
         if [[ ! "${_fd}" =~ ^[0-9]+$ ]] || ((_fd < 3)); then
             printf "BAD_FD=%s\n" "${_fd}" >&2
@@ -421,8 +421,8 @@ EOF
         fi
         printf "LOCKED:%s\n" "${_fd}" >"$3"
         read -r _ <"$4"
-        restic-fleet::lock::release
-        restic-fleet::lock::release
+        _lock::release
+        _lock::release
         if [[ -n "${RESTIC_LOCK_FD}" ]]; then
             printf "FD_NOT_CLEARED\n" >&2
             exit 1
@@ -441,12 +441,12 @@ EOF
     assert_regex "${_holder_msg}" '^LOCKED:[0-9]+$'
 
     run --separate-stderr env REPO_LOCK_NONBLOCK="true" REPO_LOCK_FILE="${_lock_file}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr env REPO_LOCK_NONBLOCK="1" REPO_LOCK_FILE="${_lock_file}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
@@ -454,9 +454,9 @@ EOF
     bash -euo pipefail -c '
         source "$1"
         REPO_LOCK_FILE="$2"
-        restic-fleet::lock::acquire
+        _lock::acquire
         printf "ACQUIRED\n" >"$3"
-        restic-fleet::lock::release
+        _lock::release
         printf "DONE\n" >"$4"
     ' _ "${LOCK_LIB}" "${_lock_file}" "${_waiter_flag}" "${_waiter_done}" 3>&- &
     local _waiter_pid=$!
@@ -488,16 +488,16 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/mock.lock" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::lock::acquire
-            restic-fleet::lock::release
-            REPO_LOCK_NONBLOCK=true restic-fleet::lock::acquire
-            restic-fleet::lock::release
-            REPO_LOCK_NONBLOCK=1 REPO_LOCK_WAIT=9 restic-fleet::lock::acquire
-            restic-fleet::lock::release
-            REPO_LOCK_WAIT=12 restic-fleet::lock::acquire
-            restic-fleet::lock::release
-            REPO_LOCK_WAIT=0.5 restic-fleet::lock::acquire
-            restic-fleet::lock::release
+            _lock::acquire
+            _lock::release
+            REPO_LOCK_NONBLOCK=true _lock::acquire
+            _lock::release
+            REPO_LOCK_NONBLOCK=1 REPO_LOCK_WAIT=9 _lock::acquire
+            _lock::release
+            REPO_LOCK_WAIT=12 _lock::acquire
+            _lock::release
+            REPO_LOCK_WAIT=0.5 _lock::acquire
+            _lock::release
         ' _ "${LOCK_LIB}"
     assert_success
 
@@ -511,21 +511,21 @@ EOF
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/mock.lock" \
         REPO_LOCK_WAIT="not-a-number" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "REPO_LOCK_WAIT"
 
     local _empty_bin="${BATS_TEST_TMPDIR}/no-flock-bin"
     mkdir -p "${_empty_bin}"
     run --separate-stderr env PATH="${_empty_bin}" REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/mock.lock" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     # Double acquisition in the same process without release fails closed
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/mock.lock" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::lock::acquire; restic-fleet::lock::acquire' _ "${LOCK_LIB}"
+            'source "$1"; _lock::acquire; _lock::acquire' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
@@ -534,7 +534,7 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         REPO_LOCK_FILE="${BATS_TEST_TMPDIR}/canon.lock" REPO_LOCK_WAIT="3" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::lock::acquire; restic-fleet::lock::release' \
+            'source "$1"; _lock::acquire; _lock::release' \
         _ "${LOCK_LIB}"
     assert_success
     assert [ -f "${BATS_TEST_TMPDIR}/canon.lock" ]
@@ -542,26 +542,26 @@ EOF
     assert_output --partial "FLOCK:[-x][-w][3]["
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire --lock-file "$2"' \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire --lock-file "$2"' \
         _ "${LOCK_LIB}" "${BATS_TEST_TMPDIR}/alias.lock"
     assert_failure
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire -w=5 "$2"' \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire -w=5 "$2"' \
         _ "${LOCK_LIB}" "${BATS_TEST_TMPDIR}/alias.lock"
     assert_failure
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::install_exit_trap --no-unlock' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::install_exit_trap --no-unlock' _ "${LOCK_LIB}"
     assert_failure
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::run_with_lock --lock-file "$2" true' \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::run_with_lock --lock-file "$2" true' \
         _ "${LOCK_LIB}" "${BATS_TEST_TMPDIR}/alias.lock"
     assert_failure
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::run_with_lock --no-unlock true' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::run_with_lock --no-unlock true' _ "${LOCK_LIB}"
     assert_failure
 }
 
@@ -584,8 +584,8 @@ EOF
             _on_exit() { printf "CB:%s\n" "$1" >>"${_cb_file}"; }
             RESTIC_EXIT_CALLBACK="_on_exit"
             REPO_LOCK_FILE="$5"
-            restic-fleet::lock::install_exit_trap
-            restic-fleet::lock::acquire
+            _lock::install_exit_trap
+            _lock::acquire
             restic-fleet::config::register_temp_file "$3"
             exit 0
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp0}" "${_cb0}" "${BATS_TEST_TMPDIR}/exit0.lock"
@@ -609,8 +609,8 @@ EOF
             _on_exit() { printf "CB:%s\n" "$1" >>"${_cb_file}"; }
             RESTIC_EXIT_CALLBACK="_on_exit"
             REPO_LOCK_FILE="$5"
-            restic-fleet::lock::install_exit_trap
-            restic-fleet::lock::acquire
+            _lock::install_exit_trap
+            _lock::acquire
             restic-fleet::config::register_temp_file "$3"
             exit 11
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp11}" "${_cb11}" "${BATS_TEST_TMPDIR}/exit11.lock"
@@ -649,8 +649,8 @@ EOF
             }
             RESTIC_EXIT_CALLBACK="_on_exit"
             REPO_LOCK_FILE="${_lock_path}"
-            restic-fleet::lock::install_exit_trap
-            restic-fleet::lock::acquire
+            _lock::install_exit_trap
+            _lock::acquire
             restic-fleet::config::register_temp_file "$3"
             exit 3
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_lock_file}"
@@ -672,7 +672,7 @@ EOF
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         REPO_RESTIC_CMD="sudo --preserve-env=RESTIC_REPOSITORY restic" REPO_UNLOCK_TIMEOUT="7" \
-        "${BASH}" -euo pipefail -c 'source "$1"; RESTIC_CMD=(); restic-fleet::lock::install_exit_trap; exit 2' \
+        "${BASH}" -euo pipefail -c 'source "$1"; RESTIC_CMD=(); _lock::install_exit_trap; exit 2' \
         _ "${LOCK_LIB}"
     assert_failure 2
 
@@ -691,7 +691,7 @@ EOF
 
     : >"${_log}"
     run --separate-stderr env PATH="${_no_timeout_bin}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::install_exit_trap; exit 5' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::install_exit_trap; exit 5' _ "${LOCK_LIB}"
     assert_failure 5
     assert_equal "$(cat "${_log}")" "DIRECT_RESTIC:unlock"
 }
@@ -704,27 +704,27 @@ EOF
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::lock::install_exit_trap --disarmed; exit 4' _ "${LOCK_LIB}"
+            'source "$1"; _lock::install_exit_trap --disarmed; exit 4' _ "${LOCK_LIB}"
     assert_failure 4
     assert_equal "$(cat "${_log}")" ""
 
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_UNLOCK_ON_EXIT="false" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::install_exit_trap; exit 4' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::install_exit_trap; exit 4' _ "${LOCK_LIB}"
     assert_failure 4
     assert_equal "$(cat "${_log}")" ""
 
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::lock::install_exit_trap; restic-fleet::lock::disarm_unlock; exit 6' _ "${LOCK_LIB}"
+        'source "$1"; _lock::install_exit_trap; _lock::disarm_unlock; exit 6' _ "${LOCK_LIB}"
     assert_failure 6
     assert_equal "$(cat "${_log}")" ""
 
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::lock::install_exit_trap --disarmed; restic-fleet::lock::arm_unlock; exit 6' \
+        'source "$1"; _lock::install_exit_trap --disarmed; _lock::arm_unlock; exit 6' \
         _ "${LOCK_LIB}"
     assert_failure 6
     run cat "${_log}"
@@ -768,7 +768,7 @@ EOF
                     fi
                 }
                 RESTIC_EXIT_CALLBACK="_on_sig_exit"
-                restic-fleet::lock::install_exit_trap
+                _lock::install_exit_trap
                 restic-fleet::config::register_temp_file "$3"
                 cat <"$6" >/dev/null 3>&- &
                 _wait_pid=$!
@@ -802,7 +802,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _work() { printf "WORK:%s|%s\n" "$1" "$2"; }
-            restic-fleet::lock::run_with_lock _work "alpha beta" "gamma"
+            _lock::run_with_lock _work "alpha beta" "gamma"
         ' _ "${LOCK_LIB}"
     assert_success
     assert_output "WORK:alpha beta|gamma"
@@ -815,7 +815,7 @@ EOF
             source "$1"
             _leak_path="$2"
             _work_fail() { (exit 9); printf "LEAKED\n" >"${_leak_path}"; }
-            restic-fleet::lock::run_with_lock _work_fail
+            _lock::run_with_lock _work_fail
         ' _ "${LOCK_LIB}" "${_leaked_file}"
     assert_failure 9
     assert_path_absent "${_leaked_file}"
@@ -831,10 +831,10 @@ EOF
     bash -euo pipefail -c '
         source "$1"
         REPO_LOCK_FILE="$2"
-        restic-fleet::lock::acquire
+        _lock::acquire
         printf "HELD\n" >"$3"
         read -r _ <"$4"
-        restic-fleet::lock::release
+        _lock::release
     ' _ "${LOCK_LIB}" "${_cont_lock}" "${_cont_ready}" "${_cont_release}" 3>&- &
     local _cont_holder=$!
     read -r _ <"${_cont_ready}"
@@ -843,7 +843,7 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         REPO_LOCK_FILE="${_cont_lock}" REPO_LOCK_NONBLOCK="true" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; _work() { printf "SHOULD_NOT_RUN\n"; }; restic-fleet::lock::run_with_lock _work' \
+        'source "$1"; _work() { printf "SHOULD_NOT_RUN\n"; }; _lock::run_with_lock _work' \
         _ "${LOCK_LIB}"
 
     printf 'DONE\n' >"${_cont_release}"
@@ -898,7 +898,7 @@ EOF
             }
             _sub_rc=0
             set +e
-            restic-fleet::lock::run_with_lock _sub_work
+            _lock::run_with_lock _sub_work
             _sub_rc=$?
             set -e
             _restored_int="$(trap -p INT)"
@@ -929,21 +929,21 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             printf "INIT_SIG=%s\n" "${RESTIC_EXIT_SIGNAL}"
-            restic-fleet::lock::is_graceful_stop 143 TERM && printf "143_TERM=yes\n" || printf "143_TERM=no\n"
-            restic-fleet::lock::is_graceful_stop 1 TERM && printf "1_TERM=yes\n" || printf "1_TERM=no\n"
-            restic-fleet::lock::is_graceful_stop 143 && printf "143_EMPTY=yes\n" || printf "143_EMPTY=no\n"
-            restic-fleet::lock::is_graceful_stop 130 INT && printf "130_INT=yes\n" || printf "130_INT=no\n"
-            restic-fleet::lock::is_graceful_stop 143 INT && printf "143_INT=yes\n" || printf "143_INT=no\n"
-            restic-fleet::lock::is_graceful_stop 129 HUP && printf "129_HUP=yes\n" || printf "129_HUP=no\n"
-            restic-fleet::lock::is_graceful_stop 11 && printf "11_EMPTY=yes\n" || printf "11_EMPTY=no\n"
-            restic-fleet::lock::is_graceful_stop 1 && printf "1_EMPTY=yes\n" || printf "1_EMPTY=no\n"
-            restic-fleet::lock::is_graceful_stop 0 && printf "0_EMPTY=yes\n" || printf "0_EMPTY=no\n"
-            restic-fleet::lock::is_graceful_stop "bogus" && printf "BOGUS=yes\n" || printf "BOGUS=no\n"
+            _common::is_graceful_stop 143 TERM && printf "143_TERM=yes\n" || printf "143_TERM=no\n"
+            _common::is_graceful_stop 1 TERM && printf "1_TERM=yes\n" || printf "1_TERM=no\n"
+            _common::is_graceful_stop 143 && printf "143_EMPTY=yes\n" || printf "143_EMPTY=no\n"
+            _common::is_graceful_stop 130 INT && printf "130_INT=yes\n" || printf "130_INT=no\n"
+            _common::is_graceful_stop 143 INT && printf "143_INT=yes\n" || printf "143_INT=no\n"
+            _common::is_graceful_stop 129 HUP && printf "129_HUP=yes\n" || printf "129_HUP=no\n"
+            _common::is_graceful_stop 11 && printf "11_EMPTY=yes\n" || printf "11_EMPTY=no\n"
+            _common::is_graceful_stop 1 && printf "1_EMPTY=yes\n" || printf "1_EMPTY=no\n"
+            _common::is_graceful_stop 0 && printf "0_EMPTY=yes\n" || printf "0_EMPTY=no\n"
+            _common::is_graceful_stop "bogus" && printf "BOGUS=yes\n" || printf "BOGUS=no\n"
             RESTIC_EXIT_SIGNAL="TERM"
-            restic-fleet::lock::is_graceful_stop 1 && printf "GLOBAL_TERM=yes\n" || printf "GLOBAL_TERM=no\n"
+            _common::is_graceful_stop 1 && printf "GLOBAL_TERM=yes\n" || printf "GLOBAL_TERM=no\n"
             RESTIC_EXIT_SIGNAL="INT"
-            restic-fleet::lock::is_graceful_stop 143 && printf "GLOBAL_INT=yes\n" || printf "GLOBAL_INT=no\n"
-            restic-fleet::lock::install_exit_trap --disarmed
+            _common::is_graceful_stop 143 && printf "GLOBAL_INT=yes\n" || printf "GLOBAL_INT=no\n"
+            _lock::install_exit_trap --disarmed
             trap - EXIT INT TERM HUP
             printf "POST_INSTALL_SIG=%s\n" "${RESTIC_EXIT_SIGNAL}"
         ' _ "${LOCK_LIB}"
@@ -995,7 +995,7 @@ EOF
                 _wait_pid=""
                 _on_sig_meta() {
                     local _graceful="no"
-                    if restic-fleet::lock::is_graceful_stop "$1" "${2:-}"; then
+                    if _common::is_graceful_stop "$1" "${2:-}"; then
                         _graceful="yes"
                     fi
                     printf "ARGC=%d|RC=%s|ARG2=%s|ENV_SIG=%s|GRACEFUL=%s\n" \
@@ -1005,7 +1005,7 @@ EOF
                     fi
                 }
                 RESTIC_EXIT_CALLBACK="_on_sig_meta"
-                restic-fleet::lock::install_exit_trap
+                _lock::install_exit_trap
                 cat <"$4" >/dev/null 3>&- &
                 _wait_pid=$!
                 printf "%s\n" "${BASHPID}" >"$3"
@@ -1056,7 +1056,7 @@ EOF
         "${_lock_path}" \
         ""; do
         run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${_lock_path}" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::acquire "$2"' _ "${LOCK_LIB}" "${_arg}"
+            "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire "$2"' _ "${LOCK_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
     done
@@ -1072,19 +1072,19 @@ EOF
         "--wait=5" \
         "--"; do
         run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${_lock_path}" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::run_with_lock "$2" true' \
+            "${BASH}" -euo pipefail -c 'source "$1"; _lock::run_with_lock "$2" true' \
             _ "${LOCK_LIB}" "${_flag}"
         assert_failure
         assert_stderr --partial "ERROR:"
     done
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${_lock_path}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::run_with_lock' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::run_with_lock' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${_lock_path}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::lock::run_with_lock --disarmed' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::run_with_lock --disarmed' _ "${LOCK_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
@@ -1094,7 +1094,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _cmd() { printf "ARGS:%s|%s\n" "$1" "$2"; return 7; }
-            restic-fleet::lock::run_with_lock --disarmed _cmd --flag value
+            _lock::run_with_lock --disarmed _cmd --flag value
         ' _ "${LOCK_LIB}"
     assert_failure 7
     assert_output "ARGS:--flag|value"
@@ -1104,8 +1104,8 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" REPO_LOCK_FILE="${_lock_path}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            _cmd_armed() { restic-fleet::lock::arm_unlock; return 8; }
-            restic-fleet::lock::run_with_lock --disarmed _cmd_armed
+            _cmd_armed() { _lock::arm_unlock; return 8; }
+            _lock::run_with_lock --disarmed _cmd_armed
         ' _ "${LOCK_LIB}"
     assert_failure 8
     run cat "${_log}"

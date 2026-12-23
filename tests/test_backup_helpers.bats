@@ -4,7 +4,7 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    BACKUP_HELPERS_LIB="${REPO_ROOT}/src/lib/backup-helpers.sh"
+    BACKUP_HELPERS_LIB="${REPO_ROOT}/src/bin/restic-fleet"
     BACKUP_MOCK_BIN="${BATS_TEST_TMPDIR}/backup-mock-bin"
     mock_install_uname "${BACKUP_MOCK_BIN}"
     mock_install_hostname "${BACKUP_MOCK_BIN}"
@@ -39,7 +39,7 @@ _run_preview() {
         ' _ "${BACKUP_HELPERS_LIB}" "$@"
 }
 
-@test "backup-helpers: Verify public namespaced API functions are declared on lib/backup-helpers.sh" {
+@test "backup: Verify public namespaced API functions are declared on restic-fleet" {
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         declare -F restic-fleet::backup::detect_os_tags >/dev/null
@@ -53,7 +53,7 @@ _run_preview() {
     refute_stderr
 }
 
-@test "backup-helpers: Verify detect_os_tags parses Linux os-release, lowercases ID, exports vars, and avoids env pollution" {
+@test "backup: Verify detect_os_tags parses Linux os-release, lowercases ID, exports vars, and avoids env pollution" {
     local _no_dsm="${BATS_TEST_TMPDIR}/no-dsm-version"
     local _os_rel="${BATS_TEST_TMPDIR}/os-release-fedora"
     cat >"${_os_rel}" <<'EOF'
@@ -119,7 +119,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify detect_os_tags parses Synology DSM VERSION and handles missing productversion" {
+@test "backup: Verify detect_os_tags parses Synology DSM VERSION and handles missing productversion" {
     local _dsm_ver="${BATS_TEST_TMPDIR}/dsm-VERSION"
     cat >"${_dsm_ver}" <<'EOF'
 majorversion="7"
@@ -150,7 +150,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify detect_os_tags uses sw_vers on Darwin and falls back cleanly on unknown platforms" {
+@test "backup: Verify detect_os_tags uses sw_vers on Darwin and falls back cleanly on unknown platforms" {
     _run_detect_os MOCK_UNAME_S="Darwin" MOCK_SW_VERS_VERSION="15.4.1"
     assert_success
     assert_output "macos|macos:15.4.1"
@@ -169,7 +169,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify preview expands HOME/XDG, strips comments/slashes, and lists extras" {
+@test "backup: Verify preview expands HOME/XDG, strips comments/slashes, and lists extras" {
     local _fake_home="${BATS_TEST_TMPDIR}/home-alice"
     mkdir -p \
         "${_fake_home}/.cache" \
@@ -239,7 +239,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify preview handles omitted, empty, or dash exclude files and rejects unreadable paths" {
+@test "backup: Verify preview handles omitted, empty, or dash exclude files and rejects unreadable paths" {
     local _root="${BATS_TEST_TMPDIR}/edge-root"
     mkdir -p "${_root}/alpha" "${_root}/beta"
 
@@ -274,7 +274,7 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
-@test "backup-helpers: Verify preview supports ansi, journald, plain, and auto styling modes" {
+@test "backup: Verify preview supports ansi, journald, plain, and auto styling modes" {
     local _root="${BATS_TEST_TMPDIR}/style-root"
     mkdir -p "${_root}/keep" "${_root}/skip"
     local _exclude="${BATS_TEST_TMPDIR}/style.exclude"
@@ -344,7 +344,7 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
-@test "backup-helpers: Verify preview handles --follow-root for symlinked roots and --sudo invocation" {
+@test "backup: Verify preview handles --follow-root for symlinked roots and --sudo invocation" {
     local _real_dir="${BATS_TEST_TMPDIR}/real-srv"
     local _link_dir="${BATS_TEST_TMPDIR}/link-srv"
     mkdir -p "${_real_dir}/app" "${_real_dir}/cache"
@@ -382,7 +382,7 @@ EOF
     assert_output --partial "find -H ${_link_dir} -mindepth 1 -maxdepth 1"
 }
 
-@test "backup-helpers: Verify build_standard_args auto-detects OS tags and populates standard arg arrays" {
+@test "backup: Verify build_standard_args auto-detects OS tags and populates standard arg arrays" {
     local _os_rel="${BATS_TEST_TMPDIR}/os-release-std"
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
@@ -442,7 +442,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify build_standard_args honors custom options, tags, host overrides, and rejects bad args" {
+@test "backup: Verify build_standard_args honors custom options, tags, host overrides, and rejects bad args" {
     run --separate-stderr env -u BACKUP_HOST_NAME -u BACKUP_CONF_NAME \
         REPO_HOST_NAME="workstation-01" \
         BACKUP_TAG_OS_NAME="macos" \
@@ -547,7 +547,7 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
-@test "backup-helpers: Regression: build_standard_args defaults to --group-by host and validates --group-by overrides" {
+@test "backup: Regression: build_standard_args defaults to --group-by host and validates --group-by overrides" {
     run --separate-stderr env -u BACKUP_HOST_NAME \
         REPO_HOST_NAME="myhost" \
         BACKUP_TAG_OS_NAME="fedora" \
@@ -586,7 +586,7 @@ EOF
     done
 }
 
-@test "backup-helpers: Regression: preview unescapes leading and path hash excludes" {
+@test "backup: Regression: preview unescapes leading and path hash excludes" {
     local _root="${BATS_TEST_TMPDIR}/dsm-srv"
     mkdir -p "${_root}/#recycle" "${_root}/#other" "${_root}/app" "${_root}/special&dir"
 
@@ -661,7 +661,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Verify preview fails fast on unsupported variable syntax in exclude files" {
+@test "backup: Verify preview fails fast on unsupported variable syntax in exclude files" {
     local _root="${BATS_TEST_TMPDIR}/bad-var-root"
     mkdir -p "${_root}/keep"
 
@@ -674,7 +674,7 @@ EOF
     done
 }
 
-@test "backup-helpers: Verify detect_os_tags ignores RESTIC_FLEET_SW_VERS_BIN and handles failing sw_vers" {
+@test "backup: Verify detect_os_tags ignores RESTIC_FLEET_SW_VERS_BIN and handles failing sw_vers" {
     local _fake_sw="${BATS_TEST_TMPDIR}/fake-sw-vers"
     write_exec "${_fake_sw}" <<EOF
 #!${BASH}
@@ -712,7 +712,7 @@ EOF
     refute_stderr
 }
 
-@test "backup-helpers: Regression: build_standard_args keeps exclude-file and target paths with spaces intact" {
+@test "backup: Regression: build_standard_args keeps exclude-file and target paths with spaces intact" {
     run --separate-stderr env -u BACKUP_HOST_NAME \
         REPO_HOST_NAME="alice-mac" \
         BACKUP_TAG_OS_NAME="macos" \
@@ -754,7 +754,7 @@ LEN=11
 EOF
 }
 
-@test "backup-helpers: Verify create_stage_dir creates 0700 dir, sets BACKUP_STAGE_DIR, and registers cleanup" {
+@test "backup: Verify create_stage_dir creates 0700 dir, sets BACKUP_STAGE_DIR, and registers cleanup" {
     local _xdg_rt="${BATS_TEST_TMPDIR}/xdg-runtime"
     mkdir -m 0700 "${_xdg_rt}"
 
@@ -763,7 +763,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             source "$2"
-            restic-fleet::config::reset_state
+            _config::reset_state
             unset BACKUP_STAGE_DIR
             restic-fleet::backup::create_stage_dir postgres
             _first="${BACKUP_STAGE_DIR}"
@@ -776,10 +776,10 @@ EOF
             printf "DEF_DIR=%s\n" "${BACKUP_STAGE_DIR}"
             printf "COUNT2=%d\n" "${#BACKUP_TEMP_FILES[@]}"
             printf "REG2=%s\n" "${BACKUP_TEMP_FILES[1]}"
-            restic-fleet::config::cleanup_temp_files
+            _config::cleanup_temp_files
             [[ ! -e "${_first}" && ! -e "${BACKUP_STAGE_DIR}" && -d "${_first%/*}" ]]
             printf "CLEANUP_OK=1\n"
-        ' _ "${REPO_ROOT}/src/lib/config.sh" "${BACKUP_HELPERS_LIB}"
+        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${BACKUP_HELPERS_LIB}"
 
     assert_success
     refute_stderr
@@ -796,7 +796,7 @@ CLEANUP_OK=1
 EOF
 }
 
-@test "backup-helpers: Verify create_stage_dir skips world-writable dirs, handles unset HOME, and works without config.sh" {
+@test "backup: Verify create_stage_dir skips world-writable dirs, handles unset HOME, and works without config API" {
     local _ww_rt="${BATS_TEST_TMPDIR}/world-writable-rt"
     local _cache_home="${BATS_TEST_TMPDIR}/cache-home"
     mkdir -m 0777 "${_ww_rt}"
@@ -830,7 +830,7 @@ EOF
     refute_stderr --partial "unbound variable"
 }
 
-@test "backup-helpers: Verify create_stage_dir validates args, tightens 0755 dirs, and refuses symlink dirs" {
+@test "backup: Verify create_stage_dir validates args, tightens 0755 dirs, and refuses symlink dirs" {
     local _xdg_rt="${BATS_TEST_TMPDIR}/xdg-runtime-val"
     local _outside="${BATS_TEST_TMPDIR}/outside"
     mkdir -m 0700 "${_xdg_rt}" "${_outside}"
@@ -893,7 +893,7 @@ ALL_REJECTED
 EOF
 }
 
-@test "backup-helpers: Regression: preview and create_stage_dir handle BSD stat and chmod syntax" {
+@test "backup: Regression: preview and create_stage_dir handle BSD stat and chmod syntax" {
     local _mock_bin="${BATS_TEST_TMPDIR}/bsd-bin"
     local _root="${BATS_TEST_TMPDIR}/bsd-root"
     local _exclude="${BATS_TEST_TMPDIR}/bsd.exclude"
@@ -961,4 +961,152 @@ EOF
     run cat "${_chmod_log}"
     assert_line "-- 0700 ${_xdg_rt}/restic-fleet-stage"
     assert_line "-- 0700 ${_xdg_rt}/restic-fleet-stage/bsd-case"
+}
+
+@test "backup: Verify build_standard_args supports repeatable --exclude-file in order and skips empty values" {
+    local _ef1="${BATS_TEST_TMPDIR}/lst.exclude.root"
+    local _ef2="${BATS_TEST_TMPDIR}/lst.exclude.opt"
+    local _ef3="${BATS_TEST_TMPDIR}/lst.exclude.etc"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_TAG_OS_NAME="fedora"
+        BACKUP_TAG_OS_VERSION="fedora:44"
+        restic-fleet::backup::build_standard_args \
+            --conf-name system \
+            --host myhost \
+            --exclude-file "$2" \
+            --exclude-file="" \
+            --exclude-file="$3" \
+            --exclude-file "" \
+            --exclude-file "$4" \
+            /root /opt /etc
+        printf "[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}" "${_ef1}" "${_ef2}" "${_ef3}"
+    assert_success
+    refute_stderr
+    assert_output - <<EOF
+[--exclude-caches]
+[--cleanup-cache]
+[--host]
+[myhost]
+[--tag]
+[system,fedora,fedora:44]
+[--iexclude-file]
+[${_ef1}]
+[--iexclude-file]
+[${_ef2}]
+[--iexclude-file]
+[${_ef3}]
+[/root]
+[/opt]
+[/etc]
+EOF
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_TAG_OS_NAME="fedora"
+        BACKUP_TAG_OS_VERSION="fedora:44"
+        restic-fleet::backup::build_standard_args \
+            --conf-name system \
+            --host myhost \
+            --exclude-flag --exclude-file \
+            --exclude-file "$2" \
+            --exclude-file="" \
+            --exclude-file="$3" \
+            /root /opt
+        printf "[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}" "${_ef1}" "${_ef2}"
+    assert_success
+    refute_stderr
+    assert_output - <<EOF
+[--exclude-caches]
+[--cleanup-cache]
+[--host]
+[myhost]
+[--tag]
+[system,fedora,fedora:44]
+[--exclude-file]
+[${_ef1}]
+[--exclude-file]
+[${_ef2}]
+[/root]
+[/opt]
+EOF
+}
+
+@test "backup: Verify preview --home overrides HOME and unset XDG defaults without mutating caller HOME" {
+    local _caller_home="${BATS_TEST_TMPDIR}/caller-home"
+    local _alt_home="${BATS_TEST_TMPDIR}/alt-root"
+    local _explicit_xdg="${BATS_TEST_TMPDIR}/explicit-xdg"
+    local _exclude="${BATS_TEST_TMPDIR}/lst.exclude"
+
+    mkdir -p \
+        "${_caller_home}" \
+        "${_alt_home}/cache" \
+        "${_alt_home}/keep" \
+        "${_alt_home}/.config/cfg" \
+        "${_alt_home}/.config/keep" \
+        "${_explicit_xdg}/cfg" \
+        "${_explicit_xdg}/keep"
+
+    cat >"${_exclude}" <<'EOF'
+$HOME/cache
+$XDG_CONFIG_HOME/cfg
+EOF
+
+    # 1. --home <dir> expands $HOME and unset XDG_CONFIG_HOME without mutating caller HOME
+    run --separate-stderr env \
+        -u XDG_CONFIG_HOME \
+        HOME="${_caller_home}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::backup::preview --style plain --home "$2" "$2" "$3"
+            restic-fleet::backup::preview --style plain --home "$2" "$2/.config" "$3"
+            printf "AFTER_HOME=%s\n" "${HOME}"
+        ' _ "${BACKUP_HELPERS_LIB}" "${_alt_home}" "${_exclude}"
+    assert_success
+    refute_stderr
+    assert_output --partial "[-] ${_alt_home}/cache"
+    assert_output --partial "(excluded)"
+    assert_output --partial "[+] ${_alt_home}/keep"
+    assert_output --partial "[-] ${_alt_home}/.config/cfg"
+    assert_output --partial "[+] ${_alt_home}/.config/keep"
+    assert_line "AFTER_HOME=${_caller_home}"
+
+    # 2. --home=<dir> preserves explicitly exported XDG_CONFIG_HOME
+    run --separate-stderr env \
+        HOME="${_caller_home}" \
+        XDG_CONFIG_HOME="${_explicit_xdg}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::backup::preview --style plain --home="$2" "$2" "$4"
+            restic-fleet::backup::preview --style plain --home="$2" "$2/.config" "$4"
+            restic-fleet::backup::preview --style plain --home="$2" "$3" "$4"
+            printf "AFTER_HOME=%s\n" "${HOME}"
+        ' _ "${BACKUP_HELPERS_LIB}" "${_alt_home}" "${_explicit_xdg}" "${_exclude}"
+    assert_success
+    refute_stderr
+    assert_output --partial "[-] ${_alt_home}/cache"
+    assert_output --partial "[+] ${_alt_home}/.config/cfg"
+    assert_output --partial "[-] ${_explicit_xdg}/cfg"
+    assert_line "AFTER_HOME=${_caller_home}"
+
+    # 3. Missing or empty --home fails fast with exit 1
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::preview --home' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "--home"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::preview --home "" "$2" "$3"' \
+        _ "${BACKUP_HELPERS_LIB}" "${_alt_home}" "${_exclude}"
+    assert_failure 1
+    assert_stderr --partial "--home"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::preview --home= "$2" "$3"' \
+        _ "${BACKUP_HELPERS_LIB}" "${_alt_home}" "${_exclude}"
+    assert_failure 1
+    assert_stderr --partial "--home"
 }

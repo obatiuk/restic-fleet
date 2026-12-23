@@ -1,0 +1,13 @@
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Empty optional lines are omitted; triggers the target service unit on the configured schedule.
+[Unit]
+Description=__DESCRIPTION__ (%i)
+__UNIT_EXTRA__
+
+[Timer]
+Unit=__TARGET_UNIT__
+OnCalendar=__ON_CALENDAR__
+__TIMER_EXTRA__
+
+[Install]
+WantedBy=__TIMER_WANTED_BY__

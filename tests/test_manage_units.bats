@@ -4,8 +4,8 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    MANAGE_UNITS="${REPO_ROOT}/scripts/manage-units.sh"
-    SCHEDULER_LIB="${REPO_ROOT}/src/lib/scheduler.sh"
+    MANAGE_UNITS="${REPO_ROOT}/src/lib/commands/units/manage.sh"
+    SCHEDULER_LIB="${REPO_ROOT}/src/lib/extensions/scheduler.sh"
     CASE_DIR="$(cd -P -- "${BATS_TEST_TMPDIR}" && pwd -P)/case"
     MOCK_BIN="${CASE_DIR}/bin"
     CASE_LOG="${CASE_DIR}/calls.log"
@@ -314,7 +314,7 @@ EOF
     assert_output --partial "WorkingDirectory=${CASE_DIR}/workdir/sub/work"
     assert_output --partial "TimeoutStartSec=3h"
     refute_output --partial "/usr/bin/flock"
-    local _exp='ExecStart=/usr/local/bin/restic-copy --env-file /srv/app/restic/.env.restic.%i '
+    local _exp='ExecStart=/usr/local/bin/restic-fleet copy --env-file /srv/app/restic/.env.restic.%i '
     _exp+='--from-env-file ${RESTIC_FLEET_COPY_FROM_ENV_FILE}'
     assert_output --partial "${_exp}"
 
@@ -419,12 +419,12 @@ EOF
     )"
     assert_equal "$(_list_rel_files "${_out_dir}")" "${_expected_files}"
 
-    local _b_exec="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-backup"
+    local _b_exec="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet backup"
     _b_exec+=" --config-dir ${_workdir}/app/restic --instance %i"
-    local _c_exec="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-check"
+    local _c_exec="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet check"
     _c_exec+=" --env-file ${_workdir}/app/restic/.env.restic.%i --subset 1G"
     _assert_file_eq "${_out_dir}/restic-backup@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -442,7 +442,7 @@ ${_b_exec}
 EOF
 
     _assert_file_eq "${_out_dir}/restic-stats@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-stats@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-stats@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; runs after restic-backup@%i.service when enabled.
 [Unit]
 Description=Restic repository statistics (%i)
@@ -455,14 +455,14 @@ Before=safe-shutdown.target
 [Service]
 Type=oneshot
 TimeoutSec=2h
-ExecStart=/usr/local/bin/restic-stats --config-dir ${_workdir}/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet stats --config-dir ${_workdir}/app/restic --instance %i
 
 [Install]
 WantedBy=restic-backup@%i.service
 EOF
 
     _assert_file_eq "${_out_dir}/restic-backup-daily@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic backup (daily) (%i)
@@ -476,7 +476,7 @@ WantedBy=timers.target
 EOF
 
     _assert_file_eq "${_out_dir}/restic-check@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-check@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-check@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic repository integrity check (%i)
@@ -494,7 +494,7 @@ ${_c_exec}
 EOF
 
     _assert_file_eq "${_out_dir}/restic-check-monthly@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic repository integrity check (monthly) (%i)
@@ -508,7 +508,7 @@ WantedBy=timers.target
 EOF
 
     _assert_file_eq "${_out_dir}/restic-full-backup-monthly.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-custom.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-custom.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Monthly Full Backup
@@ -526,7 +526,7 @@ ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/bin/make -C /srv/
 EOF
 
     _assert_file_eq "${_out_dir}/restic-full-backup-monthly.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-custom.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-custom.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the paired concrete custom service unit.
 [Unit]
 Description=Monthly Full Backup timer
@@ -642,17 +642,17 @@ EOF
     )"
     assert_equal "$(_list_rel_files "${_out_dir}")" "${_expected_files}"
 
-    local _exec_b="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-backup"
+    local _exec_b="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet backup"
     _exec_b+=" --config-dir /srv/app/restic --instance %i"
-    local _exec_p="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-prune"
+    local _exec_p="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet prune"
     _exec_p+=" --env-file /srv/app/restic/.env.restic.%i --with-stats"
-    local _exec_cp="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-copy"
+    local _exec_cp="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet copy"
     _exec_cp+=' --env-file /srv/app/restic/.env.restic.%i --from-env-file ${RESTIC_FLEET_COPY_FROM_ENV_FILE}'
     _exec_cp+=" --tag srv --with-stats"
-    local _exec_ck="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-check"
+    local _exec_ck="ExecStart=/usr/bin/flock /tmp/restic-backup.service.flock /usr/local/bin/restic-fleet check"
     _exec_ck+=" --env-file /srv/app/restic/.env.restic.%i --subset 512M"
     _assert_file_eq "${_out_dir}/restic-backup@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -669,7 +669,7 @@ ${_exec_b}
 EOF
 
     _assert_file_eq "${_out_dir}/restic-backup-daily@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic backup (daily) (%i)
@@ -684,7 +684,7 @@ WantedBy=timers.target
 EOF
 
     _assert_file_eq "${_out_dir}/restic-backup-daily@srv-secondary.timer.d/10-restic-fleet.conf" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer-dropin.conf.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer-dropin.conf.tmpl). Do not edit directly.
 # Overrides schedule timing for one timer instance; empty OnCalendar= clears inherited values first.
 [Timer]
 OnCalendar=
@@ -694,7 +694,7 @@ Persistent=true
 EOF
 
     _assert_file_eq "${_out_dir}/restic-prune@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-prune@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-prune@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic repository prune (%i)
@@ -711,7 +711,7 @@ ${_exec_p}
 EOF
 
     _assert_file_eq "${_out_dir}/restic-prune-weekly@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic repository prune (weekly) (%i)
@@ -726,7 +726,7 @@ WantedBy=timers.target
 EOF
 
     _assert_file_eq "${_out_dir}/restic-copy@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-copy@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-copy@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic snapshot copy (%i)
@@ -824,10 +824,10 @@ EOF
     assert_equal "$(_list_rel_files "${_out_dir}")" "${_expected_files}"
 
     local _inh='ExecStart=/usr/bin/gnome-session-inhibit --inhibit suspend:idle --reason "Restic backup"'
-    local _inh_b="${_inh} /home/alice/.local/bin/restic-backup --config-dir /home/alice/.config/restic --instance %i"
-    local _inh_s="${_inh} /home/alice/.local/bin/restic-stats --config-dir /home/alice/.config/restic --instance %i"
+    local _inh_b="${_inh} /home/alice/.local/bin/restic-fleet backup --config-dir /home/alice/.config/restic --instance %i"
+    local _inh_s="${_inh} /home/alice/.local/bin/restic-fleet stats --config-dir /home/alice/.config/restic --instance %i"
     _assert_file_eq "${_out_dir}/restic-backup@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -842,7 +842,7 @@ RuntimeDirectory=restic-fleet
 EOF
 
     _assert_file_eq "${_out_dir}/restic-stats@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-stats@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-stats@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; runs after restic-backup@%i.service when enabled.
 [Unit]
 Description=Restic repository statistics (%i)
@@ -861,7 +861,7 @@ WantedBy=restic-backup@%i.service
 EOF
 
     _assert_file_eq "${_out_dir}/restic-backup-daily@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic backup (daily) (%i)
@@ -879,7 +879,7 @@ WantedBy=timers.target
 EOF
 
     _assert_file_eq "${_out_dir}/restic-backup-monthly@.timer" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-timer@.timer.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-timer@.timer.tmpl). Do not edit directly.
 # Empty optional lines are omitted; triggers the target service unit on the configured schedule.
 [Unit]
 Description=Restic backup (monthly) (%i)
@@ -978,7 +978,7 @@ EOF
     _assert_file_eq "${_out_dir}/local.restic-backup-daily.srv-primary.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Managed by restic-fleet manage-units.sh (source: job.plist.tmpl). Do not edit directly. -->
+<!-- Managed by restic-fleet units (source: job.plist.tmpl). Do not edit directly. -->
 <!-- Optional XML blocks are omitted when empty; regenerate from .conf.restic-fleet. -->
 <plist version="1.0">
 <dict>
@@ -990,7 +990,8 @@ EOF
     <array>
         <string>/opt/homebrew/bin/flock</string>
         <string>/tmp/restic-backup.service.flock</string>
-        <string>/Users/alice/.local/bin/restic-backup</string>
+        <string>/Users/alice/.local/bin/restic-fleet</string>
+        <string>backup</string>
         <string>--config-dir</string>
         <string>/srv/app/restic</string>
         <string>--instance</string>
@@ -1026,7 +1027,7 @@ EOF
     _assert_file_eq "${_out_dir}/local.restic-copy-daily.offsite.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Managed by restic-fleet manage-units.sh (source: job.plist.tmpl). Do not edit directly. -->
+<!-- Managed by restic-fleet units (source: job.plist.tmpl). Do not edit directly. -->
 <!-- Optional XML blocks are omitted when empty; regenerate from .conf.restic-fleet. -->
 <plist version="1.0">
 <dict>
@@ -1038,7 +1039,8 @@ EOF
     <array>
         <string>/opt/homebrew/bin/flock</string>
         <string>/tmp/restic-backup.service.flock</string>
-        <string>/Users/alice/.local/bin/restic-copy</string>
+        <string>/Users/alice/.local/bin/restic-fleet</string>
+        <string>copy</string>
         <string>--env-file</string>
         <string>/srv/app/restic/.env.restic.offsite</string>
         <string>--from-env-file</string>
@@ -1089,7 +1091,7 @@ EOF
         _assert_valid_plist "${_plist}"
     done
 
-    # Verify lib/scheduler.sh returns empty output cleanly on Darwin (launchd)
+    # Verify extensions/scheduler.sh returns empty output cleanly on Darwin (launchd)
     mock_install_uname "${MOCK_BIN}"
     # shellcheck disable=SC2016
     run --separate-stderr env \
@@ -1292,7 +1294,7 @@ EOF
     mkdir -p "${_prefix}/bin"
 
     local _b
-    for _b in restic-backup restic-stats restic-prune; do
+    for _b in restic-fleet; do
         printf '#!/bin/sh\nexit 0\n' >"${_prefix}/bin/${_b}"
         chmod 0755 "${_prefix}/bin/${_b}"
     done
@@ -1319,10 +1321,10 @@ EOF
     assert_success
 
     # 2. Missing required binary fails check
-    chmod 0644 "${_prefix}/bin/restic-prune"
+    chmod 0644 "${_prefix}/bin/restic-fleet"
     run --separate-stderr _run_manage check --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
     assert_failure
-    chmod 0755 "${_prefix}/bin/restic-prune"
+    chmod 0755 "${_prefix}/bin/restic-fleet"
 
     # 3. Drifted unit fails check
     printf '# drift\n' >>"${_unit_dir}/restic-backup@.service"
@@ -1476,28 +1478,41 @@ restic-fleet::job::prune --schedule weekly --env primary --calendar 'Sun *-*-* 0
 EOF
 
     run --separate-stderr env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
-        make -C "${REPO_ROOT}" install-scripts install-units check-units \
+        make -C "${REPO_ROOT}" install \
         DESTDIR="${_stage}" \
-        PREFIX="/usr/local" \
-        CONFIG="${_workdir}/config/.conf.restic-fleet" \
-        WORKDIR="${_workdir}"
+        PREFIX="/usr/local"
     assert_success
-    assert [ -e "${_stage}/usr/local/bin/restic-backup" ]
+    assert [ -x "${_stage}/usr/local/bin/restic-fleet" ]
+    assert [ -x "${_stage}/usr/local/lib/restic-fleet/commands/units/manage.sh" ]
+    assert [ -r "${_stage}/usr/local/lib/restic-fleet/extensions/hooks.sh" ]
+
+    run --separate-stderr "${_stage}/usr/local/bin/restic-fleet" units install \
+        --config "${_workdir}/config/.conf.restic-fleet" \
+        --workdir "${_workdir}" \
+        --prefix "/usr/local" \
+        --destdir "${_stage}"
+    assert_success
     assert [ -e "${_stage}/etc/systemd/system/restic-backup@.service" ]
     assert [ -e "${_stage}/etc/systemd/system/restic-prune@.service" ]
     assert [ -e "${_stage}/etc/systemd/system/.restic-fleet.manifest" ]
 
-    run --separate-stderr env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
-        make -C "${REPO_ROOT}" uninstall-units \
-        DESTDIR="${_stage}" \
-        PREFIX="/usr/local" \
-        CONFIG="${_workdir}/config/.conf.restic-fleet" \
-        WORKDIR="${_workdir}"
+    run --separate-stderr "${_stage}/usr/local/bin/restic-fleet" units check \
+        --config "${_workdir}/config/.conf.restic-fleet" \
+        --workdir "${_workdir}" \
+        --prefix "/usr/local" \
+        --destdir "${_stage}"
+    assert_success
+
+    run --separate-stderr "${_stage}/usr/local/bin/restic-fleet" units uninstall \
+        --config "${_workdir}/config/.conf.restic-fleet" \
+        --workdir "${_workdir}" \
+        --prefix "/usr/local" \
+        --destdir "${_stage}"
     assert_success
     assert [ ! -e "${_stage}/etc/systemd/system/restic-backup@.service" ]
     assert [ ! -e "${_stage}/etc/systemd/system/.restic-fleet.manifest" ]
 
-    # Also test launchd-daemon end-to-end via Makefile (uses plutil or xmllint fallback)
+    # Also test launchd-daemon end-to-end via Makefile install + restic-fleet units
     local _ld_stage="${CASE_DIR}/ld_stage"
     cat >"${_workdir}/config/launchd.conf" <<'EOF'
 SCHED_BACKEND="launchd-daemon"
@@ -1506,11 +1521,27 @@ LAUNCHD_DAEMON_USER="alice"
 restic-fleet::job::backup --schedule daily --instance srv-primary --calendar 'Hour=4,Minute=0'
 EOF
     run --separate-stderr env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
-        make -C "${REPO_ROOT}" install-scripts install-units check-units uninstall-units \
+        make -C "${REPO_ROOT}" install \
         DESTDIR="${_ld_stage}" \
-        PREFIX="/Users/alice/.local" \
-        CONFIG="${_workdir}/config/launchd.conf" \
-        WORKDIR="${_workdir}"
+        PREFIX="/Users/alice/.local"
+    assert_success
+    run --separate-stderr "${_ld_stage}/Users/alice/.local/bin/restic-fleet" units install \
+        --config "${_workdir}/config/launchd.conf" \
+        --workdir "${_workdir}" \
+        --prefix "/Users/alice/.local" \
+        --destdir "${_ld_stage}"
+    assert_success
+    run --separate-stderr "${_ld_stage}/Users/alice/.local/bin/restic-fleet" units check \
+        --config "${_workdir}/config/launchd.conf" \
+        --workdir "${_workdir}" \
+        --prefix "/Users/alice/.local" \
+        --destdir "${_ld_stage}"
+    assert_success
+    run --separate-stderr "${_ld_stage}/Users/alice/.local/bin/restic-fleet" units uninstall \
+        --config "${_workdir}/config/launchd.conf" \
+        --workdir "${_workdir}" \
+        --prefix "/Users/alice/.local" \
+        --destdir "${_ld_stage}"
     assert_success
     assert [ ! -e "${_ld_stage}/Library/LaunchDaemons/local.restic-backup-daily.srv-primary.plist" ]
 
@@ -1539,7 +1570,7 @@ EOF
     assert [ -e "${CASE_DIR}/real_render/restic-backup-daily@srv-secondary.timer.d/10-restic-fleet.conf" ]
 }
 
-@test "manage-units: Verify manage-units lazily loads only the scheduler backend module required by SCHED_BACKEND" {
+@test "manage-units: Verify units manager lazily loads only the scheduler backend module required by SCHED_BACKEND" {
     cat >"${CASE_DIR}/sys.conf" <<'EOF'
 SCHED_BACKEND="systemd-system"
 SCHED_CONFIG_DIR="/srv/app/restic"
@@ -1564,11 +1595,11 @@ SCHED_CONFIG_DIR="/srv/app/restic"
 restic-fleet::job::backup --schedule daily --instance srv-primary --calendar daily
 EOF
 
-    # 1. Sourcing manage-units.sh loads core + DSL only (neither backend module)
+    # 1. Sourcing manage.sh loads core + manager only (neither backend module)
     # shellcheck disable=SC2016
     run --separate-stderr bash -euo pipefail -c '
         source "$1"
-        printf "dsl=%s\n" "${_RESTIC_FLEET_UNITS_DSL_LOADED:-0}"
+        printf "manage=%s\n" "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-0}"
         printf "sys=%s\n" "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-0}"
         printf "ld=%s\n" "${_RESTIC_FLEET_UNITS_LAUNCHD_LOADED:-0}"
         printf "fn_sys=%s\n" "$(declare -F restic-fleet::units::systemd::render >/dev/null 2>&1 && echo 1 || echo 0)"
@@ -1576,7 +1607,7 @@ EOF
     ' _ "${MANAGE_UNITS}"
     assert_success
     assert_output - <<'EOF'
-dsl=1
+manage=1
 sys=0
 ld=0
 fn_sys=0
@@ -1591,7 +1622,7 @@ EOF
         _SUBCMD="render"
         _CONFIG_PATH="$2"
         _WORKDIR="$3"
-        _load_manifest
+        _units::load_manifest
         printf "sys=%s\nld=%s\nfn_sys=%s\nfn_ld=%s\n" \
             "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-0}" \
             "${_RESTIC_FLEET_UNITS_LAUNCHD_LOADED:-0}" \
@@ -1614,7 +1645,7 @@ EOF
         _SUBCMD="render"
         _CONFIG_PATH="$2"
         _WORKDIR="$3"
-        _load_manifest
+        _units::load_manifest
         printf "sys=%s\nld=%s\nfn_sys=%s\nfn_ld=%s\n" \
             "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-0}" \
             "${_RESTIC_FLEET_UNITS_LAUNCHD_LOADED:-0}" \
@@ -1638,7 +1669,7 @@ EOF
         _CONFIG_PATH="$2"
         _WORKDIR="$3"
         _load_rc=0
-        _load_manifest >/dev/null 2>&1 || _load_rc=$?
+        _units::load_manifest >/dev/null 2>&1 || _load_rc=$?
         printf "rc=%d\nsys=%s\nld=%s\n" \
             "${_load_rc}" \
             "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-0}" \
@@ -1660,18 +1691,18 @@ EOF
         _WORKDIR="$2"
 
         _CONFIG_PATH="$2/sys.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_sys"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_sys"
         printf "sys_count=%d\n" "${#_RENDERED_FILES[@]}"
 
         _CONFIG_PATH="$2/ld.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_ld"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_ld"
         printf "ld_first=%s\n" "${_RENDERED_FILES[0]}"
 
         _CONFIG_PATH="$2/sys219.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_219"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_219"
         printf "s219_first=%s\n" "${_RENDERED_FILES[0]}"
     ' _ "${MANAGE_UNITS}" "${CASE_DIR}"
     assert_success
@@ -1733,7 +1764,7 @@ EOF
     assert_success
 
     _assert_file_eq "${CASE_DIR}/out_sys/restic-backup@.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -1745,14 +1776,14 @@ StartLimitBurst=2
 [Service]
 Type=oneshot
 TimeoutStartSec=2h
-ExecStart=/usr/local/bin/restic-backup --config-dir /srv/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i
 Restart=on-failure
 RestartSec=3
 IOSchedulingClass=idle
 EOF
 
     _assert_file_eq "${CASE_DIR}/out_sys/restic-stats@.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-stats@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-stats@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; runs after restic-backup@%i.service when enabled.
 [Unit]
 Description=Restic repository statistics (%i)
@@ -1764,7 +1795,7 @@ StartLimitBurst=2
 [Service]
 Type=oneshot
 TimeoutStartSec=2h
-ExecStart=/usr/local/bin/restic-stats --config-dir /srv/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet stats --config-dir /srv/app/restic --instance %i
 Restart=on-failure
 RestartSec=3
 IOSchedulingClass=idle
@@ -1774,7 +1805,7 @@ WantedBy=restic-backup@%i.service
 EOF
 
     _assert_file_eq "${CASE_DIR}/out_sys/restic-full-backup-monthly.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-custom.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-custom.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Monthly Full Backup
@@ -1838,7 +1869,7 @@ EOF
     assert_success
 
     _assert_file_eq "${CASE_DIR}/out_user/restic-backup@.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -1848,7 +1879,7 @@ StartLimitBurst=3
 
 [Service]
 Type=oneshot
-ExecStart=/home/alice/.local/bin/restic-backup --config-dir /home/alice/.config/restic --instance %i
+ExecStart=/home/alice/.local/bin/restic-fleet backup --config-dir /home/alice/.config/restic --instance %i
 Restart=on-abnormal
 RestartSec=1min 30s
 IOSchedulingClass=idle
@@ -1900,7 +1931,7 @@ EOF
     assert_success
 
     _assert_file_eq "${CASE_DIR}/out_219/restic-backup@.service" <<'EOF'
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -1909,7 +1940,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 TimeoutSec=2h
-ExecStart=/usr/local/bin/restic-backup --config-dir /srv/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i
 Restart=no
 StartLimitInterval=10
 StartLimitBurst=2
@@ -2121,10 +2152,10 @@ EOF
         _WORKDIR="$2"
 
         _CONFIG_PATH="$2/retry_sys.conf"
-        _load_manifest
+        _units::load_manifest
 
         _CONFIG_PATH="$2/s219_clean.conf"
-        _load_manifest
+        _units::load_manifest
         printf "r=%s|rs=%s|b=%s|i=%s\n" \
             "${SYSTEMD_RESTART}" "${SYSTEMD_RESTART_SEC}" \
             "${SYSTEMD_START_LIMIT_BURST}" "${SYSTEMD_START_LIMIT_INTERVAL_SEC}"
@@ -2203,7 +2234,7 @@ EOF
     assert_success
 
     _assert_file_eq "${CASE_DIR}/out_sys_cache/restic-backup@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-backup@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-backup@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Restic backup (%i)
@@ -2215,11 +2246,11 @@ Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/%i"
 Environment="CUSTOM_FLAG=ok"
 TimeoutStartSec=2h
-ExecStart=/usr/local/bin/restic-backup --config-dir /srv/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i
 EOF
 
     _assert_file_eq "${CASE_DIR}/out_sys_cache/restic-stats@.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-stats@.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-stats@.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; runs after restic-backup@%i.service when enabled.
 [Unit]
 Description=Restic repository statistics (%i)
@@ -2231,7 +2262,7 @@ Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/%i"
 Environment="CUSTOM_FLAG=ok"
 TimeoutStartSec=2h
-ExecStart=/usr/local/bin/restic-stats --config-dir /srv/app/restic --instance %i
+ExecStart=/usr/local/bin/restic-fleet stats --config-dir /srv/app/restic --instance %i
 
 [Install]
 WantedBy=restic-backup@%i.service
@@ -2262,7 +2293,7 @@ EOF
     assert_output --partial "Environment=\"RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/%i\""
 
     _assert_file_eq "${CASE_DIR}/out_sys_cache/restic-full-backup-monthly.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-custom.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-custom.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Monthly Full Backup
@@ -2278,7 +2309,7 @@ ExecStart=/bin/true
 EOF
 
     _assert_file_eq "${CASE_DIR}/out_sys_cache/restic-custom-hook.service" <<EOF
-# Managed by restic-fleet manage-units.sh (source: restic-custom.service.tmpl). Do not edit directly.
+# Managed by restic-fleet units (source: restic-custom.service.tmpl). Do not edit directly.
 # Empty optional lines are omitted; ExecStart may include configured wrapper or flock prefixes.
 [Unit]
 Description=Custom Cache Hook
@@ -2946,22 +2977,22 @@ EOF
         _WORKDIR="$2"
 
         _CONFIG_PATH="$2/reset_full.conf"
-        _load_manifest
+        _units::load_manifest
 
         _CONFIG_PATH="$2/reset_clean_219.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_reset_219"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_reset_219"
         printf "sys=%s|%s|%s|%s|%s|%s\n" \
             "${SCHED_CACHE_DIR}" "${SCHED_CACHE_ISOLATION}" "${SCHED_CACHE_USER}" \
             "${SCHED_XDG_CACHE_HOME}" "${_JOB_KV_CACHE_DIR[0]}" \
             "$(grep -cE "RESTIC_CACHE_DIR|XDG_CACHE_HOME" "$2/stage_reset_219/restic-backup@.service" || true)"
 
         _CONFIG_PATH="$2/reset_full.conf"
-        _load_manifest
+        _units::load_manifest
 
         _CONFIG_PATH="$2/reset_clean_ld.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_reset_ld"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_reset_ld"
         printf "ld=%s|%s|%s|%s|%s|%s\n" \
             "${SCHED_CACHE_DIR}" "${SCHED_CACHE_ISOLATION}" "${SCHED_CACHE_USER}" \
             "${SCHED_XDG_CACHE_HOME}" "${_JOB_KV_CACHE_DIR[0]}" \
@@ -3221,7 +3252,7 @@ EOF
     run cat "${CASE_DIR}/out-hoisted/restic-backup@.service"
     assert_success
     assert_output --partial \
-        "ExecStart=/usr/local/bin/restic-backup --config-dir /srv/app/restic --instance %i --prune-mode forget-prune"
+        "ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i --prune-mode forget-prune"
     assert [ ! -e "${CASE_DIR}/out-hoisted/restic-backup@srv-primary.service.d" ]
 
     # Divergent backup passthrough renders a per-instance service drop-in
@@ -3245,7 +3276,7 @@ EOF
     _assert_file_eq "${CASE_DIR}/out-divergent/restic-backup@srv-secondary.service.d/10-restic-fleet.conf" <<'EOF'
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/restic-backup --config-dir /srv/app/restic --instance %i --prune-mode forget-prune
+ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i --prune-mode forget-prune
 EOF
 
     # launchd ProgramArguments also preserves -- passthrough for --prune-mode and --subset
@@ -3264,7 +3295,7 @@ EOF
         --output-dir "${CASE_DIR}/out-ld-pass"
     assert_success
 
-    local _exp_b="/Users/alice/.local/bin/restic-backup|--config-dir|/srv/app/restic|--instance|srv-primary"
+    local _exp_b="/Users/alice/.local/bin/restic-fleet|backup|--config-dir|/srv/app/restic|--instance|srv-primary"
     _exp_b+="|--prune-mode|forget-prune"
     run --separate-stderr jq -r '(.ProgramArguments // []) | join("|")' \
         <<<"$(mock_plist_to_json "${CASE_DIR}/out-ld-pass/local.restic-backup-daily.srv-primary.plist")"
@@ -3275,7 +3306,7 @@ EOF
         <<<"$(mock_plist_to_json "${CASE_DIR}/out-ld-pass/local.restic-check-monthly.primary.plist")"
     assert_success
     assert_output \
-        "/Users/alice/.local/bin/restic-check|--env-file|/srv/app/restic/.env.restic.primary|--subset|1G"
+        "/Users/alice/.local/bin/restic-fleet|check|--env-file|/srv/app/restic/.env.restic.primary|--subset|1G"
 }
 
 @test "manage-units: Verify LAUNCHD_LOG_MAX_BYTES renders into the plist" {
@@ -3466,15 +3497,15 @@ EOF
         _WORKDIR="$2"
 
         _CONFIG_PATH="$2/ld-with-limits.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_set"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_set"
         printf "set=%s|%s|%s\n" \
             "${LAUNCHD_LOG_MAX_BYTES}" "${LAUNCHD_LOG_MAX_GENERATIONS}" \
             "$(grep -c "RESTIC_FLEET_LOG_MAX_" "$2/stage_set/local.restic-backup-daily.srv-primary.plist" || true)"
 
         _CONFIG_PATH="$2/ld-unset-bare.conf"
-        _load_manifest
-        _render_all_to_stage "$2/stage_unset"
+        _units::load_manifest
+        _units::render_all_to_stage "$2/stage_unset"
         printf "unset=%s|%s|%s\n" \
             "${LAUNCHD_LOG_MAX_BYTES}" "${LAUNCHD_LOG_MAX_GENERATIONS}" \
             "$(grep -c "RESTIC_FLEET_LOG_MAX_" "$2/stage_unset/local.restic-backup-daily.home-primary.plist" || true)"
@@ -3522,7 +3553,7 @@ EOF
     done
 }
 
-@test "manage-units: Verify _load_manifest rejects world-writable manifests, warns on group-writable, and allows 0644" {
+@test "manage-units: Verify _units::load_manifest rejects world-writable manifests, warns on group-writable, and allows 0644" {
     local _safe_dir="${CASE_DIR}/perm-safe"
     local _ww_dir="${CASE_DIR}/perm-ww"
     local _gw_dir="${CASE_DIR}/perm-gw"

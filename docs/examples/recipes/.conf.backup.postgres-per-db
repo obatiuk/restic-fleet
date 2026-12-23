@@ -1,0 +1,63 @@
+# shellcheck shell=bash disable=SC2034
+# Live PostgreSQL per-database backup staged in a private folder (works on any Restic version).
+# Execution mode: Manual interactive run (regular user with sudo) or root-enabled service
+#   (systemd-system / systemd-219).
+#
+# Privilege and sudo notes:
+#   `sudo -u postgres` is kept for local Unix socket peer authentication.
+#   - As root: runs unattended unless NoNewPrivileges=yes is set (which breaks setuid sudo).
+#   - As a regular user (systemd-user or unattended CLI): sudo prompts for a password and hangs
+#     or fails unless a scoped NOPASSWD sudoers rule exists and NoNewPrivileges=yes is omitted.
+#   - To drop sudo completely, run the service as User=postgres or use PGHOST/PGUSER/PGPASSFILE.
+#
+# What this recipe backs up:
+#   - `globals.sql`: cluster-wide roles, users, and tablespaces from `pg_dumpall --globals-only`.
+#   - `appdb.sql` and `analytics.sql`: one plain SQL dump per database for selective restores and
+#     Restic block deduplication across snapshots.
+#
+# Related variants:
+#   - Single cluster-wide dump: .conf.backup.postgres
+#   - Zero-disk streaming on Restic 0.17+: .conf.backup.postgres-stream
+#   - Containerized Podman or Docker equivalents: .conf.backup.postgres-podman,
+#     .conf.backup.postgres-podman-auto, and .conf.backup.postgres-podman-stream
+#
+# How to use this file:
+#   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres-per-db and schedule `--instance postgres-per-db-<env>`.
+
+# Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
+restic-fleet::backup::create_stage_dir postgres-per-db || return 1
+
+# Dump cluster roles and tablespaces once before dumping individual databases.
+if ! {
+    sudo -u postgres pg_dumpall --globals-only
+} >"${BACKUP_STAGE_DIR}/globals.sql"; then
+    printf 'ERROR: Failed to dump PostgreSQL globals.\n' >&2
+    return 1
+fi
+
+# Dump each database to its own plain SQL file.
+# `--no-owner` eases restores when role names differ; `--clean --if-exists` drops old objects first.
+if ! {
+    sudo -u postgres pg_dump --format=plain --no-owner --clean --if-exists -- appdb
+} >"${BACKUP_STAGE_DIR}/appdb.sql"; then
+    printf 'ERROR: Failed to dump PostgreSQL database "appdb".\n' >&2
+    return 1
+fi
+
+if ! {
+    sudo -u postgres pg_dump --format=plain --no-owner --clean --if-exists -- analytics
+} >"${BACKUP_STAGE_DIR}/analytics.sql"; then
+    printf 'ERROR: Failed to dump PostgreSQL database "analytics".\n' >&2
+    return 1
+fi
+
+# Tag snapshots with this host's operating system name and version.
+restic-fleet::backup::detect_os_tags
+
+# Print a summary of the staged SQL files before uploading (`-` means no exclude file).
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+
+# Populate standard backup, compare, prune, and snapshot-stats argument arrays for `postgres-per-db`.
+restic-fleet::backup::build_standard_args \
+    --conf-name postgres-per-db \
+    "${BACKUP_STAGE_DIR}"

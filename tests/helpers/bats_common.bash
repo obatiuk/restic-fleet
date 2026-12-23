@@ -52,16 +52,16 @@ write_git_crypt_file() {
     printf '\000GITCRYPT\000synthetic-ciphertext-payload\n' >"${_path}"
 }
 
-# Populate an installed PREFIX layout with selected binaries and repo libraries.
+# Populate an installed PREFIX layout with selected binaries and optional extensions.
 setup_prefix_layout() {
     local _prefix="$1"
     shift
-    mkdir -p "${_prefix}/bin" "${_prefix}/lib/restic-fleet"
+    mkdir -p "${_prefix}/bin" "${_prefix}/lib/restic-fleet/extensions"
     local _bin _dst
     for _bin in "$@"; do
         _dst="${_prefix}/bin/$(basename -- "${_bin}")"
         cp "${_bin}" "${_dst}"
         chmod 0755 "${_dst}"
     done
-    cp "${REPO_ROOT}"/src/lib/*.sh "${_prefix}/lib/restic-fleet/"
+    cp "${REPO_ROOT}"/src/lib/extensions/*.sh "${_prefix}/lib/restic-fleet/extensions/"
 }

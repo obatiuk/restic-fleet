@@ -1,0 +1,4873 @@
+#!/usr/bin/env bash
+
+# Standalone unified CLI for restic-fleet backup, repository maintenance,
+# statistics, diagnostics, and optional extensions.
+#
+# Subcommands:
+#   backup   Run a Restic backup with diff, retention, verification, and telemetry
+#   check    Run a locked Restic repository integrity check
+#   copy     Replicate snapshots from a source repository into a target repository
+#   doctor   Run read-only environment, extension, tool, and manifest diagnostics
+#   prune    Run a locked Restic repository prune with optional verification/stats
+#   stats    Collect buffered raw-data repository statistics and next-run telemetry
+#   units    Delegate to the optional cross-platform systemd/launchd unit manager
+#   help     Show top-level or subcommand usage text
+#
+# Sourcing and idempotency:
+#   When sourced (BASH_SOURCE[0] != $0), enables no strict shell options, does not
+#   run bootstrap_platform or main, and exposes the folded common, backup, config,
+#   and lock APIs. Each folded block is guarded by its sentinel
+#   (_RESTIC_FLEET_COMMON_LOADED, _RESTIC_FLEET_BACKUP_LOADED,
+#   _RESTIC_FLEET_CONFIG_LOADED, _RESTIC_FLEET_LOCK_LOADED) so repeated sourcing
+#   is idempotent.
+#
+# Optional extensions and CLI commands (resolved via RESTIC_FLEET_LIB_DIR,
+# ../lib, or ../lib/restic-fleet; none are required for core commands):
+#   extensions/{hooks,mqtt,notify,scheduler}.sh and commands/units/manage.sh.
+#
+# Exit codes:
+#   0   Requested command succeeded.
+#   1   CLI, config, prerequisite, missing extension, JSON validation, or unit error.
+#   3   Partial backup (snapshot saved with unreadable files; follow-ups succeeded).
+#   11  Repository lock held by another host (restic unlock is skipped).
+#   143 Graceful stop via SIGTERM.
+#   *   Exit status propagated from restic, hooks, MQTT publish, or unit manager.
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+fi
+
+# Resolve SCRIPT_DIR, _RF_SELF_BIN, and optional LIB_DIR, EXT_DIR, and CMD_DIR
+# via readlink -f. Leaves them empty when no lib directory is present.
+_cli::resolve_exec_dirs() {
+    local _script_path=""
+    if ! command -v readlink >/dev/null 2>&1 ||
+        ! _script_path="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
+        [[ -z "${_script_path}" ]]; then
+        printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
+        return 1
+    fi
+    SCRIPT_DIR="$(dirname -- "${_script_path}")"
+    _RF_SELF_BIN="${_script_path}"
+    LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
+    if [[ -z "${LIB_DIR}" || ! -d "${LIB_DIR}" ]]; then
+        if [[ -d "${SCRIPT_DIR}/../lib/restic-fleet" ]]; then
+            LIB_DIR="${SCRIPT_DIR}/../lib/restic-fleet"
+        elif [[ -d "${SCRIPT_DIR}/../lib/extensions" || -d "${SCRIPT_DIR}/../lib/commands" ]]; then
+            LIB_DIR="${SCRIPT_DIR}/../lib"
+        else
+            LIB_DIR=""
+            EXT_DIR=""
+            CMD_DIR=""
+            return 0
+        fi
+    fi
+    LIB_DIR="$(cd -P "${LIB_DIR}" 2>/dev/null && pwd -P)" || LIB_DIR=""
+    if [[ -n "${LIB_DIR}" ]]; then
+        EXT_DIR="${LIB_DIR}/extensions"
+        CMD_DIR="${LIB_DIR}/commands"
+    else
+        EXT_DIR=""
+        CMD_DIR=""
+    fi
+}
+
+###############################################################################
+# Folded common API (restic-fleet::common::*)
+###############################################################################
+if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
+    _RESTIC_FLEET_COMMON_LOADED=1
+
+    RESTIC_FLEET_PLATFORM="${RESTIC_FLEET_PLATFORM:-}"
+    RESTIC_FLEET_LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
+    if ! declare -p RESTIC_CMD >/dev/null 2>&1; then
+        RESTIC_CMD=()
+    fi
+    _RESTIC_CMD_SOURCE=""
+
+    # Write an error line prefixed with "ERROR: " to stderr.
+    # Forces IFS=' ' so "$*" joins arguments with single spaces regardless of the
+    # caller's IFS.
+    # Arguments:
+    #   Message fragments to join and print.
+    # Outputs:
+    #   Writes one formatted line to stderr.
+    restic-fleet::common::err() {
+        local IFS=' '
+        printf 'ERROR: %s\n' "$*" >&2
+    }
+
+    # Write a warning line prefixed with "Warning: " to stderr.
+    # Forces IFS=' ' so "$*" joins arguments with single spaces regardless of the
+    # caller's IFS.
+    # Arguments:
+    #   Message fragments to join and print.
+    # Outputs:
+    #   Writes one formatted line to stderr.
+    restic-fleet::common::warn() {
+        local IFS=' '
+        printf 'Warning: %s\n' "$*" >&2
+    }
+
+    # Write an informational line to stdout.
+    # Forces IFS=' ' so "$*" joins arguments with single spaces regardless of the
+    # caller's IFS.
+    # Arguments:
+    #   Message fragments to join and print.
+    # Outputs:
+    #   Writes one line to stdout.
+    restic-fleet::common::info() {
+        local IFS=' '
+        printf '%s\n' "$*"
+    }
+
+    # Trim leading and trailing POSIX whitespace using pure Bash expansion.
+    # Arguments:
+    #   $1  Input string (defaults to empty string).
+    # Outputs:
+    #   Writes the trimmed string to stdout without a trailing newline.
+    restic-fleet::common::trim_ws() {
+        local _s="${1-}"
+        _s="${_s#"${_s%%[![:space:]]*}"}"
+        _s="${_s%"${_s##*[![:space:]]}"}"
+        printf '%s' "${_s}"
+    }
+
+    # Strip trailing slashes from a path while preserving root "/".
+    # Arguments:
+    #   $1  Path string (defaults to empty string).
+    # Outputs:
+    #   Writes the normalized path to stdout without a trailing newline.
+    restic-fleet::common::strip_slashes() {
+        local _p="${1-}"
+        while [[ "${_p}" != "/" && "${_p}" == */ ]]; do
+            _p="${_p%/}"
+        done
+        printf '%s' "${_p}"
+    }
+
+    # Deduplicate colon-delimited PATH entries while preserving first-seen order.
+    # Drops empty segments and prints the resulting string with a trailing newline.
+    _common::dedupe_path() {
+        local _raw="$1"
+        local _result=""
+        local _entry
+        local -a _parts=()
+        local IFS=':'
+        read -r -a _parts <<<"${_raw}" || true
+        for _entry in ${_parts[@]+"${_parts[@]}"}; do
+            [[ -n "${_entry}" ]] || continue
+            case ":${_result}:" in
+                *":${_entry}:"*) continue ;;
+            esac
+            _result="${_result:+${_result}:}${_entry}"
+        done
+        printf '%s\n' "${_result}"
+    }
+
+    # Detect the host platform token used for PATH normalization and MQTT origin.
+    # On Linux, checks for DSM's /etc/VERSION marker to distinguish Synology from
+    # generic Linux.
+    # Globals:
+    #   RESTIC_FLEET_DSM_VERSION_FILE   Optional path overriding /etc/VERSION.
+    # Outputs:
+    #   Writes darwin, synology, linux, or unknown to stdout.
+    restic-fleet::common::detect_platform() {
+        local _uname_s=""
+        local _dsm_version_file="${RESTIC_FLEET_DSM_VERSION_FILE:-/etc/VERSION}"
+        _uname_s="$(uname -s 2>/dev/null || true)"
+        case "${_uname_s}" in
+            Darwin)
+                printf 'darwin\n'
+                ;;
+            Linux)
+                if [[ -f "${_dsm_version_file}" ]]; then
+                    printf 'synology\n'
+                else
+                    printf 'linux\n'
+                fi
+                ;;
+            *)
+                printf 'unknown\n'
+                ;;
+        esac
+    }
+
+    # Normalize PATH for the active platform and re-exec under Bash 4.1+ on macOS.
+    # Must run before helpers that depend on Bash 4.1+ features or GNU readlink -f
+    # (such as resolve_path on stock macOS). On macOS with Bash < 4, exec
+    # replaces the current process with _RESTIC_FLEET_REEXECED=1 to prevent loops.
+    # On Synology DSM, native OS paths are kept ahead of Entware /opt/bin:/opt/sbin
+    # so Entware tools do not shadow DSM system binaries while remaining fallbacks.
+    # Globals:
+    #   RESTIC_FLEET_PLATFORM            Set to the detected platform token.
+    #   PATH                             Exported with deduplicated platform ordering.
+    #   RESTIC_FLEET_BIN_PATH            Optional prefix prepended ahead of defaults.
+    #   RESTIC_FLEET_BASH_MAJOR_OVERRIDE Optional Bash major override for testing.
+    #   RESTIC_FLEET_HOMEBREW_BASH       Optional Bash 4.1+ binary path; only falls back
+    #                                    to /usr/local/bin/bash when unset.
+    #   _RESTIC_FLEET_REEXECED           Guards against infinite re-exec loops.
+    # Arguments:
+    #   $1    Script path to re-exec on macOS (defaults to $0).
+    #   $@    Remaining arguments forwarded verbatim to the re-execed script.
+    # Returns:
+    #   0 on success (does not return if macOS re-exec succeeds).
+    #   1 if macOS Bash 4.1+ is missing or re-exec fails to upgrade Bash.
+    restic-fleet::common::bootstrap_platform() {
+        local _script="${1:-${0}}"
+        if [[ $# -gt 0 ]]; then
+            shift
+        fi
+
+        local _platform
+        _platform="$(restic-fleet::common::detect_platform)"
+        RESTIC_FLEET_PLATFORM="${_platform}"
+
+        local _bin_prefix="${RESTIC_FLEET_BIN_PATH:-}"
+        local _existing_path="${PATH:-}"
+
+        case "${_platform}" in
+            darwin)
+                local _darwin_paths="/opt/homebrew/opt/coreutils/libexec/gnubin:/opt/homebrew/bin:/usr/local/bin"
+                PATH="$(_common::dedupe_path "${_bin_prefix:+${_bin_prefix}:}${_darwin_paths}:${_existing_path}")"
+                export PATH
+
+                local _bash_major="${RESTIC_FLEET_BASH_MAJOR_OVERRIDE:-${BASH_VERSINFO[0]:-0}}"
+                local _bash_minor="${BASH_VERSINFO[1]:-0}"
+                if [[ -n "${RESTIC_FLEET_BASH_MAJOR_OVERRIDE:-}" ]]; then
+                    _bash_minor=1
+                fi
+                if ((_bash_major < 4 || (_bash_major == 4 && _bash_minor < 1))); then
+                    local _brew_bash="${RESTIC_FLEET_HOMEBREW_BASH:-/opt/homebrew/bin/bash}"
+                    if [[ -z "${RESTIC_FLEET_HOMEBREW_BASH:-}" &&
+                        ! -x "${_brew_bash}" && -x "/usr/local/bin/bash" ]]; then
+                        _brew_bash="/usr/local/bin/bash"
+                    fi
+                    if [[ "${_RESTIC_FLEET_REEXECED:-0}" == "1" ]]; then
+                        restic-fleet::common::err \
+                            "Bash 4.1+ is required on macOS; re-exec via ${_brew_bash} did not upgrade Bash."
+                        return 1
+                    fi
+                    if [[ ! -x "${_brew_bash}" ]]; then
+                        restic-fleet::common::err "Bash 4.1+ is required on macOS; executable not found: ${_brew_bash}"
+                        return 1
+                    fi
+                    _RESTIC_FLEET_REEXECED=1 exec "${_brew_bash}" "${_script}" "$@"
+                fi
+                ;;
+            synology)
+                # Keep DSM native paths ahead of Entware /opt/bin:/opt/sbin.
+                local _dsm_native
+                _dsm_native="/usr/sbin:/usr/bin:/sbin:/bin:/usr/syno/sbin:/usr/syno/bin:/usr/local/sbin:/usr/local/bin"
+                local _extra=""
+                local _entry _norm
+                local -a _parts=()
+                local IFS=':'
+                read -r -a _parts <<<"${_existing_path}" || true
+                for _entry in ${_parts[@]+"${_parts[@]}"}; do
+                    [[ -n "${_entry}" ]] || continue
+                    _norm="${_entry%/}"
+                    [[ -n "${_norm}" ]] || _norm="/"
+                    case "${_norm}" in
+                        /opt/bin | /opt/sbin) continue ;;
+                    esac
+                    _extra="${_extra:+${_extra}:}${_entry}"
+                done
+                PATH="$(
+                    _common::dedupe_path \
+                        "${_bin_prefix:+${_bin_prefix}:}${_dsm_native}:${_extra}:/opt/bin:/opt/sbin"
+                )"
+                export PATH
+                ;;
+            *)
+                if [[ -n "${_bin_prefix}" ]]; then
+                    PATH="$(_common::dedupe_path "${_bin_prefix}:${_existing_path}")"
+                    export PATH
+                fi
+                ;;
+        esac
+    }
+
+    # Parse REPO_RESTIC_CMD into the RESTIC_CMD argv array.
+    # Takes no arguments; reads REPO_RESTIC_CMD (defaulting to "restic"). Splitting
+    # into an array prevents word-splitting bugs and eval when invoking wrapper
+    # commands such as "sudo restic" or custom paths.
+    # Globals:
+    #   REPO_RESTIC_CMD     Raw command string (defaults to "restic").
+    #   RESTIC_CMD          Overwritten with the parsed command tokens.
+    #   _RESTIC_CMD_SOURCE  Updated to the raw string that produced RESTIC_CMD.
+    # Returns:
+    #   0 if at least one token was parsed.
+    #   1 on unexpected argument or if REPO_RESTIC_CMD is whitespace-only.
+    _common::parse_restic_command() {
+        if [[ -n "${1+x}" ]]; then
+            restic-fleet::common::err "Unexpected argument for _common::parse_restic_command: ${1:-}"
+            return 1
+        fi
+
+        local _raw="${REPO_RESTIC_CMD:-restic}"
+        local -a _words=()
+        local IFS=$' \t\n'
+        read -r -d '' -a _words <<<"${_raw}" || true
+        RESTIC_CMD=()
+        _RESTIC_CMD_SOURCE=""
+        if [[ "${#_words[@]}" -eq 0 ]]; then
+            restic-fleet::common::err "REPO_RESTIC_CMD is empty."
+            return 1
+        fi
+        RESTIC_CMD=("${_words[@]}")
+        _RESTIC_CMD_SOURCE="${_raw}"
+    }
+
+    # Lazily parse REPO_RESTIC_CMD if RESTIC_CMD is empty or its source string changed.
+    # Leaves manually populated RESTIC_CMD arrays intact when _RESTIC_CMD_SOURCE is empty.
+    _common::ensure_restic_command() {
+        local _current="${REPO_RESTIC_CMD:-restic}"
+        if [[ "${#RESTIC_CMD[@]}" -eq 0 ]]; then
+            _common::parse_restic_command || return 1
+        elif [[ -n "${_RESTIC_CMD_SOURCE}" && "${_current}" != "${_RESTIC_CMD_SOURCE}" ]]; then
+            _common::parse_restic_command || return 1
+        fi
+    }
+
+    # Ensure RESTIC_CMD is parsed and its executable exists in PATH or on disk.
+    # Globals:
+    #   REPO_RESTIC_CMD     Read via _common::ensure_restic_command.
+    #   RESTIC_CMD          Populated if stale/empty; RESTIC_CMD[0] is verified.
+    #   _RESTIC_CMD_SOURCE  Updated if re-parsed.
+    # Returns:
+    #   0 if RESTIC_CMD is non-empty and RESTIC_CMD[0] is executable via command -v.
+    #   1 if REPO_RESTIC_CMD is empty or the executable cannot be found.
+    _common::validate_restic_command() {
+        _common::ensure_restic_command || return 1
+        if ! command -v "${RESTIC_CMD[0]}" >/dev/null 2>&1; then
+            restic-fleet::common::err "Restic command executable not found: ${RESTIC_CMD[0]}"
+            return 1
+        fi
+    }
+
+    # Validate that a CLI option received a non-empty value argument.
+    # Intended to be called before shifting the option, passing the caller's $#.
+    # Arguments:
+    #   $1  Option flag name (e.g., --env-file) for error reporting.
+    #   $2  Remaining argument count ($#) including the flag itself.
+    #   $3  Candidate option value (defaults to empty string).
+    #   $4  Optional description for error output (defaults to "a non-empty value").
+    # Returns:
+    #   0 if argc >= 2 and value is non-empty; 1 otherwise.
+    restic-fleet::common::require_opt_value() {
+        local flag="$1"
+        local argc="$2"
+        local value="${3:-}"
+        local hint="${4:-a non-empty value}"
+
+        if ((argc < 2)) || [[ -z "${value}" ]]; then
+            restic-fleet::common::err "${flag} requires ${hint}."
+            return 1
+        fi
+    }
+
+    # Validate that a variable is unset or a Bash indexed array (normalize empty scalar).
+    # Avoids eval and local -n namerefs (Bash 4.3+) so it works
+    # safely on Bash 4.1+. Returns 0 unchanged when the variable is unset or
+    # declare -p starts with "declare -a". Unsets an empty scalar string ("") and
+    # returns 0 so ${VAR[@]+"${VAR[@]}"} expands to 0 elements. Rejects non-empty
+    # scalar strings and associative arrays (declare -A) with an actionable error
+    # showing Bash array syntax.
+    # Arguments:
+    #   $1  Variable name to validate (valid Bash identifier).
+    # Side effects:
+    #   Unsets $1 in the current shell when it is set to an empty scalar string.
+    # Returns:
+    #   0 when unset, an indexed array, or an empty scalar that was unset cleanly.
+    #   1 on missing/extra/invalid variable name, non-empty scalar, readonly empty
+    #     scalar, associative array, or nameref.
+    restic-fleet::common::require_array() {
+        local _rf_req_arr_name="${1:-}"
+        local _rf_req_arr_decl=""
+
+        if [[ $# -eq 0 || -z "${_rf_req_arr_name}" ]]; then
+            restic-fleet::common::err "restic-fleet::common::require_array requires a variable name."
+            return 1
+        fi
+        if [[ $# -gt 1 ]]; then
+            restic-fleet::common::err "Unexpected argument for restic-fleet::common::require_array: $2"
+            return 1
+        fi
+        if [[ ! "${_rf_req_arr_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            restic-fleet::common::err \
+                "Invalid variable name for restic-fleet::common::require_array: ${_rf_req_arr_name}"
+            return 1
+        fi
+
+        if ! _rf_req_arr_decl="$(declare -p "${_rf_req_arr_name}" 2>/dev/null)"; then
+            return 0
+        fi
+
+        if [[ "${_rf_req_arr_decl#declare -a}" != "${_rf_req_arr_decl}" ]]; then
+            return 0
+        fi
+
+        if [[ "${_rf_req_arr_decl#declare -A}" != "${_rf_req_arr_decl}" ]]; then
+            restic-fleet::common::err \
+                "${_rf_req_arr_name} must be a Bash indexed array, not an associative array" \
+                "(use ${_rf_req_arr_name}=('--option' '/path with spaces'))."
+            return 1
+        fi
+
+        if [[ "${_rf_req_arr_decl#declare -n}" != "${_rf_req_arr_decl}" ]]; then
+            restic-fleet::common::err \
+                "${_rf_req_arr_name} must be a Bash indexed array" \
+                "(use ${_rf_req_arr_name}=('--option' '/path with spaces'))."
+            return 1
+        fi
+
+        if [[ "${_rf_req_arr_decl}" != *=* ]]; then
+            return 0
+        fi
+
+        if [[ -z "${!_rf_req_arr_name-}" ]]; then
+            if ! unset -v "${_rf_req_arr_name}" 2>/dev/null; then
+                restic-fleet::common::err \
+                    "${_rf_req_arr_name} must be a Bash indexed array" \
+                    "(use ${_rf_req_arr_name}=('--option' '/path with spaces')); cannot unset readonly string."
+                return 1
+            fi
+            return 0
+        fi
+
+        restic-fleet::common::err \
+            "${_rf_req_arr_name} must be a Bash indexed array, not a string" \
+            "(use ${_rf_req_arr_name}=('--option' '/path with spaces'))."
+        return 1
+    }
+
+    # Resolve an executable by explicit path or PATH lookup.
+    # Paths containing "/" are checked directly (-f and -x) without searching PATH;
+    # bare names are resolved with command -v.
+    # Arguments:
+    #   $1  Executable path or command name.
+    # Outputs:
+    #   Writes the resolved executable path to stdout on success.
+    # Returns:
+    #   0 if found and executable; 1 if empty, missing, or not executable.
+    restic-fleet::common::resolve_exec() {
+        local bin="${1:-}"
+        if [[ -z "${bin}" ]]; then
+            return 1
+        fi
+        if [[ "${bin}" == */* ]]; then
+            if [[ -f "${bin}" && -x "${bin}" ]]; then
+                printf '%s\n' "${bin}"
+                return 0
+            fi
+            return 1
+        fi
+        command -v "${bin}" 2>/dev/null
+    }
+
+    # Verify plaintext and permissions, then source an env file with allexport (set -a).
+    # Prepends "./" to bare filenames so Bash source does not search PATH, rejects
+    # git-crypt ciphertext and world-writable files/directories (warning on
+    # group-writable or group/world-readable secrets) before evaluating any code,
+    # restores the caller's prior allexport state so set -a never leaks outward,
+    # and un-exports MQTT_PASSWORD so broker passwords stay in-process only.
+    # Arguments:
+    #   $1  Path to the env file to source.
+    #   $2  Optional error message logged only when sourcing exits non-zero.
+    # Side effects:
+    #   Evaluates file contents in the current shell and exports assigned variables
+    #   (except MQTT_PASSWORD, which is kept in-process via export -n) so child
+    #   processes inherit repository settings without broker credentials.
+    # Returns:
+    #   0 on success; 1 if assert_decrypted or check_file_perms fails; otherwise
+    #   the sourced file's exit code.
+    restic-fleet::common::source_env_file() {
+        local file="$1"
+        local err_msg="${2:-}"
+        local had_allexport=0
+        local exit_code=0
+
+        [[ "${file}" == */* ]] || file="./${file}"
+        restic-fleet::common::assert_decrypted "${file}" || return 1
+        restic-fleet::common::check_file_perms "${file}" secret || return 1
+
+        case "$-" in
+            *a*) had_allexport=1 ;;
+        esac
+        export -n MQTT_PASSWORD
+        set -a
+        # shellcheck disable=SC1090
+        source "${file}" || exit_code=$?
+        if [[ "${had_allexport}" -eq 0 ]]; then
+            set +a
+        fi
+        export -n MQTT_PASSWORD
+
+        if [[ "${exit_code}" -ne 0 && -n "${err_msg}" ]]; then
+            restic-fleet::common::err "${err_msg}"
+        fi
+        return "${exit_code}"
+    }
+
+    # Return 0 when NetworkManager nm-online pre-flight gating is enabled.
+    _common::nm_online_preflight_enabled() {
+        [[ "${REPO_PREFLIGHT_NM_ONLINE:-false}" == "true" ]]
+    }
+
+    # Verify that one or more required commands are available via command -v.
+    # Arguments:
+    #   $@  One or more command names or executable paths to look up.
+    # Returns:
+    #   0 if all commands are found; 1 after logging an error if none are passed
+    #   or any command is missing.
+    restic-fleet::common::require_cmd() {
+        if [[ $# -lt 1 ]]; then
+            restic-fleet::common::err "restic-fleet::common::require_cmd requires at least one command."
+            return 1
+        fi
+        local _cmd
+        for _cmd in "$@"; do
+            if ! command -v "${_cmd}" >/dev/null 2>&1; then
+                restic-fleet::common::err "'${_cmd}' command not found. Aborting!"
+                return 1
+            fi
+        done
+    }
+
+    # Look up a non-empty secret via `secret-tool lookup` and assign (or export) it.
+    # Avoids eval and namerefs (Bash 4.1+ compatible) and prefixes all locals with
+    # _rf_st_ (rejecting _rf_st_* target names) so caller variables cannot collide.
+    # Never prints secret values on success; logs stderr diagnostics and fails
+    # closed on missing secret-tool, lookup errors, empty values, or bad arguments.
+    # Arguments:
+    #   --export   Optional leading flag to export <var_name> after assignment.
+    #   <var_name> Valid Bash identifier (must not start with _rf_st_).
+    #   <attr> <value>... One or more attribute/value pairs passed to secret-tool.
+    # Side effects:
+    #   Assigns (and with --export, exports) <var_name> in the caller's shell.
+    # Returns:
+    #   0 on success; 1 on invalid args, missing secret-tool, lookup failure, or
+    #   empty output.
+    restic-fleet::common::secret_tool_lookup() {
+        local _rf_st_export=0
+        if [[ "${1:-}" == "--export" ]]; then
+            _rf_st_export=1
+            shift
+        fi
+
+        local _rf_st_var="${1:-}"
+        if [[ $# -lt 1 || ! "${_rf_st_var}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_rf_st_var}" == _rf_st_* ]]; then
+            restic-fleet::common::err \
+                "restic-fleet::common::secret_tool_lookup requires a valid target variable name: ${_rf_st_var}"
+            return 1
+        fi
+        shift
+
+        if [[ $# -lt 2 || $(($# % 2)) -ne 0 ]]; then
+            restic-fleet::common::err \
+                "restic-fleet::common::secret_tool_lookup requires one or more <attr> <value> pairs for ${_rf_st_var}."
+            return 1
+        fi
+
+        restic-fleet::common::require_cmd secret-tool || return 1
+
+        local _rf_st_out=""
+        local _rf_st_rc=0
+        if _rf_st_out="$(secret-tool lookup "$@" 2>&1)"; then
+            _rf_st_rc=0
+        else
+            _rf_st_rc=$?
+        fi
+
+        if [[ "${_rf_st_rc}" -ne 0 ]]; then
+            restic-fleet::common::err \
+                "secret-tool lookup failed for ${_rf_st_var} (exit ${_rf_st_rc}, args: $*): ${_rf_st_out:-<no output>}"
+            return 1
+        fi
+
+        if [[ -z "${_rf_st_out}" ]]; then
+            restic-fleet::common::err "secret-tool lookup returned an empty value for ${_rf_st_var} (args: $*)."
+            return 1
+        fi
+
+        printf -v "${_rf_st_var}" '%s' "${_rf_st_out}" || return 1
+        if [[ "${_rf_st_export}" -eq 1 ]]; then
+            # shellcheck disable=SC2163
+            export "${_rf_st_var}"
+        fi
+    }
+
+    # Verify required commands up front for the active script and enabled features.
+    # Always checks RESTIC_CMD[0] and date. Checks jq when --jq is passed or when
+    # REPO_NOTIFY_BACKENDS includes mqtt (note that REPO_MQTT_ENABLED=true and
+    # REPO_PREFLIGHT_MQTT=true do not check jq unless --jq is passed). Also checks
+    # flock (--lock), gzip (when RESTIC_FLEET_LOG_DIR is set), mosquitto_pub (MQTT
+    # publishing or mqtt notification backend), mosquitto_sub (MQTT pre-flight), and
+    # nm-online (REPO_PREFLIGHT_NM_ONLINE=true).
+    # Globals:
+    #   RESTIC_CMD, REPO_RESTIC_CMD, REPO_NOTIFY_BACKENDS, REPO_MQTT_ENABLED,
+    #   RESTIC_FLEET_LOG_DIR, REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_MQTT.
+    # Arguments:
+    #   --lock  Require flock for local concurrency locking.
+    #   --jq    Require jq for JSON processing.
+    # Returns:
+    #   0 if all required executables are available; 1 on unknown option or missing cmd.
+    _common::check_prereqs() {
+        local need_lock=0
+        local need_jq=0
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --lock)
+                    need_lock=1
+                    shift
+                    ;;
+                --jq)
+                    need_jq=1
+                    shift
+                    ;;
+                *)
+                    restic-fleet::common::err "Unknown check_prereqs option: $1"
+                    return 1
+                    ;;
+            esac
+        done
+
+        _common::validate_restic_command || return 1
+
+        if [[ "${need_jq}" -eq 1 ||
+            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
+            restic-fleet::common::require_cmd jq || return 1
+        fi
+
+        if [[ "${need_lock}" -eq 1 ]]; then
+            restic-fleet::common::require_cmd flock || return 1
+        fi
+
+        restic-fleet::common::require_cmd date || return 1
+
+        if [[ -n "${RESTIC_FLEET_LOG_DIR:-}" ]]; then
+            restic-fleet::common::require_cmd gzip || return 1
+        fi
+
+        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
+            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
+            restic-fleet::common::require_cmd mosquitto_pub || return 1
+        fi
+
+        if [[ "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]; then
+            restic-fleet::common::require_cmd mosquitto_sub || return 1
+        fi
+
+        if _common::nm_online_preflight_enabled; then
+            restic-fleet::common::require_cmd nm-online || return 1
+        fi
+    }
+
+    # Reject missing, unreadable, or git-crypt encrypted files.
+    # Reads the first 9 bytes with head and od (LC_ALL=C) and rejects the git-crypt
+    # magic header "\0GITCRYPT" (004749544352595054) before files are sourced.
+    # Arguments:
+    #   $1  File path to inspect.
+    # Returns:
+    #   0 if the file exists, is readable, and does not start with the git-crypt magic.
+    #   1 if the path is empty, missing, unreadable, or appears encrypted.
+    restic-fleet::common::assert_decrypted() {
+        local _file="${1:-}"
+        if [[ -z "${_file}" ]]; then
+            restic-fleet::common::err "restic-fleet::common::assert_decrypted requires a file path."
+            return 1
+        fi
+        if [[ ! -f "${_file}" || ! -r "${_file}" ]]; then
+            restic-fleet::common::err "File does not exist or is not readable: ${_file}"
+            return 1
+        fi
+        local _read_file="${_file}"
+        case "${_read_file}" in
+            /* | ./* | ../*) ;;
+            *) _read_file="./${_read_file}" ;;
+        esac
+        local _hex=""
+        if ! _hex="$(head -c 9 "${_read_file}" | LC_ALL=C od -An -tx1 2>/dev/null | tr -d ' \t\n\r')"; then
+            restic-fleet::common::err "Failed to inspect file header: ${_file}"
+            return 1
+        fi
+        if [[ "${_hex}" == "004749544352595054" ]]; then
+            restic-fleet::common::err "File appears to be git-crypt encrypted (unlock the repository first): ${_file}"
+            return 1
+        fi
+    }
+
+    # Validate file and parent-directory permissions before sourcing Bash config/env files.
+    # Uses POSIX find -L with -prune and -perm so symlinked dotfile configs inspect
+    # target modes rather than 0777 symlinks, avoiding stat dialects and ls parsing.
+    # Policy:
+    #   - World-writable (-perm -0002) file or parent directory: log error and return 1.
+    #   - Group-writable (-perm -0020) file or parent directory: log warning and continue.
+    #   - Group- or world-readable (\( -perm -0040 -o -perm -0004 \)) secret file:
+    #     log warning and continue (skipped for "code" files).
+    # Arguments:
+    #   $1  File path to inspect.
+    #   $2  File kind: "secret" (env files) or "code" (backup configs and manifests).
+    # Outputs:
+    #   Writes warnings or errors to stderr via warn / err.
+    # Returns:
+    #   0 when the file exists, is readable, and neither file nor parent dir is world-writable.
+    #   1 on invalid arguments, missing/unreadable file, find failure, or world-writable mode.
+    restic-fleet::common::check_file_perms() {
+        local _file="${1:-}"
+        local _kind="${2:-}"
+
+        if [[ -z "${_file}" ]]; then
+            restic-fleet::common::err "restic-fleet::common::check_file_perms requires a file path."
+            return 1
+        fi
+        if [[ $# -gt 2 ]]; then
+            restic-fleet::common::err "Unexpected argument for restic-fleet::common::check_file_perms: $3"
+            return 1
+        fi
+        case "${_kind}" in
+            secret | code) ;;
+            *)
+                restic-fleet::common::err \
+                    "restic-fleet::common::check_file_perms kind must be 'secret' or 'code' (got '${_kind}')."
+                return 1
+                ;;
+        esac
+
+        if [[ ! -f "${_file}" || ! -r "${_file}" ]]; then
+            restic-fleet::common::err "File does not exist or is not readable: ${_file}"
+            return 1
+        fi
+
+        local _display_dir="."
+        if [[ "${_file}" == */* ]]; then
+            _display_dir="${_file%/*}"
+            while [[ "${_display_dir}" != "/" && "${_display_dir}" == */ ]]; do
+                _display_dir="${_display_dir%/}"
+            done
+            [[ -n "${_display_dir}" ]] || _display_dir="/"
+        fi
+
+        local _find_file="${_file}"
+        case "${_find_file}" in
+            /* | ./* | ../*) ;;
+            *) _find_file="./${_find_file}" ;;
+        esac
+
+        local _find_dir="${_display_dir}"
+        case "${_find_dir}" in
+            /* | . | .. | ./* | ../*) ;;
+            *) _find_dir="./${_find_dir}" ;;
+        esac
+
+        local _dir_hits="" _file_hits="" _hit=""
+        if ! _dir_hits="$(find -L "${_find_dir}" -prune \( -perm -0002 -o -perm -0020 \) -print 2>/dev/null)"; then
+            restic-fleet::common::err "Failed to inspect directory permissions for '${_display_dir}' (${_file})."
+            return 1
+        fi
+
+        if [[ "${_kind}" == "secret" ]]; then
+            if ! _file_hits="$(
+                find -L "${_find_file}" -prune \
+                    \( -perm -0002 -o -perm -0020 -o -perm -0040 -o -perm -0004 \) -print 2>/dev/null
+            )"; then
+                restic-fleet::common::err "Failed to inspect file permissions for: ${_file}"
+                return 1
+            fi
+        else
+            if ! _file_hits="$(
+                find -L "${_find_file}" -prune \( -perm -0002 -o -perm -0020 \) -print 2>/dev/null
+            )"; then
+                restic-fleet::common::err "Failed to inspect file permissions for: ${_file}"
+                return 1
+            fi
+        fi
+
+        if [[ -z "${_dir_hits}" && -z "${_file_hits}" ]]; then
+            return 0
+        fi
+
+        if [[ -n "${_file_hits}" ]]; then
+            if ! _hit="$(find -L "${_find_file}" -prune -perm -0002 -print 2>/dev/null)"; then
+                restic-fleet::common::err "Failed to inspect file permissions for: ${_file}"
+                return 1
+            fi
+            if [[ -n "${_hit}" ]]; then
+                restic-fleet::common::err \
+                    "Refusing to load world-writable configuration file: ${_file} (fix with: chmod go-w)"
+                return 1
+            fi
+        fi
+
+        if [[ -n "${_dir_hits}" ]]; then
+            if ! _hit="$(find -L "${_find_dir}" -prune -perm -0002 -print 2>/dev/null)"; then
+                restic-fleet::common::err "Failed to inspect directory permissions for '${_display_dir}' (${_file})."
+                return 1
+            fi
+            if [[ -n "${_hit}" ]]; then
+                restic-fleet::common::err \
+                    "Refusing to load configuration file from world-writable directory '${_display_dir}':" \
+                    "${_file} (fix with: chmod o-w)"
+                return 1
+            fi
+            restic-fleet::common::warn \
+                "Configuration directory '${_display_dir}' is group-writable for ${_file} (recommended: chmod g-w)"
+        fi
+
+        if [[ -n "${_file_hits}" ]]; then
+            if ! _hit="$(find -L "${_find_file}" -prune -perm -0020 -print 2>/dev/null)"; then
+                restic-fleet::common::err "Failed to inspect file permissions for: ${_file}"
+                return 1
+            fi
+            if [[ -n "${_hit}" ]]; then
+                if [[ "${_kind}" == "secret" ]]; then
+                    restic-fleet::common::warn \
+                        "Configuration file is group-writable: ${_file} (recommended: chmod 0600)"
+                else
+                    restic-fleet::common::warn \
+                        "Configuration file is group-writable: ${_file} (recommended: chmod g-w)"
+                fi
+            fi
+
+            if [[ "${_kind}" == "secret" ]]; then
+                if ! _hit="$(find -L "${_find_file}" -prune \( -perm -0040 -o -perm -0004 \) -print 2>/dev/null)"; then
+                    restic-fleet::common::err "Failed to inspect file permissions for: ${_file}"
+                    return 1
+                fi
+                if [[ -n "${_hit}" ]]; then
+                    restic-fleet::common::warn \
+                        "Secret configuration file is readable by group or others: ${_file} (recommended: chmod 0600)"
+                fi
+            fi
+        fi
+    }
+
+    # Rotate oversized top-level *.log files in RESTIC_FLEET_LOG_DIR with gzip archives.
+    # No-op when RESTIC_FLEET_LOG_DIR is unset or does not exist. For each *.log
+    # larger than RESTIC_FLEET_LOG_MAX_BYTES (default 10485760 / 10 MiB), deletes
+    # archives with generation >= RESTIC_FLEET_LOG_MAX_GENERATIONS (default 5),
+    # shifts generations (max-1)..1 upward, compresses the current log to a
+    # PID-scoped temp file in the same directory for atomic rename to .1.gz, and
+    # truncates the active log in place (copytruncate). When max generations is 0,
+    # removes existing .gz archives before truncating.
+    # Globals:
+    #   RESTIC_FLEET_LOG_DIR              Directory containing *.log files (optional).
+    #   RESTIC_FLEET_LOG_MAX_BYTES        Non-negative byte threshold (default 10485760).
+    #   RESTIC_FLEET_LOG_MAX_GENERATIONS  Non-negative archive count (default 5).
+    # Returns:
+    #   0 on success or when rotation is disabled / directory is absent.
+    #   1 on invalid numeric settings, missing gzip (when needed), or gzip failure.
+    _common::rotate_logs() {
+        local _log_dir="${RESTIC_FLEET_LOG_DIR:-}"
+        if [[ -z "${_log_dir}" || ! -d "${_log_dir}" ]]; then
+            return 0
+        fi
+
+        local _max_bytes="${RESTIC_FLEET_LOG_MAX_BYTES:-10485760}"
+        local _max_gens="${RESTIC_FLEET_LOG_MAX_GENERATIONS:-5}"
+
+        if [[ ! "${_max_bytes}" =~ ^[0-9]+$ ]]; then
+            restic-fleet::common::err "RESTIC_FLEET_LOG_MAX_BYTES must be a non-negative integer: ${_max_bytes}"
+            return 1
+        fi
+        if [[ ! "${_max_gens}" =~ ^[0-9]+$ ]]; then
+            restic-fleet::common::err "RESTIC_FLEET_LOG_MAX_GENERATIONS must be a non-negative integer: ${_max_gens}"
+            return 1
+        fi
+        _max_bytes=$((10#${_max_bytes}))
+        _max_gens=$((10#${_max_gens}))
+
+        local _log_file _size _i _stale _gen_str _tmp_gz
+        for _log_file in "${_log_dir}"/*.log; do
+            [[ -f "${_log_file}" ]] || continue
+            _size="$(wc -c <"${_log_file}" | tr -d ' \t\n')"
+            _size=$((10#${_size}))
+            ((_size <= _max_bytes)) && continue
+
+            if ((_max_gens > 0)); then
+                if ! command -v gzip >/dev/null 2>&1; then
+                    restic-fleet::common::err "gzip is required to rotate logs in ${_log_dir}"
+                    return 1
+                fi
+
+                for _stale in "${_log_file}".*.gz; do
+                    [[ -f "${_stale}" ]] || continue
+                    _gen_str="${_stale#"${_log_file}."}"
+                    _gen_str="${_gen_str%.gz}"
+                    if [[ "${_gen_str}" =~ ^[0-9]+$ ]] && ((10#${_gen_str} >= _max_gens)); then
+                        rm -f -- "${_stale}"
+                    fi
+                done
+
+                for ((_i = _max_gens - 1; _i >= 1; _i--)); do
+                    if [[ -f "${_log_file}.${_i}.gz" ]]; then
+                        mv -f -- "${_log_file}.${_i}.gz" "${_log_file}.$((_i + 1)).gz"
+                    fi
+                done
+
+                _tmp_gz="${_log_file}.1.gz.tmp.$$"
+                if ! gzip -c <"${_log_file}" >"${_tmp_gz}"; then
+                    rm -f -- "${_tmp_gz}"
+                    restic-fleet::common::err "Failed to compress log file: ${_log_file}"
+                    return 1
+                fi
+                mv -f -- "${_tmp_gz}" "${_log_file}.1.gz"
+            else
+                for _stale in "${_log_file}".*.gz; do
+                    [[ -f "${_stale}" ]] && rm -f -- "${_stale}"
+                done
+            fi
+
+            # Truncate in place so open stdout/stderr and log-tail descriptors stay valid.
+            : >"${_log_file}"
+        done
+    }
+
+    # Canonicalize a filesystem path or PATH command through symlinks.
+    # When given a bare name that does not exist in the current directory, resolves
+    # it via command -v first. Relies on readlink -f (on macOS, call
+    # bootstrap_platform first so Homebrew GNU coreutils is ahead of BSD binaries).
+    # Arguments:
+    #   $1  Filesystem path or command name to resolve.
+    # Outputs:
+    #   Writes the canonical path from readlink -f to stdout.
+    # Returns:
+    #   0 on success; 1 if empty or if readlink -f fails.
+    restic-fleet::common::resolve_path() {
+        local target="${1:-}"
+        local resolved_cmd=""
+
+        if [[ -z "${target}" ]]; then
+            restic-fleet::common::err "restic-fleet::common::resolve_path requires a path."
+            return 1
+        fi
+        if [[ "${target}" != */* && ! -e "${target}" && ! -L "${target}" ]]; then
+            if resolved_cmd="$(command -v "${target}" 2>/dev/null)" && [[ "${resolved_cmd}" == */* ]]; then
+                target="${resolved_cmd}"
+            fi
+        fi
+
+        readlink -f -- "${target}"
+    }
+
+    # Conditionally source optional libraries enabled by loaded configuration.
+    # Sources hooks.sh when nm-online, custom pre-flight, MQTT pre-flight, or (with
+    # --with-post-verify as $2) REPO_POST_VERIFY_CMD is configured. Sources mqtt.sh
+    # when MQTT publishing, mqtt notification backend, or MQTT pre-flight is enabled.
+    # Sources notify.sh when REPO_NOTIFY_BACKENDS is non-empty and not literally
+    # "none". Call after config::load so all config toggles are populated.
+    # Globals:
+    #   REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_CMD, REPO_POST_VERIFY_CMD,
+    #   REPO_PREFLIGHT_MQTT, REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS.
+    # Arguments:
+    #   $1  Directory containing hooks.sh, mqtt.sh, and notify.sh.
+    #   $2  Optional "--with-post-verify" flag for callers that invoke
+    #       restic-fleet::hooks::run_post_verify.
+    # Side effects:
+    #   Sources enabled library files into the current shell.
+    # Returns:
+    #   0 on success (or propagates sourcing errors).
+    _common::load_optional_libs() {
+        local lib_dir="$1"
+        local with_post_verify=0
+        local load_hooks=0
+        local load_mqtt=0
+
+        if [[ "${2:-}" == "--with-post-verify" ]]; then
+            with_post_verify=1
+        fi
+
+        if _common::nm_online_preflight_enabled ||
+            [[ -n "${REPO_PREFLIGHT_CMD:-}" || "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]] ||
+            { [[ "${with_post_verify}" -eq 1 && -n "${REPO_POST_VERIFY_CMD:-}" ]]; }; then
+            load_hooks=1
+        fi
+        if [[ "${load_hooks}" -eq 1 ]]; then
+            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/hooks.sh" ]]; then
+                restic-fleet::common::err \
+                    "Extension 'hooks' is not installed (expected ${lib_dir:+${lib_dir}/}hooks.sh)."
+                return 1
+            fi
+            # shellcheck source=/dev/null
+            source "${lib_dir}/hooks.sh"
+        fi
+
+        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
+            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ||
+            "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]; then
+            load_mqtt=1
+        fi
+        if [[ "${load_mqtt}" -eq 1 ]]; then
+            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/mqtt.sh" ]]; then
+                restic-fleet::common::err \
+                    "Extension 'mqtt' is not installed (expected ${lib_dir:+${lib_dir}/}mqtt.sh)."
+                return 1
+            fi
+            # shellcheck source=/dev/null
+            source "${lib_dir}/mqtt.sh"
+        fi
+
+        if [[ -n "${REPO_NOTIFY_BACKENDS:-}" && "${REPO_NOTIFY_BACKENDS}" != "none" ]]; then
+            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/notify.sh" ]]; then
+                restic-fleet::common::err \
+                    "Extension 'notify' is not installed (expected ${lib_dir:+${lib_dir}/}notify.sh)."
+                return 1
+            fi
+            # shellcheck source=/dev/null
+            source "${lib_dir}/notify.sh"
+        fi
+    }
+
+    # Run loaded pre-flight hooks with optional MQTT Skipped state and alerts.
+    # Silent no-op returning 0 if hooks.sh was not sourced (_RESTIC_FLEET_HOOKS_LOADED
+    # is unset). On failure, optionally publishes retained repo discovery and
+    # {"state":"Skipped"} to --state-topic (ignoring publish errors) when
+    # REPO_MQTT_ENABLED=true, then logs and notifies as warn (on SIGTERM when
+    # --graceful-stop is set) or err.
+    # Callers passing --graceful-stop must have loaded restic-fleet lock API for
+    # _common::is_graceful_stop. Callers passing a non-empty --state-topic
+    # with REPO_MQTT_ENABLED=true must have sourced mqtt.sh and built repo discovery.
+    # Globals:
+    #   _RESTIC_FLEET_HOOKS_LOADED               Gates whether hooks run.
+    #   REPO_MQTT_ENABLED                        Gates MQTT Skipped publishing.
+    #   HASS_REPO_CONFIG_TOPIC                   Used when publishing Skipped state.
+    #   HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD Used when publishing Skipped state.
+    # Arguments:
+    #   $1                   Human-readable job label for logs and notifications.
+    #   --graceful-stop      Treat SIGTERM exits as warnings instead of errors.
+    #   --state-topic <str>  Optional MQTT topic to publish {"state":"Skipped"} to
+    #                        (an empty value is accepted and disables publishing).
+    # Returns:
+    #   0 if hooks are unloaded or all gates pass.
+    #   1 on an unknown option.
+    #   * Exact exit code returned by restic-fleet::hooks::run_preflight on failure.
+    _common::run_preflight() {
+        local job_label="$1"
+        local graceful_stop=0
+        local state_topic=""
+        local preflight_exit=0
+        shift
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --graceful-stop)
+                    graceful_stop=1
+                    shift
+                    ;;
+                --state-topic)
+                    state_topic="${2:-}"
+                    shift 2
+                    ;;
+                *)
+                    restic-fleet::common::err "Unknown run_preflight option: $1"
+                    return 1
+                    ;;
+            esac
+        done
+
+        if [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
+            return 0
+        fi
+
+        restic-fleet::hooks::run_preflight || preflight_exit=$?
+        if [[ "${preflight_exit}" -eq 0 ]]; then
+            return 0
+        fi
+
+        if [[ -n "${state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+            restic-fleet::mqtt::publish -r "${HASS_REPO_CONFIG_TOPIC}" \
+                "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" || true
+            restic-fleet::mqtt::publish -r "${state_topic}" '{"state":"Skipped"}' || true
+        fi
+
+        if [[ "${graceful_stop}" -eq 1 ]] && _common::is_graceful_stop "${preflight_exit}"; then
+            restic-fleet::common::warn \
+                "Pre-flight checks stopped for ${job_label} (SIGTERM, exit ${preflight_exit})."
+            restic-fleet::common::notify warn "${job_label}" \
+                "Backup stopped during pre-flight (SIGTERM, exit ${preflight_exit})."
+        else
+            restic-fleet::common::err "Pre-flight checks failed for ${job_label} (exit ${preflight_exit})."
+            restic-fleet::common::notify err "${job_label}" "Pre-flight checks failed (exit ${preflight_exit})."
+        fi
+        return "${preflight_exit}"
+    }
+
+    # Send a notification when notify.sh is loaded, swallowing backend failures.
+    # Intentionally a silent no-op before notify.sh is sourced so callers can emit
+    # alerts unconditionally without checking _RESTIC_FLEET_NOTIFY_LOADED. Never
+    # aborts the caller or masks a backup exit code.
+    # Globals:
+    #   _RESTIC_FLEET_NOTIFY_LOADED  Gates dispatch to restic-fleet::notify::send.
+    # Arguments:
+    #   $@  Forwarded to restic-fleet::notify::send (severity, title, [message]).
+    # Returns:
+    #   0 always.
+    restic-fleet::common::notify() {
+        if [[ -n "${_RESTIC_FLEET_NOTIFY_LOADED:-}" ]]; then
+            restic-fleet::notify::send "$@" || true
+        fi
+    }
+
+    # Return 0 when $1 is an existing directory (following symlinks) that is not
+    # world-writable. Uses POSIX find -L with -prune and prefixes bare relative
+    # paths with "./" so leading-hyphen names never parse as options.
+    # Arguments:
+    #   $1  Directory path to inspect.
+    # Returns:
+    #   0 when $1 resolves to a non-world-writable directory; 1 otherwise.
+    restic-fleet::common::dir_not_world_writable() {
+        local _dir="${1:-}"
+        [[ -n "${_dir}" ]] || return 1
+        case "${_dir}" in
+            /* | ./* | ../*) ;;
+            *) _dir="./${_dir}" ;;
+        esac
+        [[ -d "${_dir}" ]] || return 1
+        local _match=""
+        _match="$(find -L "${_dir}" -prune ! -perm -0002 -print 2>/dev/null)" || return 1
+        [[ -n "${_match}" ]]
+    }
+
+    # Execute a command in a subshell with MQTT_PASSWORD and RESTIC_FROM_* secrets
+    # unset while preserving target RESTIC_* variables, parent environment, exact
+    # argument boundaries, and exit status.
+    # Arguments:
+    #   $1   Command or executable to invoke.
+    #   $@   Arguments forwarded verbatim to $1.
+    # Returns:
+    #   1 if no command is supplied; otherwise the exact exit status of "$@".
+    restic-fleet::common::run_with_scrubbed_env() {
+        if [[ $# -eq 0 || -z "${1:-}" ]]; then
+            restic-fleet::common::err "restic-fleet::common::run_with_scrubbed_env requires a command."
+            return 1
+        fi
+        (
+            unset -v MQTT_PASSWORD \
+                RESTIC_FROM_PASSWORD \
+                RESTIC_FROM_PASSWORD_FILE \
+                RESTIC_FROM_PASSWORD_COMMAND \
+                RESTIC_FROM_KEY_HINT || exit $?
+            "$@"
+        )
+    }
+
+    # Return 0 for graceful SIGTERM stops and 1 for failures or other signals.
+    # Globals:
+    #   RESTIC_EXIT_SIGNAL  Default signal name when $2 is omitted or empty.
+    # Arguments:
+    #   $1  Optional exit code (default 0).
+    #   $2  Optional signal name (defaults to RESTIC_EXIT_SIGNAL).
+    # Returns:
+    #   0 for SIGTERM stop; 1 otherwise.
+    _common::is_graceful_stop() {
+        local _rc="${1:-0}"
+        local _sig="${2:-${RESTIC_EXIT_SIGNAL:-}}"
+        if [[ "${_sig}" == "TERM" ]]; then
+            return 0
+        fi
+        if [[ -n "${_sig}" ]]; then
+            return 1
+        fi
+        [[ "${_rc}" =~ ^[0-9]+$ && "${_rc}" -eq 143 ]]
+    }
+
+    # Report a locked job's exit status via MQTT state transition and notification.
+    # Implements the D-07 shared exit-reporting policy across restic-fleet agents:
+    #   - Exit 0: silent no-op returning 0.
+    #   - Graceful SIGTERM stop (exit 143 or signal TERM): logs a stderr warning,
+    #     reverts --state-topic to retained {"state":"Idle"} when --mqtt-running=1
+    #     and REPO_MQTT_ENABLED=true, and notifies warn.
+    #   - Exit 11 without --reason (repository lock held by another host):
+    #     * "fail" policy (backup, copy): publishes retained {"state":"Failure"}
+    #       when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and notifies err.
+    #     * "skip" policy (check, prune): publishes retained {"state":"Skipped"}
+    #       when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and notifies warn.
+    #   - Non-empty --reason or other non-zero exits: publishes retained
+    #     {"state":"Failure"} when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and
+    #     notifies err with "<reason> (exit <code>)." when --reason is non-empty
+    #     (even on exit 11 from a follow-up step) or "<action> failed (exit <code>)."
+    #     otherwise.
+    # MQTT publish errors are ignored so exit reporting never masks the job exit code.
+    # Globals:
+    #   REPO_MQTT_ENABLED   Gates MQTT state publishing when "true".
+    #   RESTIC_EXIT_SIGNAL  Consulted by common::is_graceful_stop when --signal is empty.
+    # Arguments:
+    #   $1                      Human-readable job label (notification title).
+    #   $2                      Action prefix (e.g. "Backup", "Repository check").
+    #   $3                      Exit-11 policy: "fail" or "skip".
+    #   $4                      Numeric job exit code (0 is a no-op; non-numeric -> 1).
+    #   --signal <name>         Optional signal name (e.g. TERM, INT, HUP, or "").
+    #   --state-topic <topic>   Optional MQTT state topic (empty disables publishing).
+    #   --lock-acquired <0|1>   1 when this subshell holds the local flock (default 0).
+    #   --mqtt-running <0|1>    1 when MQTT Running state was published (default 0).
+    #   --reason <text>         Optional failure detail overriding "<action> failed"
+    #                           and taking precedence over the exit-11 policy.
+    # Returns:
+    #   0 on valid arguments; 1 on missing required arguments or invalid options.
+    _common::report_job_exit() {
+        if [[ $# -lt 4 ]]; then
+            restic-fleet::common::err \
+                "_common::report_job_exit requires <job_label> <action> <fail|skip> <exit_code>."
+            return 1
+        fi
+
+        local _job_label="$1"
+        local _action="$2"
+        local _exit11_policy="$3"
+        local _exit_code="$4"
+        local _signal_name=""
+        local _state_topic=""
+        local _lock_acquired=0
+        local _mqtt_running=0
+        local _reason=""
+        shift 4
+
+        if [[ -z "${_job_label}" ]]; then
+            restic-fleet::common::err "_common::report_job_exit requires a non-empty job label."
+            return 1
+        fi
+        if [[ -z "${_action}" ]]; then
+            restic-fleet::common::err "_common::report_job_exit requires a non-empty action label."
+            return 1
+        fi
+        case "${_exit11_policy}" in
+            fail | skip) ;;
+            *)
+                restic-fleet::common::err \
+                    "Invalid exit-11 policy for _common::report_job_exit (expected fail or skip):" \
+                    "${_exit11_policy}"
+                return 1
+                ;;
+        esac
+        if [[ ! "${_exit_code}" =~ ^[0-9]+$ ]]; then
+            _exit_code=1
+        fi
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --signal)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err "--signal requires a value argument."
+                        return 1
+                    fi
+                    _signal_name="$2"
+                    shift 2
+                    ;;
+                --state-topic)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err "--state-topic requires a value argument."
+                        return 1
+                    fi
+                    _state_topic="$2"
+                    shift 2
+                    ;;
+                --lock-acquired)
+                    if [[ $# -lt 2 ]] || { [[ "$2" != "0" && "$2" != "1" ]]; }; then
+                        restic-fleet::common::err "--lock-acquired requires 0 or 1."
+                        return 1
+                    fi
+                    _lock_acquired="$2"
+                    shift 2
+                    ;;
+                --mqtt-running)
+                    if [[ $# -lt 2 ]] || { [[ "$2" != "0" && "$2" != "1" ]]; }; then
+                        restic-fleet::common::err "--mqtt-running requires 0 or 1."
+                        return 1
+                    fi
+                    _mqtt_running="$2"
+                    shift 2
+                    ;;
+                --reason)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err "--reason requires a value argument."
+                        return 1
+                    fi
+                    _reason="$2"
+                    shift 2
+                    ;;
+                *)
+                    restic-fleet::common::err "Unknown option for _common::report_job_exit: $1"
+                    return 1
+                    ;;
+            esac
+        done
+
+        if [[ "${_exit_code}" -eq 0 ]]; then
+            return 0
+        fi
+
+        if _common::is_graceful_stop "${_exit_code}" "${_signal_name}"; then
+            restic-fleet::common::warn "${_action} stopped for ${_job_label} (SIGTERM, exit ${_exit_code})."
+            if [[ "${_mqtt_running}" -eq 1 && -n "${_state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+                restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Idle"}' || true
+            fi
+            restic-fleet::common::notify warn "${_job_label}" "${_action} stopped (SIGTERM, exit ${_exit_code})."
+            return 0
+        fi
+
+        if [[ -z "${_reason}" && "${_exit_code}" -eq 11 ]]; then
+            if [[ "${_exit11_policy}" == "skip" ]]; then
+                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" &&
+                    "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+                    restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Skipped"}' || true
+                fi
+                restic-fleet::common::notify warn "${_job_label}" \
+                    "${_action} skipped: repository lock held by another host (exit 11)."
+            else
+                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" &&
+                    "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+                    restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Failure"}' || true
+                fi
+                restic-fleet::common::notify err "${_job_label}" \
+                    "${_action} failed: repository lock held by another host (exit 11)."
+            fi
+            return 0
+        fi
+
+        if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+            restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Failure"}' || true
+        fi
+
+        if [[ -n "${_reason}" ]]; then
+            restic-fleet::common::notify err "${_job_label}" "${_reason} (exit ${_exit_code})."
+        else
+            restic-fleet::common::notify err "${_job_label}" "${_action} failed (exit ${_exit_code})."
+        fi
+    }
+
+    # Resolve the short hostname used in job labels and MQTT device names.
+    # Returns REPO_HOST_NAME verbatim when set; otherwise checks hostname and
+    # uname -n, stripping any domain suffix at the first ".".
+    # Globals:
+    #   REPO_HOST_NAME  Explicit override (returned unchanged).
+    # Outputs:
+    #   Writes the resolved hostname to stdout (may be empty if all probes fail).
+    restic-fleet::common::host_name() {
+        local raw_hostname=""
+
+        if [[ -n "${REPO_HOST_NAME:-}" ]]; then
+            printf '%s\n' "${REPO_HOST_NAME}"
+            return 0
+        fi
+
+        raw_hostname="$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
+        printf '%s\n' "${raw_hostname%%.*}"
+    }
+
+    # Resolve the Home Assistant MQTT origin name for the active scheduler.
+    # Globals:
+    #   MQTT_ORIGIN_NAME  Optional explicit override (returned unchanged).
+    # Outputs:
+    #   Writes MQTT_ORIGIN_NAME, or launchd (darwin), systemd (linux/synology), or
+    #   restic-fleet (unknown) to stdout.
+    restic-fleet::common::origin_name() {
+        local platform=""
+
+        if [[ -n "${MQTT_ORIGIN_NAME:-}" ]]; then
+            printf '%s\n' "${MQTT_ORIGIN_NAME}"
+            return 0
+        fi
+
+        platform="$(restic-fleet::common::detect_platform)"
+        case "${platform}" in
+            darwin) printf 'launchd\n' ;;
+            linux | synology) printf 'systemd\n' ;;
+            *) printf 'restic-fleet\n' ;;
+        esac
+    }
+fi
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    _cli::resolve_exec_dirs || exit 1
+    # Normalize PATH and re-exec under Bash 4.1+ on macOS before resolving paths.
+    restic-fleet::common::bootstrap_platform "$0" "$@"
+    export RESTIC_FLEET_LIB_DIR="${LIB_DIR}"
+fi
+
+###############################################################################
+# Folded backup helper API (restic-fleet::backup::*)
+###############################################################################
+if [[ -z "${_RESTIC_FLEET_BACKUP_LOADED:-}" ]]; then
+    _RESTIC_FLEET_BACKUP_LOADED=1
+
+    # Lowercase ASCII letters under LC_ALL=C to avoid locale-dependent folding.
+    _backup::lower_ascii() {
+        printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+    }
+
+    # Read the last matching KEY=VALUE entry without sourcing host files and strip
+    # matching outer quotes. Caller supplies fixed identifier keys for grep -E.
+    _backup::kv_value() {
+        local file="$1"
+        local target_key="$2"
+        local value=""
+
+        [[ -r "${file}" && ! -d "${file}" ]] || return 1
+
+        value="$(grep -E "^[[:space:]]*${target_key}[[:space:]]*=" "${file}" | tail -n 1)" || return 1
+        value="${value#*=}"
+        value="${value%$'\r'}"
+        value="$(restic-fleet::common::trim_ws "${value}")"
+        if ((${#value} >= 2)) && [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        printf '%s\n' "${value}"
+    }
+
+    # Print '<dev>:<ino>' for fd comparison against systemd JOURNAL_STREAM (GNU -c, BSD -f).
+    # Checks /dev/fd/<n> first and falls back to /proc/self/fd/<n>; -L dereferences
+    # the descriptor symlink to the underlying journal socket or pipe.
+    _backup::stdout_dev_ino() {
+        local _fd="${1:-1}"
+        local _fd_path="/dev/fd/${_fd}"
+        [[ -e "${_fd_path}" ]] || _fd_path="/proc/self/fd/${_fd}"
+        if [[ -e "${_fd_path}" ]] && stat -L -c '%d:%i' "${_fd_path}" 2>/dev/null; then
+            return 0
+        fi
+        # BSD/macOS stat(1) calls fstat(0) with no operand, avoiding devfs dev:ino on /dev/fd/N.
+        stat -f '%d:%i' <&"${_fd}" 2>/dev/null
+    }
+
+    # Expand allowlisted HOME and XDG_{CONFIG,DATA,STATE,CACHE}_HOME variables (with
+    # XDG defaults when effective HOME is non-empty), strip trailing slashes, and
+    # fail fast on any other '$' syntax so malformed exclude rules never fail open.
+    # Optional arg 3 overrides HOME (and unset XDG_*_HOME defaults) without mutating
+    # caller HOME or overriding explicitly exported XDG_*_HOME variables.
+    _backup::expand_vars() {
+        local line="$1"
+        local line_num="$2"
+        local home_override="${3:-}"
+        local _effective_home="${HOME:-}"
+        if [[ -n "${home_override}" ]]; then
+            _effective_home="${home_override}"
+        fi
+        local out="" rest="" var_name="" value=""
+
+        while [[ "${line}" == *'$'* ]]; do
+            out+="${line%%\$*}"
+            rest="${line#*\$}"
+
+            if [[ "${rest}" =~ ^\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; then
+                var_name="${BASH_REMATCH[1]}"
+                rest="${rest#"${BASH_REMATCH[0]}"}"
+            elif [[ "${rest}" =~ ^([A-Za-z_][A-Za-z0-9_]*) ]]; then
+                var_name="${BASH_REMATCH[1]}"
+                rest="${rest#"${BASH_REMATCH[0]}"}"
+            else
+                restic-fleet::common::err "Unsupported '\$' syntax in exclude file line ${line_num}."
+                return 1
+            fi
+
+            case "${var_name}" in
+                HOME) value="${_effective_home}" ;;
+                XDG_CONFIG_HOME) value="${XDG_CONFIG_HOME:-${_effective_home:+${_effective_home}/.config}}" ;;
+                XDG_DATA_HOME) value="${XDG_DATA_HOME:-${_effective_home:+${_effective_home}/.local/share}}" ;;
+                XDG_STATE_HOME) value="${XDG_STATE_HOME:-${_effective_home:+${_effective_home}/.local/state}}" ;;
+                XDG_CACHE_HOME) value="${XDG_CACHE_HOME:-${_effective_home:+${_effective_home}/.cache}}" ;;
+                *)
+                    restic-fleet::common::err "Unsupported variable '\$${var_name}' in exclude file line ${line_num}."
+                    return 1
+                    ;;
+            esac
+
+            out+="$(restic-fleet::common::strip_slashes "${value}")"
+            line="${rest}"
+        done
+
+        printf '%s\n' "${out}${line}"
+    }
+
+    # Parse exclude entries: strip CR, comments, and outer whitespace, unescape
+    # leading '\#', internal '/\#', and '[#]' for restic/DSM paths, expand HOME/XDG
+    # variables (with optional arg 2 overriding HOME), and strip trailing slashes
+    # (preserving '/').
+    _backup::parse_excludes() {
+        local exclude_file="$1"
+        local home_override="${2:-}"
+        local line=""
+        local line_num=0
+
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line_num=$((line_num + 1))
+            line="${line%$'\r'}"
+            line="${line%%[[:space:]]#*}"
+            line="$(restic-fleet::common::trim_ws "${line}")"
+            [[ -z "${line}" || "${line}" == \#* ]] && continue
+
+            # Unescape restic and Synology DSM hash patterns (such as [#]recycle or \#recycle).
+            [[ "${line}" == \\#* ]] && line="${line#\\}"
+            line="${line//\/\\#//#}"
+            line="${line//\[#\]/#}"
+
+            if [[ "${line}" == *'$'* ]]; then
+                line="$(_backup::expand_vars "${line}" "${line_num}" "${home_override}")" || return 1
+            fi
+
+            line="$(restic-fleet::common::trim_ws "${line}")"
+            line="$(restic-fleet::common::strip_slashes "${line}")"
+            [[ -n "${line}" ]] && printf '%s\n' "${line}"
+        done <"${exclude_file}"
+    }
+
+    # Detect OS tags without sourcing host files and export BACKUP_TAG_OS_{NAME,VERSION}.
+    # Maps the host platform from common::detect_platform to stable snapshot tags:
+    #   - darwin   -> os_name "macos", version from "sw_vers -productVersion"
+    #   - synology -> os_name "dsm", version from productversion in /etc/VERSION
+    #   - linux    -> os_name lowercased ID (fallback "linux"), version from VERSION_ID
+    #   - other    -> os_name "unknown", version "unknown"
+    # Missing binaries, unreadable metadata files, or absent keys fall back to
+    # "unknown" (or "linux" for missing Linux ID) instead of failing.
+    # Globals:
+    #   RESTIC_FLEET_DSM_VERSION_FILE  Optional override for /etc/VERSION on DSM.
+    #   RESTIC_FLEET_OS_RELEASE_FILE   Optional override for /etc/os-release on Linux.
+    #   BACKUP_TAG_OS_NAME             Set and exported (for example: fedora, macos, dsm).
+    #   BACKUP_TAG_OS_VERSION          Set and exported as "<os_name>:<version>".
+    # Side effects:
+    #   Runs sw_vers on macOS or reads metadata files via _backup::kv_value (never
+    #   sourcing them); exports BACKUP_TAG_OS_NAME and BACKUP_TAG_OS_VERSION.
+    # Returns:
+    #   0.
+    restic-fleet::backup::detect_os_tags() {
+        local _platform
+        _platform="$(restic-fleet::common::detect_platform)"
+
+        local _os_name="unknown"
+        local _os_ver="unknown"
+
+        case "${_platform}" in
+            darwin)
+                _os_name="macos"
+                local _raw_ver=""
+                if command -v sw_vers >/dev/null 2>&1; then
+                    if _raw_ver="$(sw_vers -productVersion 2>/dev/null)"; then
+                        _raw_ver="$(restic-fleet::common::trim_ws "${_raw_ver%$'\r'}")"
+                    else
+                        _raw_ver=""
+                    fi
+                fi
+                _os_ver="${_raw_ver:-unknown}"
+                ;;
+            synology)
+                _os_name="dsm"
+                local _dsm_file="${RESTIC_FLEET_DSM_VERSION_FILE:-/etc/VERSION}"
+                local _dsm_ver=""
+                _dsm_ver="$(_backup::kv_value "${_dsm_file}" "productversion" || true)"
+                _dsm_ver="$(restic-fleet::common::trim_ws "${_dsm_ver}")"
+                _os_ver="${_dsm_ver:-unknown}"
+                ;;
+            linux)
+                local _os_rel_file="${RESTIC_FLEET_OS_RELEASE_FILE:-/etc/os-release}"
+                local _raw_id=""
+                local _raw_ver_id=""
+                _raw_id="$(_backup::kv_value "${_os_rel_file}" "ID" || true)"
+                _raw_id="$(restic-fleet::common::trim_ws "${_raw_id}")"
+                if [[ -n "${_raw_id}" ]]; then
+                    _os_name="$(_backup::lower_ascii "${_raw_id}")"
+                else
+                    _os_name="linux"
+                fi
+                _raw_ver_id="$(_backup::kv_value "${_os_rel_file}" "VERSION_ID" || true)"
+                _raw_ver_id="$(restic-fleet::common::trim_ws "${_raw_ver_id}")"
+                _os_ver="${_raw_ver_id:-unknown}"
+                ;;
+        esac
+
+        BACKUP_TAG_OS_NAME="${_os_name}"
+        BACKUP_TAG_OS_VERSION="${_os_name}:${_os_ver}"
+        export BACKUP_TAG_OS_NAME BACKUP_TAG_OS_VERSION
+    }
+
+    # Print sorted top-level included/excluded scope entries for <folder> [exclude-file|-] [extras...].
+    # Enumerates immediate children of <folder> using "find -mindepth 1 -maxdepth 1"
+    # (sorted under LC_ALL=C) and labels each entry "[+]" or "[-] ... (excluded)"
+    # against parsed exclude entries. Intended for .conf.backup.<conf> files so
+    # backup logs show the active scope before restic runs.
+    #
+    # Matching is exact against the normalized full entry path (collapsing any
+    # leading "//" produced when <folder> is "/") or its basename; it does not
+    # emulate full restic glob syntax. Extra positional paths after exclude-file are
+    # appended verbatim as "[+]" without filesystem checks or exclude matching.
+    #
+    # In "--style auto", picks "ansi" (dim gray) on a TTY unless NO_COLOR is set;
+    # otherwise duplicates fd 1 before command substitution and compares its
+    # <dev>:<ino> against JOURNAL_STREAM to pick "journald" (<7> debug prefix) or
+    # "plain". Fails fast on unreadable/directory exclude files or invalid '$'
+    # variable syntax so broken exclude rules stop the backup job immediately.
+    # Globals:
+    #   NO_COLOR         When non-empty, suppresses ANSI styling in auto mode.
+    #   JOURNAL_STREAM   Compared against stdout <dev>:<ino> in auto mode.
+    #   HOME, XDG_*      Allowlisted variables expanded inside exclude-file.
+    # Arguments:
+    #   --follow-root     Pass -H to find (for symlinked roots such as macOS /srv).
+    #   --sudo            Prefix find with sudo and skip local [ -d <folder> ] check.
+    #   --home <dir>      Override $HOME (and unset XDG_*_HOME defaults) when
+    #                     expanding exclude-file entries, without mutating caller
+    #                     HOME or overriding explicitly exported XDG_*_HOME vars
+    #                     (also accepts --home=<dir>; must be non-empty).
+    #   --style <mode>    Output style: auto (default), ansi, journald, or plain
+    #                     (also accepts --style=<mode>).
+    #   --                End option parsing.
+    #   <folder>          Required target directory to enumerate.
+    #   [exclude-file|-]  Optional exclude file path, or "-" / "" to skip parsing.
+    #   [extra-files...]  Optional additional paths printed unconditionally as "[+]".
+    # Outputs:
+    #   Writes header and sorted scope lines to stdout; diagnostics go to stderr.
+    # Side effects:
+    #   Invokes find (and optionally sudo, stat, and sort) to inspect <folder>.
+    # Returns:
+    #   0 on success.
+    #   1 on unknown option, missing/empty --home, missing/invalid --style, missing
+    #     or non-directory <folder> (unless --sudo), unreadable or malformed exclude
+    #     file, or find failure.
+    restic-fleet::backup::preview() {
+        local _follow_root=0
+        local _use_sudo=0
+        local _has_home=0
+        local _home_override=""
+        local _style="auto"
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --follow-root)
+                    _follow_root=1
+                    shift
+                    ;;
+                --sudo)
+                    _use_sudo=1
+                    shift
+                    ;;
+                --home)
+                    if [[ $# -lt 2 || -z "${2}" ]]; then
+                        restic-fleet::common::err \
+                            "restic-fleet::backup::preview option $1 requires a non-empty directory."
+                        return 1
+                    fi
+                    _has_home=1
+                    _home_override="$2"
+                    shift 2
+                    ;;
+                --home=*)
+                    _home_override="${1#--home=}"
+                    if [[ -z "${_home_override}" ]]; then
+                        restic-fleet::common::err \
+                            "restic-fleet::backup::preview option --home requires a non-empty directory."
+                        return 1
+                    fi
+                    _has_home=1
+                    shift
+                    ;;
+                --style)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err \
+                            "restic-fleet::backup::preview option $1 requires a value (auto, ansi, journald, or plain)."
+                        return 1
+                    fi
+                    _style="$2"
+                    shift 2
+                    ;;
+                --style=*)
+                    _style="${1#--style=}"
+                    shift
+                    ;;
+                --)
+                    shift
+                    break
+                    ;;
+                -*)
+                    restic-fleet::common::err "Unknown option for restic-fleet::backup::preview: $1"
+                    return 1
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+
+        case "${_style}" in
+            auto | ansi | journald | plain) ;;
+            *)
+                restic-fleet::common::err \
+                    "Invalid style for restic-fleet::backup::preview" \
+                    "(expected auto, ansi, journald, or plain): ${_style}"
+                return 1
+                ;;
+        esac
+
+        if [[ $# -lt 1 || -z "${1:-}" ]]; then
+            restic-fleet::common::err "restic-fleet::backup::preview requires a target folder."
+            return 1
+        fi
+
+        local _folder="$1"
+        shift
+
+        local _exclude_file=""
+        if [[ $# -gt 0 ]]; then
+            _exclude_file="$1"
+            shift
+        fi
+
+        local -a _extra_files=()
+        if [[ $# -gt 0 ]]; then
+            _extra_files=("$@")
+        fi
+
+        local -a _excludes=()
+        if [[ -n "${_exclude_file}" && "${_exclude_file}" != "-" ]]; then
+            if [[ ! -r "${_exclude_file}" || -d "${_exclude_file}" ]]; then
+                restic-fleet::common::err "Exclude file does not exist or is not readable: ${_exclude_file}"
+                return 1
+            fi
+            local _parse_home=""
+            if [[ "${_has_home}" -eq 1 ]]; then
+                _parse_home="${_home_override}"
+            fi
+            local _parsed_excludes=""
+            if ! _parsed_excludes="$(_backup::parse_excludes "${_exclude_file}" "${_parse_home}")"; then
+                restic-fleet::common::err "Failed to parse exclude file: ${_exclude_file}"
+                return 1
+            fi
+            if [[ -n "${_parsed_excludes}" ]]; then
+                mapfile -t _excludes <<<"${_parsed_excludes}"
+            fi
+        fi
+
+        if [[ "${_use_sudo}" -eq 0 && ! -d "${_folder}" ]]; then
+            restic-fleet::common::err "Backup scope folder does not exist or is not a directory: ${_folder}"
+            return 1
+        fi
+
+        local _effective_style="${_style}"
+        if [[ "${_effective_style}" == "auto" ]]; then
+            if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+                _effective_style="ansi"
+            elif [[ -n "${JOURNAL_STREAM:-}" ]]; then
+                local _backup_fd=""
+                local _stdout_id=""
+                # Duplicate stdout because command substitution redirects fd 1 to a pipe.
+                if exec {_backup_fd}>&1; then
+                    _stdout_id="$(_backup::stdout_dev_ino "${_backup_fd}" || true)"
+                    exec {_backup_fd}>&-
+                fi
+                if [[ -n "${_stdout_id}" && "${_stdout_id}" == "${JOURNAL_STREAM}" ]]; then
+                    _effective_style="journald"
+                else
+                    _effective_style="plain"
+                fi
+            else
+                _effective_style="plain"
+            fi
+        fi
+
+        local _prefix=""
+        local _suffix=""
+        case "${_effective_style}" in
+            ansi)
+                _prefix=$'\033[0;38;5;245m'
+                _suffix=$'\033[0m'
+                ;;
+            journald)
+                _prefix='<7>'
+                ;;
+        esac
+
+        local _find_root
+        _find_root="$(restic-fleet::common::strip_slashes "${_folder}")"
+
+        local -a _find_cmd=()
+        if [[ "${_use_sudo}" -eq 1 ]]; then
+            _find_cmd+=(sudo)
+        fi
+        _find_cmd+=(find)
+        if [[ "${_follow_root}" -eq 1 ]]; then
+            _find_cmd+=(-H)
+        fi
+        _find_cmd+=("${_find_root}" -mindepth 1 -maxdepth 1)
+
+        local _raw_entries=""
+        if ! _raw_entries="$("${_find_cmd[@]}")"; then
+            restic-fleet::common::err "Failed to enumerate top-level entries for: ${_folder}"
+            return 1
+        fi
+
+        local -a _entries=()
+        if [[ -n "${_raw_entries}" ]]; then
+            mapfile -t _entries < <(printf '%s\n' "${_raw_entries}" | LC_ALL=C sort)
+        fi
+
+        printf "Top-level backup scope for '%s':\n" "${_folder}"
+
+        local _entry _base _pat _is_excluded
+        for _entry in ${_entries[@]+"${_entries[@]}"}; do
+            [[ -n "${_entry}" ]] || continue
+            while [[ "${_entry}" == //* ]]; do
+                _entry="${_entry#/}"
+            done
+            _base="${_entry##*/}"
+            _is_excluded=0
+            for _pat in ${_excludes[@]+"${_excludes[@]}"}; do
+                if [[ "${_entry}" == "${_pat}" || "${_base}" == "${_pat}" ]]; then
+                    _is_excluded=1
+                    break
+                fi
+            done
+            if [[ "${_is_excluded}" -eq 1 ]]; then
+                printf '%s  [-] %-24s (excluded)%s\n' "${_prefix}" "${_entry}" "${_suffix}"
+            else
+                printf '  [+] %s\n' "${_entry}"
+            fi
+        done
+
+        local _extra
+        for _extra in ${_extra_files[@]+"${_extra_files[@]}"}; do
+            [[ -n "${_extra}" ]] || continue
+            printf '  [+] %s\n' "${_extra}"
+        done
+    }
+
+    # Build BACKUP_ARGS_{BACKUP,COMPARE,FORGET,STATS} arrays from structured options.
+    # Validates retention counts and flag inputs, resolves tag prefix, host name,
+    # and OS tags, unsets any prior definitions, and assigns the four indexed
+    # argument arrays read in-process by restic-fleet backup:
+    #   - BACKUP_ARGS_BACKUP: (--exclude-caches --cleanup-cache
+    #     --host <host> --tag <prefix>,<os_name>,<os_version>[,<extra_tags>]
+    #     [<exclude_flag> <exclude_file>] [<targets...>])
+    #   - BACKUP_ARGS_COMPARE / BACKUP_ARGS_STATS:
+    #     (--host <host> --tag <prefix>,<os_name>)
+    #   - BACKUP_ARGS_FORGET: (retention flags --group-by <group_by> --host <host>
+    #     [--keep-tag <tag>] --tag <prefix>,<os_name>) (intentionally omits --prune;
+    #     BACKUP_PRUNE_MODE in restic-fleet backup controls pruning).
+    #
+    # --group-by defaults to "host" rather than "host,tags" because --host and
+    # --tag <prefix>,<os_name> already isolate each config, keeping OS upgrades,
+    # BACKUP_EXTRA_TAGS changes, and ephemeral dump paths in one continuous
+    # retention group. BACKUP_EXTRA_TAGS is trimmed of outer whitespace and
+    # commas and appended only to BACKUP_ARGS_BACKUP so query tags remain stable.
+    #
+    # Each option and target path is stored as its own array element (unexported,
+    # since .conf.backup.* files are sourced in-process without set -a), preserving
+    # spaces and glob characters intact. Append extra flags after the call with
+    # BACKUP_ARGS_BACKUP+=(--one-file-system). To override OS tags, set both
+    # BACKUP_TAG_OS_NAME and BACKUP_TAG_OS_VERSION to non-empty strings before
+    # calling; otherwise detect_os_tags runs automatically.
+    # Globals:
+    #   RESTIC_FLEET_CONF_NAME  Read as tag-prefix fallback; updated and exported
+    #                           when --conf-name is non-empty.
+    #   BACKUP_TAG_OS_NAME      Auto-detected via detect_os_tags if empty.
+    #   BACKUP_TAG_OS_VERSION   Auto-detected via detect_os_tags if empty.
+    #   BACKUP_EXTRA_TAGS       Optional comma-separated tags for backup only.
+    #   BACKUP_ARGS_BACKUP      Unset and assigned as an indexed array.
+    #   BACKUP_ARGS_COMPARE     Unset and assigned as an indexed array.
+    #   BACKUP_ARGS_FORGET      Unset and assigned as an indexed array.
+    #   BACKUP_ARGS_STATS       Unset and assigned as an indexed array.
+    # Arguments (all named options accept --opt value or --opt=value):
+    #   --conf-name <name>         Sets RESTIC_FLEET_CONF_NAME; default for --tag-prefix.
+    #   --host <host>              Snapshot host (default: common::host_name).
+    #   --tag-prefix <prefix>      Primary tag (falls back to --conf-name, then
+    #                              RESTIC_FLEET_CONF_NAME; required if all are empty).
+    #   --exclude-file <path>      Optional exclude file added to backup args;
+    #                              may be repeated in order (empty values skipped).
+    #   --exclude-flag <flag>      Exclude flag name (default --iexclude-file;
+    #                              must be non-empty).
+    #   --group-by <spec>          Forget grouping (default host; must be non-empty
+    #                              and contain no whitespace).
+    #   --keep-tag <tag>           Protected tag (default keep; pass "" to omit).
+    #   --keep-last <n>            Keep last N snapshots (default 10; integer >= 0).
+    #   --keep-daily <n>           Keep daily snapshots (default 7; integer >= 0).
+    #   --keep-weekly <n>          Keep weekly snapshots (default 4; integer >= 0).
+    #   --keep-monthly <n>         Keep monthly snapshots (default 12; integer >= 0).
+    #   --keep-yearly <n>          Keep yearly snapshots (default 5; integer >= 0).
+    #   --                         End option parsing.
+    #   [targets...]               Positional backup paths appended to backup args.
+    # Side effects:
+    #   May invoke detect_os_tags and common::host_name; unsets and sets
+    #   BACKUP_ARGS_* arrays (and exports RESTIC_FLEET_CONF_NAME when --conf-name
+    #   is given).
+    # Returns:
+    #   0 on success.
+    #   1 on unknown option, missing option value, non-integer --keep-*, empty
+    #     --exclude-flag, empty or whitespace-containing --group-by, missing tag
+    #     prefix, empty host name, readonly BACKUP_ARGS_*, or detect_os_tags
+    #     failure.
+    restic-fleet::backup::build_standard_args() {
+        local _conf_name=""
+        local _host=""
+        local _tag_prefix=""
+        local -a _exclude_files=()
+        local _exclude_flag="--iexclude-file"
+        local _group_by="host"
+        local _keep_tag="keep"
+        local _keep_last="10"
+        local _keep_daily="7"
+        local _keep_weekly="4"
+        local _keep_monthly="12"
+        local _keep_yearly="5"
+        local -a _targets=()
+
+        local _opt _val
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --conf-name | --host | --tag-prefix | --exclude-file | --exclude-flag | \
+                    --group-by | --keep-tag | --keep-last | --keep-daily | --keep-weekly | \
+                    --keep-monthly | --keep-yearly)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err \
+                            "restic-fleet::backup::build_standard_args option $1 requires a value."
+                        return 1
+                    fi
+                    _opt="$1"
+                    _val="$2"
+                    shift 2
+                    ;;
+                --conf-name=* | --host=* | --tag-prefix=* | --exclude-file=* | --exclude-flag=* | \
+                    --group-by=* | --keep-tag=* | --keep-last=* | --keep-daily=* | --keep-weekly=* | \
+                    --keep-monthly=* | --keep-yearly=*)
+                    _opt="${1%%=*}"
+                    _val="${1#*=}"
+                    shift
+                    ;;
+                --)
+                    shift
+                    if [[ $# -gt 0 ]]; then
+                        _targets+=("$@")
+                    fi
+                    break
+                    ;;
+                -*)
+                    restic-fleet::common::err "Unknown option for restic-fleet::backup::build_standard_args: $1"
+                    return 1
+                    ;;
+                *)
+                    _targets+=("$1")
+                    shift
+                    continue
+                    ;;
+            esac
+
+            case "${_opt}" in
+                --conf-name) _conf_name="${_val}" ;;
+                --host) _host="${_val}" ;;
+                --tag-prefix) _tag_prefix="${_val}" ;;
+                --exclude-file) _exclude_files+=("${_val}") ;;
+                --exclude-flag) _exclude_flag="${_val}" ;;
+                --group-by) _group_by="${_val}" ;;
+                --keep-tag) _keep_tag="${_val}" ;;
+                --keep-last) _keep_last="${_val}" ;;
+                --keep-daily) _keep_daily="${_val}" ;;
+                --keep-weekly) _keep_weekly="${_val}" ;;
+                --keep-monthly) _keep_monthly="${_val}" ;;
+                --keep-yearly) _keep_yearly="${_val}" ;;
+            esac
+        done
+
+        local _opt_pair _opt_name _opt_val
+        for _opt_pair in \
+            "--keep-last:${_keep_last}" \
+            "--keep-daily:${_keep_daily}" \
+            "--keep-weekly:${_keep_weekly}" \
+            "--keep-monthly:${_keep_monthly}" \
+            "--keep-yearly:${_keep_yearly}"; do
+            _opt_name="${_opt_pair%%:*}"
+            _opt_val="${_opt_pair#*:}"
+            if [[ ! "${_opt_val}" =~ ^[0-9]+$ ]]; then
+                restic-fleet::common::err \
+                    "restic-fleet::backup::build_standard_args ${_opt_name} must be a non-negative integer: ${_opt_val}"
+                return 1
+            fi
+        done
+
+        if [[ -z "${_exclude_flag}" ]]; then
+            restic-fleet::common::err "restic-fleet::backup::build_standard_args --exclude-flag must not be empty."
+            return 1
+        fi
+
+        if [[ -z "${_group_by}" || "${_group_by}" == *[[:space:]]* ]]; then
+            restic-fleet::common::err \
+                "restic-fleet::backup::build_standard_args --group-by must not be empty or whitespace."
+            return 1
+        fi
+
+        if [[ -z "${_tag_prefix}" ]]; then
+            _tag_prefix="${_conf_name:-${RESTIC_FLEET_CONF_NAME:-}}"
+        fi
+        if [[ -z "${_tag_prefix}" ]]; then
+            restic-fleet::common::err "restic-fleet::backup::build_standard_args requires --tag-prefix or --conf-name."
+            return 1
+        fi
+
+        if [[ -z "${_host}" ]]; then
+            _host="$(restic-fleet::common::host_name)"
+        fi
+        if [[ -z "${_host}" ]]; then
+            restic-fleet::common::err "restic-fleet::backup::build_standard_args could not determine host name."
+            return 1
+        fi
+
+        if [[ -z "${BACKUP_TAG_OS_NAME:-}" || -z "${BACKUP_TAG_OS_VERSION:-}" ]]; then
+            restic-fleet::backup::detect_os_tags || return 1
+        fi
+
+        local _query_tags="${_tag_prefix},${BACKUP_TAG_OS_NAME}"
+        local _backup_tags="${_tag_prefix},${BACKUP_TAG_OS_NAME},${BACKUP_TAG_OS_VERSION}"
+        local _extra_tags="${BACKUP_EXTRA_TAGS:-}"
+        _extra_tags="${_extra_tags#"${_extra_tags%%[![:space:],]*}"}"
+        _extra_tags="${_extra_tags%"${_extra_tags##*[![:space:],]}"}"
+        if [[ -n "${_extra_tags}" ]]; then
+            _backup_tags="${_backup_tags},${_extra_tags}"
+        fi
+
+        local -a _backup_parts=(
+            --exclude-caches
+            --cleanup-cache
+            --host "${_host}"
+            --tag "${_backup_tags}"
+        )
+        local _ef
+        for _ef in ${_exclude_files[@]+"${_exclude_files[@]}"}; do
+            if [[ -n "${_ef}" ]]; then
+                _backup_parts+=("${_exclude_flag}" "${_ef}")
+            fi
+        done
+        _backup_parts+=(${_targets[@]+"${_targets[@]}"})
+
+        local -a _prune_parts=(
+            --keep-last "${_keep_last}"
+            --keep-daily "${_keep_daily}"
+            --keep-weekly "${_keep_weekly}"
+            --keep-monthly "${_keep_monthly}"
+            --keep-yearly "${_keep_yearly}"
+            --group-by "${_group_by}"
+            --host "${_host}"
+        )
+        if [[ -n "${_keep_tag}" ]]; then
+            _prune_parts+=(--keep-tag "${_keep_tag}")
+        fi
+        _prune_parts+=(--tag "${_query_tags}")
+
+        unset -v BACKUP_ARGS_BACKUP BACKUP_ARGS_COMPARE BACKUP_ARGS_FORGET BACKUP_ARGS_STATS || return 1
+        # shellcheck disable=SC2034
+        BACKUP_ARGS_BACKUP=("${_backup_parts[@]}")
+        # shellcheck disable=SC2034
+        BACKUP_ARGS_COMPARE=(--host "${_host}" --tag "${_query_tags}")
+        # shellcheck disable=SC2034
+        BACKUP_ARGS_FORGET=("${_prune_parts[@]}")
+        # shellcheck disable=SC2034
+        BACKUP_ARGS_STATS=(--host "${_host}" --tag "${_query_tags}")
+
+        if [[ -n "${_conf_name}" ]]; then
+            RESTIC_FLEET_CONF_NAME="${_conf_name}"
+            export RESTIC_FLEET_CONF_NAME
+        fi
+    }
+
+    # Create a private 0700 staging directory and register it for EXIT cleanup.
+    # Picks the first existing, writable, non-world-writable base from
+    # XDG_RUNTIME_DIR, /run, and XDG_CACHE_HOME (default $HOME/.cache when HOME is
+    # set). Creates and validates both <base>/restic-fleet-stage and
+    # <base>/restic-fleet-stage/<name> as non-symlink directories owned by the
+    # current user with mode 0700. Only the <name> leaf directory is registered via
+    # config::register_temp_file (when loaded) so concurrent jobs do not delete
+    # each other's files.
+    #
+    # Sets BACKUP_STAGE_DIR directly so callers and shellcheck -x can reference it
+    # without namerefs, printf -v, or subshells (keeping BACKUP_TEMP_FILES updates
+    # in the caller's shell).
+    # Globals:
+    #   XDG_RUNTIME_DIR, XDG_CACHE_HOME, HOME  Candidate staging bases.
+    #   BACKUP_STAGE_DIR                       Set to the created leaf directory.
+    #   BACKUP_TEMP_FILES                      Updated via config::register_temp_file
+    #                                          when restic-fleet config API is loaded.
+    # Arguments:
+    #   $1  Safe leaf directory name (^[A-Za-z0-9._-]+$, not ".", "..", or "-*").
+    # Side effects:
+    #   Creates/chmods <base>/restic-fleet-stage[/<name>], registers the leaf path
+    #   for cleanup when restic-fleet config API is loaded, and sets BACKUP_STAGE_DIR.
+    # Returns:
+    #   0 on success; 1 on invalid argument, no safe base directory, or unsafe
+    #   existing path (symlink, non-directory, or not owned by the current user).
+    restic-fleet::backup::create_stage_dir() {
+        if [[ $# -ne 1 ]]; then
+            restic-fleet::common::err "Usage: restic-fleet::backup::create_stage_dir <name>"
+            return 1
+        fi
+
+        local _name="$1"
+        local _name_re='^[A-Za-z0-9._-]+$'
+        if [[ -z "${_name}" || "${_name}" == "." || "${_name}" == ".." ||
+            "${_name}" == -* || ! "${_name}" =~ ${_name_re} ]]; then
+            restic-fleet::common::err "Invalid staging directory name: ${_name}"
+            return 1
+        fi
+
+        local _base=""
+        local _cand
+        local _cache_default="${HOME:+${HOME}/.cache}"
+        for _cand in "${XDG_RUNTIME_DIR:-}" "/run" "${XDG_CACHE_HOME:-${_cache_default}}"; do
+            [[ -n "${_cand}" && -d "${_cand}" && -w "${_cand}" ]] || continue
+            if [[ -n "$(find -L "${_cand}" -maxdepth 0 -prune ! -perm -0002 2>/dev/null)" ]]; then
+                _base="$(restic-fleet::common::strip_slashes "${_cand}")"
+                [[ "${_base}" == "/" ]] && _base=""
+                break
+            fi
+        done
+        if [[ -z "${_base}" ]]; then
+            restic-fleet::common::err "No writable non-world-writable staging directory found."
+            return 1
+        fi
+
+        local _root="${_base}/restic-fleet-stage"
+        local _dir="${_root}/${_name}"
+        local _path
+        for _path in "${_root}" "${_dir}"; do
+            if [[ -e "${_path}" || -L "${_path}" ]]; then
+                if [[ -L "${_path}" || ! -d "${_path}" || ! -O "${_path}" ]]; then
+                    restic-fleet::common::err "Unsafe staging directory: ${_path}"
+                    return 1
+                fi
+            fi
+            install -d -m 0700 -- "${_path}" || return 1
+            if [[ -L "${_path}" || ! -d "${_path}" || ! -O "${_path}" ]]; then
+                restic-fleet::common::err "Unsafe staging directory: ${_path}"
+                return 1
+            fi
+            chmod -- 0700 "${_path}" || return 1
+        done
+
+        if declare -F restic-fleet::config::register_temp_file >/dev/null 2>&1; then
+            restic-fleet::config::register_temp_file "${_dir}"
+        fi
+
+        # shellcheck disable=SC2034
+        BACKUP_STAGE_DIR="${_dir}"
+    }
+fi
+
+###############################################################################
+# Folded config API (restic-fleet::config::register_temp_file, _config::*)
+###############################################################################
+if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
+    _RESTIC_FLEET_CONFIG_LOADED=1
+
+    RESTIC_FLEET_CONFIG_DIR="${RESTIC_FLEET_CONFIG_DIR:-}"
+    RESTIC_FLEET_ENV_FILE="${RESTIC_FLEET_ENV_FILE:-}"
+    RESTIC_FLEET_CONF_FILE="${RESTIC_FLEET_CONF_FILE:-}"
+    RESTIC_FLEET_ENV_NAME="${RESTIC_FLEET_ENV_NAME:-}"
+    RESTIC_FLEET_CONF_NAME="${RESTIC_FLEET_CONF_NAME:-}"
+    RESTIC_FLEET_INSTANCE="${RESTIC_FLEET_INSTANCE:-}"
+    RESTIC_FLEET_FROM_ENV_FILE="${RESTIC_FLEET_FROM_ENV_FILE:-}"
+    RESTIC_FLEET_FROM_ENV_NAME="${RESTIC_FLEET_FROM_ENV_NAME:-}"
+    if ! declare -p BACKUP_EXTRA_ARGS >/dev/null 2>&1; then
+        BACKUP_EXTRA_ARGS=()
+    fi
+    if ! declare -p BACKUP_TEMP_FILES >/dev/null 2>&1; then
+        BACKUP_TEMP_FILES=()
+    fi
+    _BACKUP_CONFIG_MODE=""
+
+    # Clear all RESTIC_FLEET_* config output globals, arrays, and _BACKUP_CONFIG_MODE.
+    _config::reset_state() {
+        RESTIC_FLEET_CONFIG_DIR=""
+        RESTIC_FLEET_ENV_FILE=""
+        RESTIC_FLEET_CONF_FILE=""
+        RESTIC_FLEET_ENV_NAME=""
+        RESTIC_FLEET_CONF_NAME=""
+        RESTIC_FLEET_INSTANCE=""
+        RESTIC_FLEET_FROM_ENV_FILE=""
+        RESTIC_FLEET_FROM_ENV_NAME=""
+        BACKUP_EXTRA_ARGS=()
+        BACKUP_TEMP_FILES=()
+        _BACKUP_CONFIG_MODE=""
+    }
+
+    # Reject empty names, path separators, ".", and ".." for derived identifiers.
+    _config::validate_safe_name() {
+        local _label="$1"
+        local _val="$2"
+        if [[ -z "${_val}" ]]; then
+            restic-fleet::common::err "${_label} must not be empty."
+            return 1
+        fi
+        if [[ "${_val}" == */* || "${_val}" == "." || "${_val}" == ".." ]]; then
+            restic-fleet::common::err "Invalid ${_label} (path separators not allowed): ${_val}"
+            return 1
+        fi
+    }
+
+    # Strip known prefix/suffix conventions from a file basename to derive a name.
+    _config::derive_name() {
+        local _caller="$1"
+        local _label="$2"
+        local _path="$3"
+        local _long_prefix="$4"
+        local _short_prefix="$5"
+        local _suffix="$6"
+
+        if [[ -z "${_path}" ]]; then
+            restic-fleet::common::err "${_caller} requires a file path."
+            return 1
+        fi
+        local _base _name
+        _base="$(basename -- "${_path}")"
+        case "${_base}" in
+            "${_long_prefix}"*) _name="${_base#"${_long_prefix}"}" ;;
+            "${_short_prefix}"*) _name="${_base#"${_short_prefix}"}" ;;
+            *"${_suffix}") _name="${_base%"${_suffix}"}" ;;
+            .*) _name="${_base#.}" ;;
+            *) _name="${_base}" ;;
+        esac
+        if [[ -z "${_name}" ]]; then
+            restic-fleet::common::err "Unable to derive ${_label} from path: ${_path}"
+            return 1
+        fi
+        printf '%s\n' "${_name}"
+    }
+
+    # Derive the repository environment name from an env file path.
+    # Strips ".env.restic." / ".env." prefixes or ".env" suffix while preserving
+    # dotted environment names (for example ".env.restic.s3.prod" -> "s3.prod").
+    # Arguments:
+    #   $1  Env file path (required).
+    # Outputs:
+    #   Writes the derived environment name to stdout.
+    # Returns:
+    #   0 on success; 1 if the path is empty or yields an empty name.
+    restic-fleet::config::derive_env_name() {
+        _config::derive_name "restic-fleet::config::derive_env_name" "environment name" "${1:-}" \
+            ".env.restic." ".env." ".env"
+    }
+
+    # Internal wrapper retained for callers referencing _config::derive_env_name.
+    _config::derive_env_name() {
+        restic-fleet::config::derive_env_name "${1:-}"
+    }
+
+    # Derive the backup config name from a backup config file path.
+    _config::derive_conf_name() {
+        _config::derive_name "_config::derive_conf_name" "backup config name" "${1:-}" \
+            ".conf.backup." ".conf." ".conf"
+    }
+
+    # Resolve "<conf>-<env>" via longest matching .conf.backup.* prefix in config_dir.
+    _config::resolve_instance() {
+        local _config_dir="${1:-}"
+        local _instance="${2:-}"
+
+        if [[ -z "${_config_dir}" || ! -d "${_config_dir}" ]]; then
+            restic-fleet::common::err "Config directory does not exist: ${_config_dir}"
+            return 1
+        fi
+        _config_dir="$(restic-fleet::common::strip_slashes "${_config_dir}")"
+        _config::validate_safe_name "instance" "${_instance}" || return 1
+
+        local -a _conf_names=()
+        local _entry _name
+        for _entry in "${_config_dir}"/.conf.backup.*; do
+            [[ -f "${_entry}" ]] || continue
+            _name="${_entry##*/.conf.backup.}"
+            [[ -n "${_name}" ]] || continue
+            _conf_names+=("${_name}")
+        done
+
+        if [[ "${#_conf_names[@]}" -eq 0 ]]; then
+            restic-fleet::common::err "No .conf.backup.* files found in config directory: ${_config_dir}"
+            return 1
+        fi
+
+        # Sort longest config name first so "srv-db" matches before "srv".
+        local -a sorted_names=()
+        mapfile -t sorted_names < <(
+            for _name in "${_conf_names[@]}"; do
+                printf '%d\t%s\n' "${#_name}" "${_name}"
+            done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | cut -f2-
+        )
+
+        local _rest _env_candidate _conf_candidate
+        for _name in "${sorted_names[@]}"; do
+            [[ "${_instance}" == "${_name}-"* ]] || continue
+            _rest="${_instance#"${_name}-"}"
+            [[ -n "${_rest}" ]] || continue
+            _config::validate_safe_name "env" "${_rest}" >/dev/null 2>&1 || continue
+            _env_candidate="${_config_dir}/.env.restic.${_rest}"
+            _conf_candidate="${_config_dir}/.conf.backup.${_name}"
+            if [[ -f "${_conf_candidate}" && -f "${_env_candidate}" ]]; then
+                RESTIC_FLEET_CONFIG_DIR="${_config_dir}"
+                RESTIC_FLEET_CONF_NAME="${_name}"
+                RESTIC_FLEET_ENV_NAME="${_rest}"
+                RESTIC_FLEET_CONF_FILE="${_conf_candidate}"
+                RESTIC_FLEET_ENV_FILE="${_env_candidate}"
+                RESTIC_FLEET_INSTANCE="${_instance}"
+                return 0
+            fi
+        done
+
+        restic-fleet::common::err "Unable to resolve instance '${_instance}' in config directory: ${_config_dir}"
+        return 1
+    }
+
+    # Verify that a required file path is non-empty and exists as a regular file.
+    _config::require_file() {
+        local path="$1"
+        local missing_msg="$2"
+        local not_found_msg="$3"
+
+        if [[ -z "${path}" ]]; then
+            restic-fleet::common::err "${missing_msg}"
+            return 1
+        fi
+        if [[ ! -f "${path}" ]]; then
+            restic-fleet::common::err "${not_found_msg}: ${path}"
+            return 1
+        fi
+    }
+
+    # Fail if parse_args left any unrecognized or passthrough arguments.
+    _config::reject_extra_args() {
+        if [[ "${#BACKUP_EXTRA_ARGS[@]}" -gt 0 ]]; then
+            restic-fleet::common::err "Unexpected arguments: ${BACKUP_EXTRA_ARGS[*]}"
+            return 1
+        fi
+    }
+
+    # Parse mode-specific config CLI flags without sourcing any config files.
+    _config::parse_args() {
+        local _mode="${1:-}"
+        case "${_mode}" in
+            backup | stats | check | prune | env | copy)
+                shift
+                ;;
+            *)
+                restic-fleet::common::err "Unsupported config mode: ${_mode}"
+                return 1
+                ;;
+        esac
+
+        _config::reset_state
+        _BACKUP_CONFIG_MODE="${_mode}"
+
+        local _config_dir=""
+        local _instance=""
+        local _env_file_opt=""
+        local _conf_file_opt=""
+        local _conf_name_opt=""
+        local _from_env_file_opt=""
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --)
+                    BACKUP_EXTRA_ARGS+=("$@")
+                    break
+                    ;;
+                --config-dir=* | --instance=* | --env-file=* | --conf-file=* | --backup-conf-name=* | \
+                    --from-env-file=*)
+                    set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                    ;;
+            esac
+            case "$1" in
+                --config-dir)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _config_dir="$2"
+                    shift 2
+                    ;;
+                --instance)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _instance="$2"
+                    shift 2
+                    ;;
+                --env-file)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _env_file_opt="$2"
+                    shift 2
+                    ;;
+                --conf-file)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _conf_file_opt="$2"
+                    shift 2
+                    ;;
+                --backup-conf-name)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _conf_name_opt="$2"
+                    shift 2
+                    ;;
+                --from-env-file)
+                    restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || return 1
+                    _from_env_file_opt="$2"
+                    shift 2
+                    ;;
+                *)
+                    BACKUP_EXTRA_ARGS+=("$1")
+                    shift
+                    ;;
+            esac
+        done
+
+        case "${_mode}" in
+            backup | stats)
+                if [[ -n "${_instance}" && -z "${_config_dir}" ]]; then
+                    restic-fleet::common::err "--instance requires --config-dir."
+                    return 1
+                fi
+                if [[ -n "${_config_dir}" && -z "${_instance}" ]]; then
+                    restic-fleet::common::err "--config-dir requires --instance."
+                    return 1
+                fi
+                if [[ -n "${_instance}" ]] && { [[ -n "${_env_file_opt}" || -n "${_conf_file_opt}" ]]; }; then
+                    restic-fleet::common::err "Cannot combine --config-dir/--instance with --env-file or --conf-file."
+                    return 1
+                fi
+                if [[ -n "${_config_dir}" ]]; then
+                    _config_dir="$(restic-fleet::common::strip_slashes "${_config_dir}")"
+                    if [[ ! -d "${_config_dir}" ]]; then
+                        restic-fleet::common::err "Config directory does not exist: ${_config_dir}"
+                        return 1
+                    fi
+                fi
+
+                if [[ -n "${_instance}" ]]; then
+                    _config::resolve_instance "${_config_dir}" "${_instance}" || return 1
+                    if [[ -n "${_conf_name_opt}" ]]; then
+                        _config::validate_safe_name "backup-conf-name" "${_conf_name_opt}" || return 1
+                        RESTIC_FLEET_CONF_NAME="${_conf_name_opt}"
+                    fi
+                else
+                    if [[ -n "${_env_file_opt}" ]]; then
+                        RESTIC_FLEET_ENV_FILE="${_env_file_opt}"
+                        RESTIC_FLEET_ENV_NAME="$(
+                            _config::derive_env_name "${_env_file_opt}"
+                        )" || return 1
+                    fi
+                    if [[ -n "${_conf_file_opt}" ]]; then
+                        RESTIC_FLEET_CONF_FILE="${_conf_file_opt}"
+                        RESTIC_FLEET_CONF_NAME="$(
+                            _config::derive_conf_name "${_conf_file_opt}"
+                        )" || return 1
+                    fi
+                    if [[ -n "${_conf_name_opt}" ]]; then
+                        _config::validate_safe_name "backup-conf-name" "${_conf_name_opt}" || return 1
+                        RESTIC_FLEET_CONF_NAME="${_conf_name_opt}"
+                    fi
+                    _config::require_file "${RESTIC_FLEET_ENV_FILE}" \
+                        "${_mode} mode requires --env-file or --config-dir with --instance." \
+                        "Environment file not found" || return 1
+                    if [[ "${_mode}" == "backup" ]]; then
+                        _config::require_file "${RESTIC_FLEET_CONF_FILE}" \
+                            "backup mode requires --conf-file or --config-dir with --instance." \
+                            "Backup config file not found" || return 1
+                    fi
+                    if [[ -z "${RESTIC_FLEET_CONF_NAME}" ]]; then
+                        restic-fleet::common::err \
+                            "${_mode} mode requires --backup-conf-name, --conf-file, or --config-dir with --instance."
+                        return 1
+                    fi
+                    RESTIC_FLEET_CONFIG_DIR="$(
+                        restic-fleet::common::strip_slashes "$(dirname -- "${RESTIC_FLEET_ENV_FILE}")"
+                    )"
+                    RESTIC_FLEET_INSTANCE="${RESTIC_FLEET_CONF_NAME}-${RESTIC_FLEET_ENV_NAME}"
+                fi
+                ;;
+            check | prune | env | copy)
+                if [[ -n "${_config_dir}" || -n "${_instance}" ]]; then
+                    restic-fleet::common::err \
+                        "${_mode} mode does not accept --config-dir or --instance; use --env-file."
+                    return 1
+                fi
+                if [[ -n "${_env_file_opt}" ]]; then
+                    RESTIC_FLEET_ENV_FILE="${_env_file_opt}"
+                    RESTIC_FLEET_ENV_NAME="$(_config::derive_env_name "${_env_file_opt}")" || return 1
+                    RESTIC_FLEET_INSTANCE="${RESTIC_FLEET_ENV_NAME}"
+                fi
+                _config::require_file "${RESTIC_FLEET_ENV_FILE}" \
+                    "${_mode} mode requires --env-file." \
+                    "Environment file not found" || return 1
+                RESTIC_FLEET_CONFIG_DIR="$(
+                    restic-fleet::common::strip_slashes "$(dirname -- "${RESTIC_FLEET_ENV_FILE}")"
+                )"
+
+                if [[ "${_mode}" == "copy" ]]; then
+                    if [[ -n "${_from_env_file_opt}" ]]; then
+                        RESTIC_FLEET_FROM_ENV_FILE="${_from_env_file_opt}"
+                        RESTIC_FLEET_FROM_ENV_NAME="$(
+                            _config::derive_env_name "${_from_env_file_opt}"
+                        )" || return 1
+                    fi
+                    _config::require_file "${RESTIC_FLEET_FROM_ENV_FILE}" \
+                        "copy mode requires --from-env-file." \
+                        "Source environment file not found" || return 1
+                fi
+                ;;
+        esac
+    }
+
+    # Source a .conf.backup.* file without set -a so shell-only vars stay unexported.
+    _config::source_conf_file() {
+        local _file="$1"
+        [[ "${_file}" == */* ]] || _file="./${_file}"
+        restic-fleet::common::assert_decrypted "${_file}" || return 1
+        restic-fleet::common::check_file_perms "${_file}" code || return 1
+        # shellcheck disable=SC1090
+        source "${_file}"
+    }
+
+    # Layer repository env and mode-specific config files, then parse REPO_RESTIC_CMD.
+    _config::load() {
+        if [[ -n "${1+x}" ]]; then
+            restic-fleet::common::err "Unexpected argument for _config::load: ${1:-}"
+            return 1
+        fi
+
+        local _mode="${_BACKUP_CONFIG_MODE:-backup}"
+
+        if [[ -z "${RESTIC_FLEET_ENV_FILE}" ]]; then
+            restic-fleet::common::err "RESTIC_FLEET_ENV_FILE is not set; call _config::parse_args first."
+            return 1
+        fi
+        restic-fleet::common::source_env_file "${RESTIC_FLEET_ENV_FILE}" || return 1
+
+        if [[ "${_mode}" == "backup" ]]; then
+            if [[ -z "${RESTIC_FLEET_CONF_FILE}" ]]; then
+                restic-fleet::common::err \
+                    "RESTIC_FLEET_CONF_FILE is not set; call _config::parse_args first."
+                return 1
+            fi
+            _config::source_conf_file "${RESTIC_FLEET_CONF_FILE}" || return 1
+        fi
+
+        if [[ "${_mode}" == "copy" ]]; then
+            if [[ -z "${RESTIC_FLEET_FROM_ENV_FILE}" ]]; then
+                restic-fleet::common::err \
+                    "RESTIC_FLEET_FROM_ENV_FILE is not set; call _config::parse_args first."
+                return 1
+            fi
+            restic-fleet::common::assert_decrypted "${RESTIC_FLEET_FROM_ENV_FILE}" || return 1
+            restic-fleet::common::check_file_perms "${RESTIC_FLEET_FROM_ENV_FILE}" secret || return 1
+        fi
+
+        _common::parse_restic_command || return 1
+    }
+
+    # Convenience wrapper running parse_args followed by load.
+    _config::init() {
+        _config::parse_args "$@" || return 1
+        _config::load || return 1
+    }
+
+    # Append non-empty temporary file or directory paths for EXIT cleanup.
+    restic-fleet::config::register_temp_file() {
+        local _path
+        for _path in "$@"; do
+            if [[ -n "${_path}" ]]; then
+                BACKUP_TEMP_FILES+=("${_path}")
+            fi
+        done
+    }
+
+    # Remove all registered temp paths while refusing unsafe targets.
+    _config::cleanup_temp_files() {
+        if [[ "${#BACKUP_TEMP_FILES[@]}" -eq 0 ]]; then
+            return 0
+        fi
+        local _path _norm
+        for _path in "${BACKUP_TEMP_FILES[@]}"; do
+            [[ -n "${_path}" ]] || continue
+            _norm="$(restic-fleet::common::strip_slashes "${_path}")"
+            case "${_norm}" in
+                "" | "/" | "." | "..")
+                    restic-fleet::common::warn "Refusing to remove unsafe temporary path: ${_path}"
+                    continue
+                    ;;
+            esac
+            if [[ -e "${_path}" || -L "${_path}" ]]; then
+                rm -rf -- "${_path}"
+            fi
+        done
+        BACKUP_TEMP_FILES=()
+    }
+
+    # Install an EXIT trap that invokes _config::cleanup_temp_files.
+    _config::install_temp_cleanup_trap() {
+        trap '_config::cleanup_temp_files' EXIT
+    }
+fi
+
+###############################################################################
+# Folded lock API (_lock::*)
+###############################################################################
+if [[ -z "${_RESTIC_FLEET_LOCK_LOADED:-}" ]]; then
+    _RESTIC_FLEET_LOCK_LOADED=1
+
+    REPO_LOCK_FILE="${REPO_LOCK_FILE:-}"
+    RESTIC_LOCK_FD="${RESTIC_LOCK_FD:-}"
+    REPO_LOCK_NONBLOCK="${REPO_LOCK_NONBLOCK:-false}"
+    REPO_LOCK_WAIT="${REPO_LOCK_WAIT:-}"
+    REPO_UNLOCK_TIMEOUT="${REPO_UNLOCK_TIMEOUT:-15}"
+    REPO_UNLOCK_ON_EXIT="${REPO_UNLOCK_ON_EXIT:-true}"
+    RESTIC_EXIT_CALLBACK="${RESTIC_EXIT_CALLBACK:-}"
+    RESTIC_EXIT_SIGNAL=""
+
+    _RESTIC_UNLOCK_ARMED="${_RESTIC_UNLOCK_ARMED:-0}"
+    _RESTIC_EXIT_TRAP_RAN=0
+    _RESTIC_LOCK_OWNER_PID=""
+    _RESTIC_PARENT_SIGNALS_DEFERRED=0
+    _RESTIC_SAVED_TRAP_INT=""
+    _RESTIC_SAVED_TRAP_TERM=""
+    _RESTIC_SAVED_TRAP_HUP=""
+    _RESTIC_LOCK_SYSTEM_DIRS="${_RESTIC_LOCK_SYSTEM_DIRS-/run/lock:/run:/var/run}"
+
+    # Resolve and ensure a 0700 user cache lock directory when creatable/writable.
+    _lock::resolve_user_cache_dir() {
+        local _cache_base=""
+        if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+            _cache_base="$(restic-fleet::common::strip_slashes "${XDG_CACHE_HOME}")"
+        elif [[ -n "${HOME:-}" ]]; then
+            local _home_clean=""
+            _home_clean="$(restic-fleet::common::strip_slashes "${HOME}")"
+            if [[ "${_home_clean}" == "/" ]]; then
+                _home_clean=""
+            fi
+            _cache_base="${_home_clean}/.cache"
+        else
+            return 1
+        fi
+
+        local _cache_dir="${_cache_base}/restic-fleet"
+        if [[ "${_cache_base}" == "/" ]]; then
+            _cache_dir="/restic-fleet"
+        fi
+
+        if [[ ! -e "${_cache_dir}" && ! -L "${_cache_dir}" ]]; then
+            if [[ -d "${_cache_base}" && -w "${_cache_base}" ]]; then
+                (umask 0077 && mkdir -p "${_cache_dir}") 2>/dev/null || return 1
+            elif [[ ! -e "${_cache_base}" && ! -L "${_cache_base}" ]]; then
+                local _cache_parent="."
+                if [[ "${_cache_base}" == */* ]]; then
+                    _cache_parent="${_cache_base%/*}"
+                    [[ -n "${_cache_parent}" ]] || _cache_parent="/"
+                fi
+                if [[ -d "${_cache_parent}" && -w "${_cache_parent}" ]]; then
+                    (umask 0077 && mkdir -p "${_cache_dir}") 2>/dev/null || return 1
+                else
+                    return 1
+                fi
+            else
+                return 1
+            fi
+        fi
+
+        if [[ ! -L "${_cache_dir}" && -d "${_cache_dir}" && -w "${_cache_dir}" && -O "${_cache_dir}" ]] &&
+            restic-fleet::common::dir_not_world_writable "${_cache_dir}"; then
+            printf '%s\n' "${_cache_dir}"
+            return 0
+        fi
+        return 1
+    }
+
+    # Resolve the local lock file path using explicit-then-runtime precedence.
+    _lock::resolve_file() {
+        local _explicit="${1:-}"
+        if [[ -n "${_explicit}" ]]; then
+            printf '%s\n' "${_explicit}"
+            return 0
+        fi
+        if [[ -n "${REPO_LOCK_FILE:-}" ]]; then
+            printf '%s\n' "${REPO_LOCK_FILE}"
+            return 0
+        fi
+
+        local _env_name="${RESTIC_FLEET_ENV_NAME:-default}"
+        _env_name="${_env_name//\//_}"
+
+        local _runtime_dir="${XDG_RUNTIME_DIR:-}"
+        if [[ -n "${_runtime_dir}" && -d "${_runtime_dir}" && -w "${_runtime_dir}" && -O "${_runtime_dir}" ]] &&
+            restic-fleet::common::dir_not_world_writable "${_runtime_dir}"; then
+            _runtime_dir="$(restic-fleet::common::strip_slashes "${_runtime_dir}")"
+            if [[ "${_runtime_dir}" == "/" ]]; then
+                _runtime_dir=""
+            fi
+            printf '%s/restic-fleet-%s.lock\n' "${_runtime_dir}" "${_env_name}"
+            return 0
+        fi
+
+        local _sys_dirs="${_RESTIC_LOCK_SYSTEM_DIRS-/run/lock:/run:/var/run}"
+        if [[ -n "${_sys_dirs}" ]]; then
+            local -a _sys_candidates=()
+            local _candidate=""
+            IFS=':' read -r -a _sys_candidates <<<"${_sys_dirs}" || true
+            for _candidate in ${_sys_candidates[@]+"${_sys_candidates[@]}"}; do
+                [[ -n "${_candidate}" ]] || continue
+                if [[ -d "${_candidate}" && -w "${_candidate}" ]] &&
+                    restic-fleet::common::dir_not_world_writable "${_candidate}"; then
+                    _candidate="$(restic-fleet::common::strip_slashes "${_candidate}")"
+                    if [[ "${_candidate}" == "/" ]]; then
+                        _candidate=""
+                    fi
+                    printf '%s/restic-fleet-%s.lock\n' "${_candidate}" "${_env_name}"
+                    return 0
+                fi
+            done
+        fi
+
+        local _cache_lock_dir=""
+        if _cache_lock_dir="$(_lock::resolve_user_cache_dir)"; then
+            printf '%s/restic-fleet-%s.lock\n' "${_cache_lock_dir}" "${_env_name}"
+            return 0
+        fi
+
+        printf '/tmp/restic-fleet-%s.lock\n' "${_env_name}"
+    }
+
+    # Acquire an exclusive flock on a dynamically allocated file descriptor.
+    _lock::acquire() {
+        if [[ -n "${1+x}" ]]; then
+            restic-fleet::common::err "Unexpected argument for _lock::acquire: ${1:-}"
+            return 1
+        fi
+
+        local _nonblock="${REPO_LOCK_NONBLOCK:-false}"
+        local _wait="${REPO_LOCK_WAIT:-}"
+
+        if [[ -n "${RESTIC_LOCK_FD:-}" && "${_RESTIC_LOCK_OWNER_PID:-}" == "${BASHPID}" ]]; then
+            restic-fleet::common::err \
+                "Lock already held on FD ${RESTIC_LOCK_FD} (${REPO_LOCK_FILE}); release before re-acquiring."
+            return 1
+        fi
+
+        if ! command -v flock >/dev/null 2>&1; then
+            restic-fleet::common::err "flock executable not found in PATH."
+            return 1
+        fi
+
+        if [[ -n "${_wait}" && ! "${_wait}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            restic-fleet::common::err "REPO_LOCK_WAIT must be a non-negative number: ${_wait}"
+            return 1
+        fi
+
+        local _lock_file
+        _lock_file="$(_lock::resolve_file)"
+
+        local _lock_dir="."
+        if [[ "${_lock_file}" == */* ]]; then
+            _lock_dir="${_lock_file%/*}"
+            if [[ -z "${_lock_dir}" ]]; then
+                _lock_dir="/"
+            fi
+        fi
+        if [[ ! -d "${_lock_dir}" || ! -w "${_lock_dir}" ]]; then
+            restic-fleet::common::err "Lock file directory does not exist or is not writable: ${_lock_dir}"
+            return 1
+        fi
+
+        if [[ -L "${_lock_file}" ]]; then
+            restic-fleet::common::err "Refusing symlinked lock file: ${_lock_file}"
+            return 1
+        fi
+        if [[ -e "${_lock_file}" ]]; then
+            if [[ ! -f "${_lock_file}" ]]; then
+                restic-fleet::common::err "Refusing non-regular lock file: ${_lock_file}"
+                return 1
+            fi
+            if [[ ! -O "${_lock_file}" ]]; then
+                restic-fleet::common::err "Refusing lock file not owned by current user: ${_lock_file}"
+                return 1
+            fi
+        fi
+
+        REPO_LOCK_FILE="${_lock_file}"
+        if ! exec {RESTIC_LOCK_FD}>>"${REPO_LOCK_FILE}"; then
+            RESTIC_LOCK_FD=""
+            restic-fleet::common::err "Failed to open lock file: ${REPO_LOCK_FILE}"
+            return 1
+        fi
+
+        if [[ -L "${REPO_LOCK_FILE}" || ! -f "${REPO_LOCK_FILE}" || ! -O "${REPO_LOCK_FILE}" ]]; then
+            local _unsafe_fd="${RESTIC_LOCK_FD}"
+            RESTIC_LOCK_FD=""
+            _RESTIC_LOCK_OWNER_PID=""
+            if [[ "${_unsafe_fd}" =~ ^[0-9]+$ ]]; then
+                exec {_unsafe_fd}>&- || true
+            fi
+            restic-fleet::common::err \
+                "Refusing unsafe lock file after open (symlink, non-regular, or not owned by current user):" \
+                "${REPO_LOCK_FILE}"
+            return 1
+        fi
+
+        local -a _flock_args=(-x)
+        if [[ "${_nonblock}" == "true" || "${_nonblock}" == "1" ]]; then
+            _flock_args+=(-n)
+        elif [[ -n "${_wait}" ]]; then
+            _flock_args+=(-w "${_wait}")
+        fi
+
+        local _rc=0
+        flock "${_flock_args[@]}" "${RESTIC_LOCK_FD}" || _rc=$?
+        if [[ "${_rc}" -ne 0 ]]; then
+            local _failed_fd="${RESTIC_LOCK_FD}"
+            RESTIC_LOCK_FD=""
+            _RESTIC_LOCK_OWNER_PID=""
+            if [[ "${_failed_fd}" =~ ^[0-9]+$ ]]; then
+                exec {_failed_fd}>&- || true
+            fi
+            restic-fleet::common::err "Failed to acquire exclusive lock on ${REPO_LOCK_FILE} (exit ${_rc})."
+            return "${_rc}"
+        fi
+        _RESTIC_LOCK_OWNER_PID="${BASHPID}"
+    }
+
+    # Release and close the dynamic lock FD (idempotent).
+    _lock::release() {
+        if [[ -z "${RESTIC_LOCK_FD:-}" ]]; then
+            return 0
+        fi
+        local _fd="${RESTIC_LOCK_FD}"
+        local _owner="${_RESTIC_LOCK_OWNER_PID:-}"
+        RESTIC_LOCK_FD=""
+        _RESTIC_LOCK_OWNER_PID=""
+        if [[ -z "${_owner}" || "${_owner}" == "${BASHPID}" ]] && command -v flock >/dev/null 2>&1; then
+            flock -u "${_fd}" 2>/dev/null || true
+        fi
+        if [[ "${_fd}" =~ ^[0-9]+$ ]]; then
+            exec {_fd}>&- || true
+        fi
+        return 0
+    }
+
+    # Arm automatic restic unlock on non-zero, non-11 exit when allowed by config.
+    _lock::arm_unlock() {
+        if [[ "${REPO_UNLOCK_ON_EXIT:-true}" == "true" ]]; then
+            _RESTIC_UNLOCK_ARMED=1
+        fi
+    }
+
+    # Disarm automatic restic unlock on exit.
+    _lock::disarm_unlock() {
+        _RESTIC_UNLOCK_ARMED=0
+    }
+
+    # Run a bounded "restic unlock" without aborting the caller on failure.
+    _lock::unlock() {
+        if ! _common::ensure_restic_command; then
+            restic-fleet::common::warn "Skipping restic unlock: REPO_RESTIC_CMD could not be parsed."
+            return 0
+        fi
+        if ! command -v "${RESTIC_CMD[0]}" >/dev/null 2>&1; then
+            restic-fleet::common::warn "Skipping restic unlock: executable not found: ${RESTIC_CMD[0]}"
+            return 0
+        fi
+
+        local _timeout="${REPO_UNLOCK_TIMEOUT:-15}"
+        if [[ ! "${_timeout}" =~ ^[0-9]+([.][0-9]+)?[smhd]?$ ]]; then
+            restic-fleet::common::warn "Invalid REPO_UNLOCK_TIMEOUT '${_timeout}'; falling back to 15."
+            _timeout="15"
+        fi
+
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "${_timeout}" "${RESTIC_CMD[@]}" unlock || true
+        else
+            "${RESTIC_CMD[@]}" unlock || true
+        fi
+    }
+
+    # Run EXIT/INT/TERM/HUP cleanup once and terminate the current shell with rc.
+    _lock::on_exit() {
+        local _rc="${1:-$?}"
+        local _signal="${2:-}"
+        if [[ ! "${_rc}" =~ ^[0-9]+$ ]]; then
+            _rc=1
+        fi
+
+        if [[ "${_RESTIC_EXIT_TRAP_RAN:-0}" -eq 1 ]]; then
+            return 0
+        fi
+        _RESTIC_EXIT_TRAP_RAN=1
+        RESTIC_EXIT_SIGNAL="${_signal}"
+
+        set +e
+        trap - EXIT
+        trap ':' INT TERM HUP
+
+        # Never run restic unlock on exit 11 (lock held by another host).
+        if [[ "${_RESTIC_UNLOCK_ARMED:-0}" -eq 1 ]]; then
+            if [[ "${_rc}" -eq 11 ]]; then
+                restic-fleet::common::warn "Skipping restic unlock on exit 11 (repository lock held by another host)."
+            elif [[ "${_rc}" -ne 0 ]]; then
+                _lock::unlock
+            fi
+        fi
+
+        if [[ -n "${RESTIC_EXIT_CALLBACK:-}" ]]; then
+            if declare -F "${RESTIC_EXIT_CALLBACK}" >/dev/null 2>&1 ||
+                command -v "${RESTIC_EXIT_CALLBACK}" >/dev/null 2>&1; then
+                if [[ -n "${_signal}" ]]; then
+                    "${RESTIC_EXIT_CALLBACK}" "${_rc}" "${_signal}" || true
+                else
+                    "${RESTIC_EXIT_CALLBACK}" "${_rc}" || true
+                fi
+            else
+                restic-fleet::common::warn "RESTIC_EXIT_CALLBACK target not found: ${RESTIC_EXIT_CALLBACK}"
+            fi
+        fi
+
+        if [[ -n "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
+            _config::cleanup_temp_files || true
+        fi
+
+        _lock::release
+        exit "${_rc}"
+    }
+
+    # Install INT (130), TERM (143), HUP (129), and EXIT traps via on_exit.
+    _lock::install_exit_trap() {
+        local _disarmed=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --disarmed)
+                    _disarmed=1
+                    shift
+                    ;;
+                *)
+                    restic-fleet::common::err "Unknown option for _lock::install_exit_trap: $1"
+                    return 1
+                    ;;
+            esac
+        done
+
+        _RESTIC_EXIT_TRAP_RAN=0
+        RESTIC_EXIT_SIGNAL=""
+        if [[ "${_disarmed}" -eq 1 || "${REPO_UNLOCK_ON_EXIT:-true}" != "true" ]]; then
+            _RESTIC_UNLOCK_ARMED=0
+        else
+            _RESTIC_UNLOCK_ARMED=1
+        fi
+
+        trap '_lock::on_exit 130 INT' INT
+        trap '_lock::on_exit 143 TERM' TERM
+        trap '_lock::on_exit 129 HUP' HUP
+        trap '_lock::on_exit "$?"' EXIT
+    }
+
+    # Save current INT/TERM/HUP traps and defer them while a child cleans up.
+    _lock::defer_parent_signals() {
+        if [[ "${_RESTIC_PARENT_SIGNALS_DEFERRED:-0}" -eq 0 ]]; then
+            _RESTIC_SAVED_TRAP_INT="$(trap -p INT)"
+            _RESTIC_SAVED_TRAP_TERM="$(trap -p TERM)"
+            _RESTIC_SAVED_TRAP_HUP="$(trap -p HUP)"
+            _RESTIC_PARENT_SIGNALS_DEFERRED=1
+        fi
+        trap ':' INT TERM HUP
+    }
+
+    # Restore INT/TERM/HUP traps saved by _lock::defer_parent_signals.
+    _lock::restore_parent_signals() {
+        if [[ "${_RESTIC_PARENT_SIGNALS_DEFERRED:-0}" -eq 0 ]]; then
+            return 0
+        fi
+
+        if [[ -n "${_RESTIC_SAVED_TRAP_INT}" ]]; then
+            eval "${_RESTIC_SAVED_TRAP_INT}"
+        else
+            trap - INT
+        fi
+        if [[ -n "${_RESTIC_SAVED_TRAP_TERM}" ]]; then
+            eval "${_RESTIC_SAVED_TRAP_TERM}"
+        else
+            trap - TERM
+        fi
+        if [[ -n "${_RESTIC_SAVED_TRAP_HUP}" ]]; then
+            eval "${_RESTIC_SAVED_TRAP_HUP}"
+        else
+            trap - HUP
+        fi
+
+        _RESTIC_SAVED_TRAP_INT=""
+        _RESTIC_SAVED_TRAP_TERM=""
+        _RESTIC_SAVED_TRAP_HUP=""
+        _RESTIC_PARENT_SIGNALS_DEFERRED=0
+    }
+
+    # Run a command or function inside a locked subshell with exit cleanup.
+    _lock::run_with_lock() {
+        local _disarmed=0
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --disarmed)
+                    _disarmed=1
+                    shift
+                    ;;
+                -*)
+                    restic-fleet::common::err "Unknown option for _lock::run_with_lock: $1"
+                    return 1
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+
+        if [[ $# -eq 0 ]]; then
+            restic-fleet::common::err "_lock::run_with_lock requires a function or command."
+            return 1
+        fi
+
+        local _had_errexit=0
+        case "$-" in
+            *e*) _had_errexit=1 ;;
+        esac
+
+        _lock::defer_parent_signals
+        local _rc=0
+        set +e
+        (
+            if [[ "${_had_errexit}" -eq 1 ]]; then
+                set -e
+            fi
+            _lock::install_exit_trap --disarmed
+            _lock::acquire || exit "$?"
+            if [[ "${_disarmed}" -eq 0 && "${REPO_UNLOCK_ON_EXIT:-true}" == "true" ]]; then
+                _lock::arm_unlock
+            fi
+            "$@"
+        )
+        _rc=$?
+        _lock::restore_parent_signals
+        if [[ "${_had_errexit}" -eq 1 ]]; then
+            set -e
+        fi
+        return "${_rc}"
+    }
+fi
+
+###############################################################################
+# Shared CLI runner helpers
+###############################################################################
+
+# Reset all internal runner state globals before each command dispatch.
+_runner::reset_state() {
+    _RF_WITH_STATS=0
+    _RF_CLI_PRUNE_MODE=""
+    _RF_CONFIG_UNIT_MODE=0
+    _RF_CLI_SUBSET_SET=0
+    _RF_CLI_SUBSET=""
+    _RF_CHECK_SUBSET=""
+    _RF_LOCK_ACQUIRED=0
+    _RF_MQTT_STATE_RUNNING=0
+    _RF_PARTIAL_COMPLETED=0
+    _RF_STATS_FAILURE_REPORTED=0
+    _RF_STATS_TRAP_RAN=0
+    _RF_JOB_LABEL=""
+    _RF_FAIL_REASON=""
+    _RF_NUM_ERRORS=0
+    _RF_BACKUP_ARGS=()
+    _RF_COMPARE_ARGS=()
+    _RF_FORGET_ARGS=()
+    _RF_STATS_ARGS=()
+    _RF_CHECK_EXTRA_ARGS=()
+    _RF_PRUNE_EXTRA_ARGS=()
+    _RF_COPY_TAGS=()
+    _RF_COPY_HOSTS=()
+    _RF_COPY_EXTRA_ARGS=()
+}
+
+# Validate a config CLI flag value and append the pair to _config_args.
+# Globals:
+#   _config_args  Appended with ($1, $3) on success.
+_runner::append_config_opt() {
+    restic-fleet::common::require_opt_value "$1" "$2" "${3:-}" || return 1
+    _config_args+=("$1" "$3")
+}
+
+# Register EXIT temp cleanup, load mode config, and reject extra CLI arguments.
+_runner::load_config_base() {
+    _config::install_temp_cleanup_trap
+    _config::init "$@" || return 1
+    _config::reject_extra_args || return 1
+}
+
+# Delegate job exit reporting to _common::report_job_exit and optionally clear
+# _RF_MQTT_STATE_RUNNING.
+# Globals:
+#   _RF_MQTT_STATE_RUNNING  Cleared to 0 when --clear-running is passed.
+_runner::report_exit() {
+    local _clear_running=0
+    if [[ "${1:-}" == "--clear-running" ]]; then
+        _clear_running=1
+        shift
+    fi
+    _common::report_job_exit "$@"
+    if [[ "${_clear_running}" -eq 1 ]]; then
+        _RF_MQTT_STATE_RUNNING=0
+    fi
+}
+
+# Run a locked agent callback with exit trap wiring and exit with its status.
+_runner::run_locked() {
+    local _callback="$1"
+    local _run_fn="$2"
+    local _run_exit=0
+    RESTIC_EXIT_CALLBACK="${_callback}"
+    _lock::run_with_lock --disarmed "${_run_fn}" || _run_exit=$?
+    exit "${_run_exit}"
+}
+
+# Publish a retained MQTT payload, recording _RF_FAIL_REASON on failure.
+_runner::publish_mqtt_or_record() {
+    local _topic="$1"
+    local _payload="$2"
+    local _rc=0
+    restic-fleet::mqtt::publish -r "${_topic}" "${_payload}" || _rc=$?
+    if [[ "${_rc}" -ne 0 ]]; then
+        _RF_FAIL_REASON="MQTT publish failed"
+        return "${_rc}"
+    fi
+}
+
+# Publish retained HA discovery and Running state when MQTT is enabled.
+_runner::publish_running_state() {
+    local _config_topic="$1"
+    local _discovery_payload="$2"
+    local _state_topic="$3"
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        _runner::publish_mqtt_or_record "${_config_topic}" "${_discovery_payload}" || return $?
+        _runner::publish_mqtt_or_record "${_state_topic}" '{"state":"Running"}' || return $?
+        _RF_MQTT_STATE_RUNNING=1
+    fi
+}
+
+# Publish retained Idle state when MQTT is enabled and clear running flag.
+_runner::publish_state_idle() {
+    local _state_topic="$1"
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        _runner::publish_mqtt_or_record "${_state_topic}" '{"state":"Idle"}' || return $?
+        _RF_MQTT_STATE_RUNNING=0
+    fi
+}
+
+# Execute optional post-upload verification hook when hooks.sh is loaded.
+_runner::run_post_verify() {
+    local _rc=0
+    if [[ -n "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
+        restic-fleet::hooks::run_post_verify || _rc=$?
+        if [[ "${_rc}" -ne 0 ]]; then
+            _RF_FAIL_REASON="Post-upload verification failed"
+            return "${_rc}"
+        fi
+    fi
+}
+
+# Invoke `restic-fleet stats` as a clean child process so unexported variables,
+# traps, globals, and lock FDs never leak from the parent runner into stats.
+_runner::run_internal_stats() {
+    local _clear_from_env=0
+    if [[ "${1:-}" == "--clear-from-env" ]]; then
+        _clear_from_env=1
+        shift
+    fi
+
+    local _self_bin="${_RF_SELF_BIN:-}"
+    if [[ -z "${_self_bin}" ]]; then
+        if ! _self_bin="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null)" || [[ -z "${_self_bin}" ]]; then
+            restic-fleet::common::err "Unable to resolve restic-fleet binary path for stats refresh."
+            _RF_FAIL_REASON="Repository stats refresh failed"
+            return 1
+        fi
+    fi
+
+    local _stats_exit=0
+    (
+        trap - EXIT INT TERM HUP
+        if [[ -n "${RESTIC_LOCK_FD:-}" && "${RESTIC_LOCK_FD}" =~ ^[0-9]+$ ]]; then
+            local _parent_fd="${RESTIC_LOCK_FD}"
+            # Close inherited FD copy without flock -u so the parent lock stays held.
+            exec {_parent_fd}>&- 2>/dev/null || true
+        fi
+        if [[ "${_clear_from_env}" -eq 1 ]]; then
+            unset RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE \
+                RESTIC_FROM_PASSWORD_COMMAND RESTIC_FROM_KEY_HINT
+        fi
+        unset RESTIC_LOCK_FD _RESTIC_LOCK_OWNER_PID _RESTIC_UNLOCK_ARMED \
+            _RESTIC_FLEET_HOOKS_LOADED _RESTIC_FLEET_MQTT_LOADED \
+            _RESTIC_FLEET_NOTIFY_LOADED _RESTIC_FLEET_SCHEDULER_LOADED
+        exec "${BASH:-bash}" "${_self_bin}" stats "$@"
+    ) || _stats_exit=$?
+
+    if [[ "${_stats_exit}" -ne 0 ]]; then
+        if ! _common::is_graceful_stop "${_stats_exit}"; then
+            restic-fleet::common::err "restic-fleet stats failed (exit ${_stats_exit})."
+        fi
+        _RF_FAIL_REASON="Repository stats refresh failed"
+        return "${_stats_exit}"
+    fi
+}
+
+# Print top-level CLI usage text to stdout.
+_cli::usage_main() {
+    cat <<'EOF'
+Usage: restic-fleet <command> [options]
+
+Unified CLI for Restic backups, repository maintenance, statistics, and
+scheduler unit management.
+
+Commands:
+  backup   Run a Restic backup with diff, retention, verification, and telemetry
+  check    Run a locked Restic repository integrity check
+  copy     Replicate snapshots from a source repository into a target repository
+  doctor   Run read-only environment, library, tool, and manifest diagnostics
+  prune    Run a locked Restic repository prune with optional verification/stats
+  stats    Collect buffered raw-data repository statistics and next-run telemetry
+  units    Manage cross-platform systemd and launchd scheduler units
+
+Options:
+  -h, --help  Show this help message and exit
+
+Run 'restic-fleet <command> --help' for command-specific options.
+EOF
+}
+
+###############################################################################
+# Subcommand: backup
+###############################################################################
+
+# Print usage text for restic-fleet backup.
+_backup::usage() {
+    cat <<'EOF'
+Usage: restic-fleet backup --env-file <path> --conf-file <path> [options]
+       restic-fleet backup --config-dir <dir> --instance <conf>-<env> [options]
+
+Run a Restic backup with guarded snapshot diff, configurable forget/prune,
+optional post-upload verification, buffered snapshot stats, and optional
+Home Assistant MQTT discovery and telemetry.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>)
+  --conf-file <path>          Path to backup configuration file (.conf.backup.<conf>)
+  --config-dir <dir>          Directory holding .env.restic.* and .conf.backup.*
+                              (use with --instance for systemd/launchd unit invocations)
+  --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
+  --backup-conf-name <name>   Override backup configuration name derived from --conf-file or --instance
+  --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
+                              (overrides BACKUP_PRUNE_MODE; default: forget)
+  --with-stats                Run repository stats refresh after backup, retention, and verification succeed
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Validate that BACKUP_PRUNE_MODE is forget, forget-prune, or none.
+_backup::validate_prune_mode() {
+    local _mode="${1:-}"
+    case "${_mode}" in
+        forget | forget-prune | none) return 0 ;;
+        *)
+            restic-fleet::common::err "Invalid BACKUP_PRUNE_MODE (expected forget, forget-prune, or none): ${_mode}"
+            return 1
+            ;;
+    esac
+}
+
+# Log a non-zero backup step exit, downgrading SIGTERM (graceful stop) to a warning.
+_backup::log_step_nonzero() {
+    local _step_name="$1"
+    local _exit_code="$2"
+    if _common::is_graceful_stop "${_exit_code}"; then
+        restic-fleet::common::warn "${_step_name} stopped (SIGTERM, exit ${_exit_code})."
+    else
+        restic-fleet::common::err "${_step_name} failed (exit ${_exit_code})."
+    fi
+}
+
+# Execute a mutating restic subcommand with unlock armed and --retry-lock enabled.
+_backup::run_locked_step() {
+    local _step_label="$1"
+    local _retry_lock="$2"
+    local _exit_code=0
+    shift 2
+
+    _lock::arm_unlock
+    "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" || _exit_code=$?
+    if [[ "${_exit_code}" -ne 0 ]]; then
+        _backup::log_step_nonzero "${_step_label}" "${_exit_code}"
+        return "${_exit_code}"
+    fi
+    _lock::disarm_unlock
+}
+
+# Exit callback invoked by lock::on_exit inside the backup locked subshell.
+# shellcheck disable=SC2329
+_backup::on_exit() {
+    local _exit_code="${1:-1}"
+    local _signal_name="${2:-}"
+
+    if [[ "${_RF_PARTIAL_COMPLETED:-0}" -eq 1 ]]; then
+        return 0
+    fi
+
+    _runner::report_exit --clear-running \
+        "${_RF_JOB_LABEL}" "Backup" fail "${_exit_code}" \
+        --signal "${_signal_name}" \
+        --state-topic "${HASS_BACKUP_STATE_TOPIC:-}" \
+        --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
+        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --reason "${_RF_FAIL_REASON:-}"
+}
+
+# Locked backup lifecycle body.
+# shellcheck disable=SC2329
+_backup::run() {
+    local _retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local _backup_start_fallback="" _backup_end_fallback=""
+    local _backup_summary_json=""
+    local _snapshots_stdout="" _snapshot_ids_raw=""
+    local _stats_stdout="" _snapshot_stats_json="" _merged_stats_json=""
+    local _backup_exit=0 _backup_partial=0 _snapshots_exit=0 _diff_exit=0
+    local _stats_exit=0
+    local -a _snapshot_ids=() _stats_cmd_args=()
+
+    _RF_LOCK_ACQUIRED=1
+    _runner::publish_running_state \
+        "${HASS_BACKUP_CONFIG_TOPIC:-}" \
+        "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD:-}" \
+        "${HASS_BACKUP_STATE_TOPIC:-}" || return $?
+    restic-fleet::common::notify info "${_RF_JOB_LABEL}" "Backup started."
+
+    _backup_start_fallback="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    _lock::arm_unlock
+
+    # Stream-filter JSON stdout in constant memory so failed runs never publish partial telemetry.
+    _backup_summary_json="$(
+        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
+            jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
+    )" || _backup_exit=$?
+    if [[ "${_backup_exit}" -eq 3 ]]; then
+        _lock::disarm_unlock
+        _backup_partial=1
+        restic-fleet::common::warn \
+            "Restic backup completed with unreadable files (exit 3); continuing follow-up steps."
+    elif [[ "${_backup_exit}" -ne 0 ]]; then
+        _backup::log_step_nonzero "Restic backup" "${_backup_exit}"
+        return "${_backup_exit}"
+    else
+        _lock::disarm_unlock
+    fi
+    _backup_end_fallback="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+    _backup_summary_json="${_backup_summary_json##*$'\n'}"
+    if [[ -z "${_backup_summary_json}" ]]; then
+        restic-fleet::common::err "Restic backup did not emit a JSON summary object."
+        return 1
+    fi
+
+    _snapshots_stdout="$(
+        "${RESTIC_CMD[@]}" --no-lock snapshots --json ${_RF_COMPARE_ARGS[@]+"${_RF_COMPARE_ARGS[@]}"}
+    )" || _snapshots_exit=$?
+    if [[ "${_snapshots_exit}" -ne 0 ]]; then
+        _backup::log_step_nonzero "Restic snapshots query" "${_snapshots_exit}"
+        return "${_snapshots_exit}"
+    fi
+
+    if ! _snapshot_ids_raw="$(
+        jq -r '(. // []) | sort_by(.time) | .[-2:][] | .id // .short_id // empty' \
+            <<<"${_snapshots_stdout}"
+    )"; then
+        restic-fleet::common::err "Failed to parse JSON output from restic snapshots."
+        return 1
+    fi
+    if [[ -n "${_snapshot_ids_raw}" ]]; then
+        mapfile -t _snapshot_ids <<<"${_snapshot_ids_raw}"
+    fi
+
+    if [[ "${#_snapshot_ids[@]}" -lt 2 ]]; then
+        restic-fleet::common::info "Skipping snapshot diff: fewer than 2 snapshots found (${#_snapshot_ids[@]})."
+    else
+        "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" || _diff_exit=$?
+        if [[ "${_diff_exit}" -ne 0 ]]; then
+            _backup::log_step_nonzero "Restic diff" "${_diff_exit}"
+            return "${_diff_exit}"
+        fi
+    fi
+
+    case "${BACKUP_PRUNE_MODE}" in
+        none)
+            restic-fleet::common::info "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
+            ;;
+        forget)
+            _backup::run_locked_step "Restic forget" "${_retry_lock}" \
+                forget ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || return $?
+            ;;
+        forget-prune)
+            _backup::run_locked_step "Restic forget --prune" "${_retry_lock}" \
+                forget --prune ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || return $?
+            ;;
+    esac
+
+    _runner::run_post_verify || return $?
+
+    _stats_stdout="$(
+        "${RESTIC_CMD[@]}" --no-lock stats latest --json ${_RF_STATS_ARGS[@]+"${_RF_STATS_ARGS[@]}"}
+    )" || _stats_exit=$?
+    if [[ "${_stats_exit}" -ne 0 ]]; then
+        _backup::log_step_nonzero "Restic snapshot stats" "${_stats_exit}"
+        return "${_stats_exit}"
+    fi
+
+    if ! _snapshot_stats_json="$(jq -ce 'select(type == "object")' <<<"${_stats_stdout}")"; then
+        restic-fleet::common::err "Restic snapshot stats did not emit a valid JSON object."
+        return 1
+    fi
+
+    if ! _merged_stats_json="$(
+        jq -cn \
+            --argjson summary "${_backup_summary_json}" \
+            --argjson stats "${_snapshot_stats_json}" \
+            --arg start "${_backup_start_fallback}" \
+            --arg end "${_backup_end_fallback}" \
+            '($summary + $stats) | .backup_start //= $start | .backup_end //= $end'
+    )"; then
+        restic-fleet::common::err "Failed to merge backup summary and snapshot stats JSON."
+        return 1
+    fi
+
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        _runner::publish_mqtt_or_record "${HASS_BACKUP_STATS_TOPIC}" "${_merged_stats_json}" || return $?
+    fi
+
+    if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
+        if [[ "${_RF_CONFIG_UNIT_MODE}" -eq 1 ]]; then
+            _stats_cmd_args=(--config-dir "${RESTIC_FLEET_CONFIG_DIR}" --instance "${RESTIC_FLEET_INSTANCE}")
+        else
+            _stats_cmd_args=(--env-file "${RESTIC_FLEET_ENV_FILE}" --backup-conf-name "${RESTIC_FLEET_CONF_NAME}")
+        fi
+        _runner::run_internal_stats "${_stats_cmd_args[@]}" || return $?
+    fi
+
+    if [[ "${_backup_partial}" -eq 1 ]]; then
+        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+            _runner::publish_mqtt_or_record "${HASS_BACKUP_STATE_TOPIC}" '{"state":"Partial"}' || return $?
+            _RF_MQTT_STATE_RUNNING=0
+        fi
+        restic-fleet::common::notify warn "${_RF_JOB_LABEL}" \
+            "Backup completed partially: some files could not be read (exit 3)."
+        _RF_PARTIAL_COMPLETED=1
+        return 3
+    fi
+
+    _runner::publish_state_idle "${HASS_BACKUP_STATE_TOPIC:-}" || return $?
+    restic-fleet::common::notify info "${_RF_JOB_LABEL}" "Backup completed successfully."
+    return 0
+}
+
+# Handle `restic-fleet backup`.
+_backup::cmd() {
+    local -a _config_args=()
+    local _host_name="" _token=""
+
+    _runner::reset_state
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --prune-mode=* | --instance=* | --config-dir=* | --env-file=* | --conf-file=* | --backup-conf-name=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _backup::usage
+                exit 0
+                ;;
+            --with-stats)
+                _RF_WITH_STATS=1
+                shift
+                ;;
+            --prune-mode)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" \
+                    "a value (forget, forget-prune, or none)" || exit 1
+                _RF_CLI_PRUNE_MODE="$2"
+                shift 2
+                ;;
+            --instance)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                _RF_CONFIG_UNIT_MODE=1
+                shift 2
+                ;;
+            --config-dir | --env-file | --conf-file | --backup-conf-name)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    _runner::load_config_base backup ${_config_args[@]+"${_config_args[@]}"} || exit 1
+    _common::check_prereqs --lock --jq || exit 1
+    _common::rotate_logs || exit 1
+
+    BACKUP_PRUNE_MODE="${_RF_CLI_PRUNE_MODE:-${BACKUP_PRUNE_MODE:-forget}}"
+    _backup::validate_prune_mode "${BACKUP_PRUNE_MODE}" || exit 1
+
+    restic-fleet::common::require_array BACKUP_ARGS_BACKUP || exit 1
+    restic-fleet::common::require_array BACKUP_ARGS_COMPARE || exit 1
+    restic-fleet::common::require_array BACKUP_ARGS_FORGET || exit 1
+    restic-fleet::common::require_array BACKUP_ARGS_STATS || exit 1
+
+    _RF_BACKUP_ARGS=(${BACKUP_ARGS_BACKUP[@]+"${BACKUP_ARGS_BACKUP[@]}"})
+    if [[ "${#_RF_BACKUP_ARGS[@]}" -eq 0 ]]; then
+        restic-fleet::common::err "BACKUP_ARGS_BACKUP must be set and non-empty."
+        exit 1
+    fi
+
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_backup_discovery || exit 1
+    fi
+    _host_name="$(restic-fleet::common::host_name)"
+
+    _RF_COMPARE_ARGS=(${BACKUP_ARGS_COMPARE[@]+"${BACKUP_ARGS_COMPARE[@]}"})
+    if [[ "${#_RF_COMPARE_ARGS[@]}" -eq 0 ]]; then
+        _RF_COMPARE_ARGS=(--host "${_host_name}" --tag "${RESTIC_FLEET_CONF_NAME}")
+    fi
+
+    # Strip --prune flags so --prune-mode forget never prunes accidentally.
+    _RF_FORGET_ARGS=()
+    for _token in ${BACKUP_ARGS_FORGET[@]+"${BACKUP_ARGS_FORGET[@]}"}; do
+        case "${_token}" in
+            --prune | --prune=*) continue ;;
+            *) _RF_FORGET_ARGS+=("${_token}") ;;
+        esac
+    done
+
+    _RF_STATS_ARGS=(${BACKUP_ARGS_STATS[@]+"${BACKUP_ARGS_STATS[@]}"})
+    if [[ "${#_RF_STATS_ARGS[@]}" -eq 0 && "${#_RF_COMPARE_ARGS[@]}" -gt 0 ]]; then
+        _RF_STATS_ARGS=("${_RF_COMPARE_ARGS[@]}")
+    fi
+
+    _RF_JOB_LABEL="Restic Backup: ${RESTIC_FLEET_CONF_NAME}/${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    _common::run_preflight "${_RF_JOB_LABEL}" --graceful-stop || exit $?
+
+    _runner::run_locked "_backup::on_exit" "_backup::run"
+}
+
+###############################################################################
+# Subcommand: check
+###############################################################################
+
+# Print usage text for restic-fleet check.
+_check::usage() {
+    cat <<'EOF'
+Usage: restic-fleet check --env-file <path> [options]
+
+Run a locked Restic repository integrity check with buffered JSON summary
+parsing, exit-11-safe lock handling, and optional Home Assistant MQTT
+discovery and state reporting.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
+  --subset <size|none>        Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
+                              to omit; overrides REPO_CHECK_SUBSET; default: 1G)
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Extract the last JSON summary object from restic check output, ignoring noise lines.
+_check::extract_summary() {
+    local _raw_output="${1:-}"
+    local _summary=""
+
+    if [[ -z "${_raw_output}" ]]; then
+        return 0
+    fi
+
+    _summary="$(
+        jq -Rsc \
+            '[split("\n")[] | fromjson? | select(type == "object" and .message_type == "summary")] | last // empty' \
+            <<<"${_raw_output}" 2>/dev/null
+    )" || _summary=""
+
+    if [[ -n "${_summary}" ]]; then
+        printf '%s\n' "${_summary}"
+    fi
+}
+
+# Exit callback invoked by lock::on_exit inside the check locked subshell.
+# shellcheck disable=SC2329
+_check::on_exit() {
+    local _exit_code="${1:-1}"
+    local _signal_name="${2:-}"
+    local _reason="${_RF_FAIL_REASON:-}"
+
+    if [[ "${_RF_NUM_ERRORS:-0}" -gt 0 ]]; then
+        _reason="Repository check reported ${_RF_NUM_ERRORS} error(s)"
+    fi
+
+    _runner::report_exit --clear-running \
+        "${_RF_JOB_LABEL}" "Repository check" skip "${_exit_code}" \
+        --signal "${_signal_name}" \
+        --state-topic "${HASS_REPO_CHECK_STATE_TOPIC:-}" \
+        --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
+        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --reason "${_reason}"
+}
+
+# Locked check lifecycle body.
+# shellcheck disable=SC2329
+_check::run() {
+    local _retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local _check_stdout="" _summary_json="" _checked_at="" _enriched_json=""
+    local _parsed_errors=0 _check_exit=0 _publish_exit=0
+    local -a _check_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" check)
+
+    _RF_LOCK_ACQUIRED=1
+    _runner::publish_running_state \
+        "${HASS_REPO_CONFIG_TOPIC:-}" \
+        "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" \
+        "${HASS_REPO_CHECK_STATE_TOPIC:-}" || return $?
+
+    if [[ -n "${_RF_CHECK_SUBSET}" ]]; then
+        _check_cmd+=(--read-data-subset "${_RF_CHECK_SUBSET}")
+    fi
+    _check_cmd+=(--json ${_RF_CHECK_EXTRA_ARGS[@]+"${_RF_CHECK_EXTRA_ARGS[@]}"})
+
+    _lock::arm_unlock
+    _check_stdout="$("${_check_cmd[@]}")" || _check_exit=$?
+
+    # Exit 11 means another host holds the repo lock: skip unlock and state publish.
+    if [[ "${_check_exit}" -eq 11 ]]; then
+        restic-fleet::common::warn \
+            "Repository lock is held by another host (exit 11); skipping restic unlock and MQTT state publish."
+        return 11
+    fi
+    if _common::is_graceful_stop "${_check_exit}"; then
+        return "${_check_exit}"
+    fi
+    if [[ "${_check_exit}" -eq 0 ]]; then
+        _lock::disarm_unlock
+    fi
+
+    _summary_json="$(_check::extract_summary "${_check_stdout}")"
+
+    if [[ -n "${_summary_json}" ]]; then
+        _checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        if ! _enriched_json="$(
+            jq -c \
+                --arg ts "${_checked_at}" \
+                '. + {last_checked: $ts}' <<<"${_summary_json}"
+        )"; then
+            restic-fleet::common::err "Failed to enrich restic check summary JSON with last_checked."
+            if [[ "${_check_exit}" -ne 0 ]]; then
+                return "${_check_exit}"
+            fi
+            return 1
+        fi
+
+        _parsed_errors="$(
+            jq -r 'if (.num_errors | type) == "number" then .num_errors else 0 end' <<<"${_summary_json}"
+        )" || _parsed_errors=0
+        if [[ "${_parsed_errors}" =~ ^[0-9]+$ ]]; then
+            _RF_NUM_ERRORS="${_parsed_errors}"
+        fi
+
+        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+            restic-fleet::mqtt::publish -r "${HASS_REPO_STATE_TOPIC}" "${_enriched_json}" || _publish_exit=$?
+            if [[ "${_publish_exit}" -ne 0 ]]; then
+                if [[ "${_check_exit}" -ne 0 ]]; then
+                    restic-fleet::common::warn \
+                        "Failed to publish repository check summary to MQTT (exit ${_publish_exit})."
+                else
+                    _RF_FAIL_REASON="MQTT publish failed"
+                    return "${_publish_exit}"
+                fi
+            fi
+        fi
+
+        printf '%s\n' "${_enriched_json}"
+
+        if [[ "${_check_exit}" -eq 0 && "${_RF_NUM_ERRORS}" -gt 0 ]]; then
+            restic-fleet::common::err "Restic check reported ${_RF_NUM_ERRORS} error(s) despite exit 0."
+            return 1
+        fi
+    else
+        if [[ "${_check_exit}" -eq 0 ]]; then
+            restic-fleet::common::warn \
+                "Restic check completed without emitting a JSON summary object; skipping MQTT state publish."
+        else
+            restic-fleet::common::err \
+                "Restic check failed (exit ${_check_exit}) without emitting a JSON summary object;" \
+                "skipping MQTT state publish."
+        fi
+    fi
+
+    if [[ "${_check_exit}" -ne 0 ]]; then
+        restic-fleet::common::err "Restic check failed (exit ${_check_exit})."
+        return "${_check_exit}"
+    fi
+
+    _runner::publish_state_idle "${HASS_REPO_CHECK_STATE_TOPIC:-}" || return $?
+    return 0
+}
+
+# Handle `restic-fleet check`.
+_check::cmd() {
+    local -a _config_args=()
+    local _host_name=""
+
+    _runner::reset_state
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --subset=* | --env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _check::usage
+                exit 0
+                ;;
+            --subset)
+                if [[ $# -lt 2 ]]; then
+                    restic-fleet::common::err "--subset requires a value (size, percentage, or none)."
+                    exit 1
+                fi
+                _RF_CLI_SUBSET_SET=1
+                _RF_CLI_SUBSET="$2"
+                shift 2
+                ;;
+            --env-file)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    _runner::load_config_base check ${_config_args[@]+"${_config_args[@]}"} || exit 1
+    _common::check_prereqs --lock --jq || exit 1
+    _common::rotate_logs || exit 1
+
+    # Use '-' so an intentionally empty REPO_CHECK_SUBSET omits --read-data-subset.
+    if [[ "${_RF_CLI_SUBSET_SET}" -eq 1 ]]; then
+        _RF_CHECK_SUBSET="${_RF_CLI_SUBSET}"
+    else
+        _RF_CHECK_SUBSET="${REPO_CHECK_SUBSET-1G}"
+    fi
+    if [[ "${_RF_CHECK_SUBSET}" == "none" ]]; then
+        _RF_CHECK_SUBSET=""
+    fi
+
+    restic-fleet::common::require_array REPO_ARGS_CHECK || exit 1
+    _RF_CHECK_EXTRA_ARGS=(${REPO_ARGS_CHECK[@]+"${REPO_ARGS_CHECK[@]}"})
+
+    _common::load_optional_libs "${EXT_DIR}"
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_repo_discovery || exit 1
+    fi
+
+    _host_name="$(restic-fleet::common::host_name)"
+    _RF_JOB_LABEL="Restic Check: ${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    _common::run_preflight "${_RF_JOB_LABEL}" \
+        --state-topic "${HASS_REPO_CHECK_STATE_TOPIC:-}" || exit $?
+
+    _runner::run_locked "_check::on_exit" "_check::run"
+}
+
+###############################################################################
+# Subcommand: copy
+###############################################################################
+
+# Print usage text for restic-fleet copy.
+_copy::usage() {
+    cat <<'EOF'
+Usage: restic-fleet copy --env-file <path> --from-env-file <path> [options]
+
+Run a locked Restic snapshot copy from a source repository into a target
+repository with isolated source credential mapping, exit-11-safe lock handling,
+optional post-upload verification, and optional target statistics refresh.
+
+Options:
+  --env-file <path>           Path to target repository environment file (required)
+  --from-env-file <path>      Path to source repository environment file (required)
+  --tag <tag>                 Filter source snapshots by tag (repeatable)
+  --host <host>               Filter source snapshots by host (repeatable)
+  --with-stats                Run repository stats refresh on the target repository after copy succeeds
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Export a variable when non-empty or unset it so empty fields never override defaults.
+_copy::export_or_unset() {
+    local _var_name="$1"
+    local _var_val="$2"
+    if [[ -n "${_var_val}" ]]; then
+        export "${_var_name}=${_var_val}"
+    else
+        unset "${_var_name}"
+    fi
+}
+
+# Clear target/source RESTIC vars, export source context, source the file, and emit
+# NUL-delimited fields. Must only be invoked inside a subshell.
+_copy::source_from_env_isolated() {
+    unset \
+        RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND RESTIC_KEY_HINT \
+        RESTIC_REST_USERNAME RESTIC_REST_PASSWORD \
+        RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE RESTIC_FROM_PASSWORD_COMMAND \
+        RESTIC_FROM_KEY_HINT
+    export RESTIC_FLEET_ENV_NAME="$2"
+    export RESTIC_FLEET_ENV_FILE="$1"
+    export RESTIC_FLEET_CONFIG_DIR="$3"
+    set --
+    # shellcheck disable=SC1090
+    source "${RESTIC_FLEET_ENV_FILE}" >/dev/null || exit $?
+    printf '%s\0' OK \
+        "${RESTIC_REPOSITORY:-}" \
+        "${RESTIC_PASSWORD:-}" \
+        "${RESTIC_PASSWORD_FILE:-}" \
+        "${RESTIC_PASSWORD_COMMAND:-}" \
+        "${RESTIC_KEY_HINT:-}"
+}
+
+# Source the copy source env file in an isolated subshell and emit NUL-delimited fields.
+_copy::emit_from_env_payload() {
+    (_copy::source_from_env_isolated "$@")
+}
+
+# Load source repository credentials into RESTIC_FROM_* via NUL-framed IPC.
+_copy::load_from_env_credentials() {
+    local _source_file="${RESTIC_FLEET_FROM_ENV_FILE:-}"
+    local _source_dirname="" _source_dir="" _source_env_name=""
+    local _status="" _subshell_exit=0
+    local _source_repo="" _source_password="" _source_password_file="" _source_password_command="" _source_key_hint=""
+
+    if [[ -z "${_source_file}" ]]; then
+        restic-fleet::common::err "RESTIC_FLEET_FROM_ENV_FILE is not set."
+        return 1
+    fi
+    if [[ "${_source_file}" != /* && "${_source_file}" != ./* ]]; then
+        _source_file="./${_source_file}"
+    fi
+
+    _source_dirname="$(dirname -- "${_source_file}")"
+    _source_dir="$(restic-fleet::common::strip_slashes "${_source_dirname}")"
+
+    _source_env_name="${RESTIC_FLEET_FROM_ENV_NAME:-}"
+    if [[ -z "${_source_env_name}" ]]; then
+        _source_env_name="$(_config::derive_env_name "${_source_file}")" || return 1
+    fi
+
+    {
+        if ! IFS= read -r -d '' _status; then
+            restic-fleet::common::err \
+                "Failed to read source environment credentials from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+        if [[ "${_status}" == "ERR" ]]; then
+            IFS= read -r -d '' _subshell_exit || _subshell_exit=1
+            if [[ ! "${_subshell_exit}" =~ ^[0-9]+$ || "${_subshell_exit}" -eq 0 ]]; then
+                _subshell_exit=1
+            fi
+            restic-fleet::common::err \
+                "Failed to load source environment file: ${RESTIC_FLEET_FROM_ENV_FILE} (exit ${_subshell_exit})."
+            return "${_subshell_exit}"
+        fi
+        if [[ "${_status}" != "OK" ]]; then
+            restic-fleet::common::err \
+                "Failed to parse source environment credentials from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+        if ! IFS= read -r -d '' _source_repo ||
+            ! IFS= read -r -d '' _source_password ||
+            ! IFS= read -r -d '' _source_password_file ||
+            ! IFS= read -r -d '' _source_password_command ||
+            ! IFS= read -r -d '' _source_key_hint; then
+            restic-fleet::common::err \
+                "Truncated source environment credential payload from: ${RESTIC_FLEET_FROM_ENV_FILE}"
+            return 1
+        fi
+    } < <(
+        _copy::emit_from_env_payload "${_source_file}" "${_source_env_name}" "${_source_dir}" ||
+            printf 'ERR\0%d\0' "$?"
+    )
+
+    if [[ -z "${_source_repo}" ]]; then
+        unset RESTIC_FROM_REPOSITORY
+        restic-fleet::common::err \
+            "RESTIC_REPOSITORY is empty after loading source environment file: ${RESTIC_FLEET_FROM_ENV_FILE}"
+        return 1
+    fi
+    export RESTIC_FROM_REPOSITORY="${_source_repo}"
+
+    _copy::export_or_unset RESTIC_FROM_PASSWORD "${_source_password}"
+    _copy::export_or_unset RESTIC_FROM_PASSWORD_FILE "${_source_password_file}"
+    _copy::export_or_unset RESTIC_FROM_PASSWORD_COMMAND "${_source_password_command}"
+    _copy::export_or_unset RESTIC_FROM_KEY_HINT "${_source_key_hint}"
+}
+
+# Exit callback invoked by lock::on_exit inside the copy locked subshell.
+# shellcheck disable=SC2329
+_copy::on_exit() {
+    local _exit_code="${1:-1}"
+    local _signal_name="${2:-}"
+
+    _runner::report_exit \
+        "${_RF_JOB_LABEL}" "Repository copy" fail "${_exit_code}" \
+        --signal "${_signal_name}" \
+        --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
+        --reason "${_RF_FAIL_REASON:-}"
+}
+
+# Locked copy lifecycle body.
+# shellcheck disable=SC2329
+_copy::run() {
+    local _retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local _tag="" _host=""
+    local _copy_exit=0
+    local -a _copy_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" copy)
+
+    _RF_LOCK_ACQUIRED=1
+
+    for _tag in ${_RF_COPY_TAGS[@]+"${_RF_COPY_TAGS[@]}"}; do
+        _copy_cmd+=(--tag "${_tag}")
+    done
+    for _host in ${_RF_COPY_HOSTS[@]+"${_RF_COPY_HOSTS[@]}"}; do
+        _copy_cmd+=(--host "${_host}")
+    done
+    _copy_cmd+=(${_RF_COPY_EXTRA_ARGS[@]+"${_RF_COPY_EXTRA_ARGS[@]}"})
+
+    _lock::arm_unlock
+    "${_copy_cmd[@]}" || _copy_exit=$?
+
+    if [[ "${_copy_exit}" -ne 0 ]]; then
+        if ! _common::is_graceful_stop "${_copy_exit}"; then
+            restic-fleet::common::err "Restic copy failed (exit ${_copy_exit})."
+        fi
+        return "${_copy_exit}"
+    fi
+
+    _lock::disarm_unlock
+    _runner::run_post_verify || return $?
+
+    if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
+        # Clear RESTIC_FROM_* inside the subshell so source credentials never leak into target stats.
+        _runner::run_internal_stats --clear-from-env --env-file "${RESTIC_FLEET_ENV_FILE}" || return $?
+    fi
+
+    return 0
+}
+
+# Handle `restic-fleet copy`.
+_copy::cmd() {
+    local -a _config_args=()
+    local _host_name=""
+
+    _runner::reset_state
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tag=* | --host=* | --env-file=* | --from-env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _copy::usage
+                exit 0
+                ;;
+            --with-stats)
+                _RF_WITH_STATS=1
+                shift
+                ;;
+            --tag)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _RF_COPY_TAGS+=("$2")
+                shift 2
+                ;;
+            --host)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _RF_COPY_HOSTS+=("$2")
+                shift 2
+                ;;
+            --env-file | --from-env-file)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    _runner::load_config_base copy ${_config_args[@]+"${_config_args[@]}"} || exit 1
+    if [[ -z "${RESTIC_REPOSITORY:-}" ]]; then
+        restic-fleet::common::err \
+            "RESTIC_REPOSITORY is empty after loading target environment file: ${RESTIC_FLEET_ENV_FILE}"
+        exit 1
+    fi
+
+    _copy::load_from_env_credentials || exit 1
+
+    _common::check_prereqs --lock || exit 1
+    _common::rotate_logs || exit 1
+
+    restic-fleet::common::require_array REPO_ARGS_COPY || exit 1
+    _RF_COPY_EXTRA_ARGS=(${REPO_ARGS_COPY[@]+"${REPO_ARGS_COPY[@]}"})
+
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+    fi
+
+    _host_name="$(restic-fleet::common::host_name)"
+    _RF_JOB_LABEL="Restic Copy: ${RESTIC_FLEET_FROM_ENV_NAME}->${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    _common::run_preflight "${_RF_JOB_LABEL}" || exit $?
+
+    _runner::run_locked "_copy::on_exit" "_copy::run"
+}
+
+###############################################################################
+# Subcommand: prune
+###############################################################################
+
+# Print usage text for restic-fleet prune.
+_prune::usage() {
+    cat <<'EOF'
+Usage: restic-fleet prune --env-file <path> [options]
+
+Run a locked Restic repository prune with exit-11-safe lock handling, optional
+post-upload verification, and optional repository statistics refresh.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
+  --with-stats                Run repository stats refresh in repository-only mode after prune succeeds
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Exit callback invoked by lock::on_exit inside the prune locked subshell.
+# shellcheck disable=SC2329
+_prune::on_exit() {
+    local _exit_code="${1:-1}"
+    local _signal_name="${2:-}"
+
+    _runner::report_exit --clear-running \
+        "${_RF_JOB_LABEL}" "Repository prune" skip "${_exit_code}" \
+        --signal "${_signal_name}" \
+        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" \
+        --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
+        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --reason "${_RF_FAIL_REASON:-}"
+}
+
+# Locked prune lifecycle body.
+# shellcheck disable=SC2329
+_prune::run() {
+    local _retry_lock="${REPO_RETRY_LOCK:-30m}"
+    local _prune_exit=0
+    local -a _prune_cmd=(
+        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" prune
+        ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
+    )
+
+    _RF_LOCK_ACQUIRED=1
+    _runner::publish_running_state \
+        "${HASS_REPO_CONFIG_TOPIC:-}" \
+        "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" \
+        "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
+
+    _lock::arm_unlock
+    "${_prune_cmd[@]}" || _prune_exit=$?
+    if [[ "${_prune_exit}" -ne 0 ]]; then
+        if ! _common::is_graceful_stop "${_prune_exit}"; then
+            restic-fleet::common::err "Restic prune failed (exit ${_prune_exit})."
+        fi
+        return "${_prune_exit}"
+    fi
+
+    _lock::disarm_unlock
+    _runner::run_post_verify || return $?
+
+    if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
+        _runner::run_internal_stats --env-file "${RESTIC_FLEET_ENV_FILE}" || return $?
+    fi
+
+    _runner::publish_state_idle "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
+    return 0
+}
+
+# Handle `restic-fleet prune`.
+_prune::cmd() {
+    local -a _config_args=()
+    local _host_name=""
+
+    _runner::reset_state
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _prune::usage
+                exit 0
+                ;;
+            --with-stats)
+                _RF_WITH_STATS=1
+                shift
+                ;;
+            --env-file)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    _runner::load_config_base prune ${_config_args[@]+"${_config_args[@]}"} || exit 1
+    _common::check_prereqs --lock || exit 1
+    _common::rotate_logs || exit 1
+
+    restic-fleet::common::require_array REPO_ARGS_PRUNE || exit 1
+    _RF_PRUNE_EXTRA_ARGS=(${REPO_ARGS_PRUNE[@]+"${REPO_ARGS_PRUNE[@]}"})
+
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_repo_discovery || exit 1
+    fi
+
+    _host_name="$(restic-fleet::common::host_name)"
+    _RF_JOB_LABEL="Restic Prune: ${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    _common::run_preflight "${_RF_JOB_LABEL}" \
+        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || exit $?
+
+    _runner::run_locked "_prune::on_exit" "_prune::run"
+}
+
+###############################################################################
+# Subcommand: stats
+###############################################################################
+
+# Print usage text for restic-fleet stats.
+_stats::usage() {
+    cat <<'EOF'
+Usage: restic-fleet stats --env-file <path> [options]
+       restic-fleet stats --config-dir <dir> --instance <conf>-<env> [options]
+
+Collect buffered raw-data repository statistics and optional cross-scheduler
+next-run timestamps, publishing optional Home Assistant MQTT discovery and
+telemetry payloads.
+
+Options:
+  --env-file <path>           Path to repository environment file (.env.restic.<env>)
+  --config-dir <dir>          Directory holding .env.restic.* and .conf.backup.*
+                              (use with --instance for systemd/launchd unit invocations)
+  --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
+  --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
+                              (omit for repository-only stats)
+  -h, --help                  Show this help message and exit
+EOF
+}
+
+# Publish retained Failure state (when enabled) and send an error notification.
+_stats::fail() {
+    local _label="$1"
+    local _message="$2"
+    _RF_STATS_FAILURE_REPORTED=1
+    _RF_MQTT_STATE_RUNNING=0
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_REPO_STATS_STATE_TOPIC:-}" ]]; then
+        restic-fleet::mqtt::publish -r "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Failure"}' || true
+    fi
+    restic-fleet::common::notify err "${_label}" "${_message}"
+}
+
+# Publish a retained MQTT payload, or report failure and exit with the publish status.
+_stats::publish_or_fail() {
+    local _label="$1"
+    local _topic="$2"
+    local _payload="$3"
+    local _error_message="$4"
+    local _exit_code=0
+
+    restic-fleet::mqtt::publish -r "${_topic}" "${_payload}" || _exit_code=$?
+    if [[ "${_exit_code}" -ne 0 ]]; then
+        if _common::is_graceful_stop "${_exit_code}"; then
+            exit "${_exit_code}"
+        fi
+        _stats::fail "${_label}" "${_error_message} (exit ${_exit_code})."
+        exit "${_exit_code}"
+    fi
+}
+
+# Install post-preflight INT/TERM/HUP/EXIT traps for stats.
+_stats::install_exit_trap() {
+    _RF_STATS_TRAP_RAN=0
+    trap '_stats::on_exit 130 INT' INT
+    trap '_stats::on_exit 143 TERM' TERM
+    trap '_stats::on_exit 129 HUP' HUP
+    trap '_stats::on_exit "$?"' EXIT
+}
+
+# Post-preflight exit handler for stats.
+# shellcheck disable=SC2329
+_stats::on_exit() {
+    local _exit_code="${1:-$?}"
+    local _signal_name="${2:-}"
+    if [[ ! "${_exit_code}" =~ ^[0-9]+$ ]]; then
+        _exit_code=1
+    fi
+
+    if [[ "${_RF_STATS_TRAP_RAN:-0}" -eq 1 ]]; then
+        return 0
+    fi
+    _RF_STATS_TRAP_RAN=1
+
+    set +e
+    trap - EXIT
+    trap ':' INT TERM HUP
+
+    if [[ "${_exit_code}" -ne 0 && "${_RF_STATS_FAILURE_REPORTED:-0}" -eq 0 ]]; then
+        _common::report_job_exit \
+            "${_RF_JOB_LABEL}" "Repository stats" fail "${_exit_code}" \
+            --signal "${_signal_name}" \
+            --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" \
+            --lock-acquired "${_RF_MQTT_STATE_RUNNING:-0}" \
+            --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" || true
+        _RF_MQTT_STATE_RUNNING=0
+    fi
+
+    _config::cleanup_temp_files || true
+    exit "${_exit_code}"
+}
+
+# Handle `restic-fleet stats`.
+_stats::cmd() {
+    local -a _config_args=()
+    local _has_conf_hint=0
+    local _config_mode="env"
+    local _host_name=""
+    local _instance_name="" _next_run=""
+    local _stats_stdout="" _stats_json=""
+    local _scheduler_exit=0 _stats_exit=0
+
+    _runner::reset_state
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _stats::usage
+                exit 0
+                ;;
+            --config-dir | --instance | --backup-conf-name)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                _has_conf_hint=1
+                shift 2
+                ;;
+            --env-file)
+                _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ "${_has_conf_hint}" -eq 1 ]]; then
+        _config_mode="stats"
+    fi
+    _runner::load_config_base "${_config_mode}" ${_config_args[@]+"${_config_args[@]}"} || exit 1
+    _common::check_prereqs --jq || exit 1
+    _common::rotate_logs || exit 1
+
+    _common::load_optional_libs "${EXT_DIR}"
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        restic-fleet::mqtt::init || exit 1
+        restic-fleet::mqtt::build_repo_discovery || exit 1
+        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+            restic-fleet::mqtt::build_backup_discovery || exit 1
+        fi
+    fi
+
+    _host_name="$(restic-fleet::common::host_name)"
+    if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+        _RF_JOB_LABEL="Restic Stats: ${RESTIC_FLEET_CONF_NAME}/${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    else
+        _RF_JOB_LABEL="Restic Stats: ${RESTIC_FLEET_ENV_NAME}@${_host_name}"
+    fi
+
+    _common::run_preflight "${_RF_JOB_LABEL}" \
+        --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" || exit $?
+
+    _stats::install_exit_trap
+
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_CONFIG_TOPIC}" \
+            "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" "Failed to publish repository discovery payload"
+        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+            _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_BACKUP_CONFIG_TOPIC}" \
+                "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" "Failed to publish backup discovery payload"
+        fi
+        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Running"}' \
+            "Failed to publish repository stats Running state to MQTT"
+        _RF_MQTT_STATE_RUNNING=1
+    fi
+
+    if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+        if [[ -n "${EXT_DIR}" && -f "${EXT_DIR}/scheduler.sh" ]]; then
+            # shellcheck source=/dev/null
+            source "${EXT_DIR}/scheduler.sh"
+
+            _instance_name="${RESTIC_FLEET_CONF_NAME}-${RESTIC_FLEET_ENV_NAME}"
+            _next_run="$(
+                restic-fleet::scheduler::next_run "${_instance_name}"
+            )" || _scheduler_exit=$?
+            if [[ "${_scheduler_exit}" -ne 0 ]]; then
+                if _common::is_graceful_stop "${_scheduler_exit}"; then
+                    exit "${_scheduler_exit}"
+                fi
+                restic-fleet::common::err \
+                    "Failed to query next scheduled run for '${_instance_name}' (exit ${_scheduler_exit})."
+                _stats::fail "${_RF_JOB_LABEL}" \
+                    "Failed to query next scheduled run for ${_instance_name} (exit ${_scheduler_exit})."
+                exit "${_scheduler_exit}"
+            fi
+
+            if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_BACKUP_NEXT_START_TOPIC:-}" ]]; then
+                _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_BACKUP_NEXT_START_TOPIC}" "${_next_run:-null}" \
+                    "Failed to publish next backup start to MQTT"
+            fi
+        elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" &&
+            "$(restic-fleet::common::detect_platform)" == "linux" ]]; then
+            restic-fleet::common::warn \
+                "Extension 'scheduler' is not installed; skipping next_start discovery."
+        fi
+    fi
+
+    _stats_stdout="$("${RESTIC_CMD[@]}" --no-lock stats --mode raw-data --json)" || _stats_exit=$?
+    if [[ "${_stats_exit}" -ne 0 ]]; then
+        if _common::is_graceful_stop "${_stats_exit}"; then
+            exit "${_stats_exit}"
+        fi
+        restic-fleet::common::err "Restic stats failed (exit ${_stats_exit})."
+        _stats::fail "${_RF_JOB_LABEL}" "Repository stats failed (exit ${_stats_exit})."
+        exit "${_stats_exit}"
+    fi
+
+    if ! _stats_json="$(
+        jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else empty end' \
+            <<<"${_stats_stdout}" 2>/dev/null
+    )" || [[ -z "${_stats_json}" ]]; then
+        restic-fleet::common::err "Restic stats did not emit a valid JSON object."
+        _stats::fail "${_RF_JOB_LABEL}" "Repository stats returned invalid JSON."
+        exit 1
+    fi
+
+    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_TOPIC}" "${_stats_json}" \
+            "Failed to publish repository stats to MQTT"
+        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Idle"}' \
+            "Failed to publish repository stats Idle state to MQTT"
+        _RF_MQTT_STATE_RUNNING=0
+    fi
+
+    printf '%s\n' "${_stats_json}"
+    exit 0
+}
+
+###############################################################################
+# Subcommand: doctor
+###############################################################################
+
+# Print usage text for restic-fleet doctor.
+_doctor::usage() {
+    cat <<'EOF'
+Usage: restic-fleet doctor [options]
+
+Run read-only environment, library, tool, and optional manifest diagnostics
+without network access, sudo, mutations, or printing secret values.
+
+Options:
+  --config <path>   Validate manifest readability and secret .env.* permissions
+                    without printing variable values
+  -h, --help        Show this help message and exit
+EOF
+}
+
+# Extract SCHED_CONFIG_DIR from a manifest without sourcing or eval.
+# Expands only literal ${HOME} and $HOME (/ or end-of-string) in unquoted or
+# double-quoted values. Returns 2 and prints the raw value if unresolved $ or `
+# remains so doctor warns instead of silently skipping .env.* checks.
+_doctor::extract_config_dir() {
+    local _manifest="$1"
+    local _line="" _val="" _found="" _allow_home=1 _unexpanded=0
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        case "${_line}" in
+            "" | "#"*) continue ;;
+            SCHED_CONFIG_DIR=*)
+                _val="${_line#SCHED_CONFIG_DIR=}"
+                _allow_home=1
+                _unexpanded=0
+                if [[ "${_val}" == \"*\" ]]; then
+                    _val="${_val#\"}"
+                    _val="${_val%\"}"
+                elif [[ "${_val}" == \'*\' ]]; then
+                    _val="${_val#\'}"
+                    _val="${_val%\'}"
+                    _allow_home=0
+                fi
+                if [[ "${_allow_home}" -eq 1 ]]; then
+                    case "${_val}" in
+                        *'\$'* | *'`'*)
+                            _unexpanded=1
+                            ;;
+                        *)
+                            if [[ -n "${HOME:-}" ]]; then
+                                _val="${_val//\$\{HOME\}/"${HOME}"}"
+                                _val="${_val//\$HOME\//"${HOME}"/}"
+                                case "${_val}" in
+                                    *\$HOME) _val="${_val%\$HOME}${HOME}" ;;
+                                esac
+                            fi
+                            case "${_val}" in
+                                *'$'* | *'`'*) _unexpanded=1 ;;
+                            esac
+                            ;;
+                    esac
+                fi
+                _found="${_val}"
+                ;;
+        esac
+    done <"${_manifest}"
+    if [[ -n "${_found}" ]]; then
+        printf '%s\n' "${_found}"
+    fi
+    if [[ "${_unexpanded}" -eq 1 ]]; then
+        return 2
+    fi
+}
+
+# Run restic-fleet::common::check_file_perms, forward output to stderr, and
+# increment the caller's _warnings counter for each emitted Warning: line.
+# Globals:
+#   _warnings  Incremented for every Warning: line emitted by check_file_perms.
+_doctor::check_perms() {
+    local _file="$1"
+    local _kind="$2"
+    local _out="" _rc=0 _line=""
+    _out="$(restic-fleet::common::check_file_perms "${_file}" "${_kind}" 2>&1)" || _rc=$?
+    if [[ -n "${_out}" ]]; then
+        while IFS= read -r _line || [[ -n "${_line}" ]]; do
+            printf '%s\n' "${_line}" >&2
+            case "${_line}" in
+                Warning:*) _warnings=$((_warnings + 1)) ;;
+            esac
+        done <<<"${_out}"
+    fi
+    return "${_rc}"
+}
+
+# Resolve an installed, readable optional extension or command path.
+_doctor::ext_path() {
+    local _ext="$1"
+    case "${_ext}" in
+        hooks | mqtt | notify | scheduler)
+            if [[ -n "${EXT_DIR}" && -f "${EXT_DIR}/${_ext}.sh" && -r "${EXT_DIR}/${_ext}.sh" ]]; then
+                printf '%s\n' "${EXT_DIR}/${_ext}.sh"
+                return 0
+            fi
+            ;;
+        units)
+            if [[ -n "${CMD_DIR}" && -f "${CMD_DIR}/units/manage.sh" && -r "${CMD_DIR}/units/manage.sh" ]]; then
+                printf '%s\n' "${CMD_DIR}/units/manage.sh"
+                return 0
+            fi
+            ;;
+    esac
+    return 1
+}
+
+# Parse a single shell-like assignment RHS without eval or external commands.
+# Handles double quotes (with \\ and \" escapes), single quotes, trailing
+# inline comments after closing quotes, and unquoted # comments.
+_doctor::parse_rhs() {
+    local _raw="$1"
+    local _out="" _i=0 _len=0 _ch="" _next=""
+    _raw="$(restic-fleet::common::trim_ws "${_raw}")"
+    _len=${#_raw}
+    if [[ "${_raw}" == \"* ]]; then
+        for ((_i = 1; _i < _len; _i++)); do
+            _ch="${_raw:_i:1}"
+            if [[ "${_ch}" == "\\" ]] && ((_i + 1 < _len)); then
+                _next="${_raw:_i+1:1}"
+                if [[ "${_next}" == "\\" || "${_next}" == '"' ]]; then
+                    _out+="${_next}"
+                    _i=$((_i + 1))
+                    continue
+                fi
+            elif [[ "${_ch}" == '"' ]]; then
+                break
+            fi
+            _out+="${_ch}"
+        done
+        printf '%s' "${_out}"
+        return 0
+    elif [[ "${_raw}" == \'* ]]; then
+        _raw="${_raw#\'}"
+        printf '%s' "${_raw%%\'*}"
+        return 0
+    fi
+    case "${_raw}" in
+        \#*) _raw="" ;;
+        *[[:space:]]\#*) _raw="${_raw%%[[:space:]]\#*}" ;;
+    esac
+    printf '%s' "$(restic-fleet::common::trim_ws "${_raw}")"
+}
+
+# Inspect decrypted config/env files for opt-in extension toggles without eval
+# or printing any variable values. Tracks each key separately per file so
+# later assignments override only that key.
+# Globals:
+#   _failures  Incremented for each missing extension enabled by config.
+#   _cfg_ok    Cleared to 0 when a missing extension is enabled by config.
+_doctor::check_config_extensions() {
+    local _cfg_dir="$1"
+    local _file="" _line="" _key="" _val="" _ext="" _missing=""
+    local _need_pf_nm=0 _need_pf_mqtt=0 _need_pf_cmd=0 _need_pv_cmd=0
+    local _need_repo_mqtt=0 _need_notify=0 _need_notify_mqtt=0
+
+    for _file in "${_cfg_dir}"/.env.* "${_cfg_dir}"/.conf.backup.*; do
+        [[ -f "${_file}" && -r "${_file}" ]] || continue
+        case "${_file}" in
+            *.example) continue ;;
+        esac
+        if ! restic-fleet::common::assert_decrypted "${_file}" >/dev/null 2>&1; then
+            continue
+        fi
+        _need_pf_nm=0
+        _need_pf_mqtt=0
+        _need_pf_cmd=0
+        _need_pv_cmd=0
+        _need_repo_mqtt=0
+        _need_notify=0
+        _need_notify_mqtt=0
+        while IFS= read -r _line || [[ -n "${_line}" ]]; do
+            _line="$(restic-fleet::common::trim_ws "${_line}")"
+            case "${_line}" in
+                "" | "#"*) continue ;;
+                export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+            esac
+            case "${_line}" in
+                [A-Za-z_]*=*) ;;
+                *) continue ;;
+            esac
+            _key="$(restic-fleet::common::trim_ws "${_line%%=*}")"
+            _val="$(_doctor::parse_rhs "${_line#*=}")"
+            case "${_key}" in
+                REPO_MQTT_ENABLED)
+                    if [[ "${_val}" == "true" ]]; then
+                        _need_repo_mqtt=1
+                    else
+                        _need_repo_mqtt=0
+                    fi
+                    ;;
+                REPO_PREFLIGHT_NM_ONLINE)
+                    if [[ "${_val}" == "true" ]]; then
+                        _need_pf_nm=1
+                    else
+                        _need_pf_nm=0
+                    fi
+                    ;;
+                REPO_PREFLIGHT_MQTT)
+                    if [[ "${_val}" == "true" ]]; then
+                        _need_pf_mqtt=1
+                    else
+                        _need_pf_mqtt=0
+                    fi
+                    ;;
+                REPO_PREFLIGHT_CMD)
+                    if [[ -n "${_val}" ]]; then
+                        _need_pf_cmd=1
+                    else
+                        _need_pf_cmd=0
+                    fi
+                    ;;
+                REPO_POST_VERIFY_CMD)
+                    if [[ -n "${_val}" ]]; then
+                        _need_pv_cmd=1
+                    else
+                        _need_pv_cmd=0
+                    fi
+                    ;;
+                REPO_NOTIFY_BACKENDS)
+                    _need_notify=0
+                    _need_notify_mqtt=0
+                    if [[ -n "${_val}" && "${_val}" != "none" ]]; then
+                        _need_notify=1
+                        case " ${_val} " in
+                            *[[:space:]]mqtt[[:space:]]*) _need_notify_mqtt=1 ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done <"${_file}"
+
+        _missing=""
+        if [[ "${_need_pf_nm}" -eq 1 || "${_need_pf_mqtt}" -eq 1 ||
+            "${_need_pf_cmd}" -eq 1 || "${_need_pv_cmd}" -eq 1 ]] &&
+            ! _doctor::ext_path "hooks" >/dev/null; then
+            _missing="${_missing:+${_missing} }hooks"
+        fi
+        if [[ "${_need_repo_mqtt}" -eq 1 || "${_need_pf_mqtt}" -eq 1 ||
+            "${_need_notify_mqtt}" -eq 1 ]] &&
+            ! _doctor::ext_path "mqtt" >/dev/null; then
+            _missing="${_missing:+${_missing} }mqtt"
+        fi
+        if [[ "${_need_notify}" -eq 1 ]] && ! _doctor::ext_path "notify" >/dev/null; then
+            _missing="${_missing:+${_missing} }notify"
+        fi
+        for _ext in ${_missing}; do
+            restic-fleet::common::err "Config ${_file} enables missing extension '${_ext}'."
+            _failures=$((_failures + 1))
+            _cfg_ok=0
+        done
+    done
+}
+
+# Handle `restic-fleet doctor` (read-only diagnostics; zero network/sudo/secrets).
+_doctor::cmd() {
+    local _config_path=""
+    local _failures=0 _warnings=0
+    local _platform="" _bash_bin="" _tool="" _tool_path="" _ext="" _ext_path=""
+    local _cfg_ok=1 _cfg_dir="" _cfg_rc=0 _manifest_dir="" _env_file=""
+    local -a _extensions=() _req_tools=() _opt_tools=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -h | --help)
+                _doctor::usage
+                exit 0
+                ;;
+            --config)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _config_path="$2"
+                shift 2
+                ;;
+            *)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    _platform="$(restic-fleet::common::detect_platform)"
+    _bash_bin="${BASH:-}"
+    if [[ -z "${_bash_bin}" ]]; then
+        _bash_bin="$(command -v bash 2>/dev/null || printf 'bash')"
+    fi
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1))); then
+        printf 'OK: bash %s (%s)\n' "${BASH_VERSION}" "${_bash_bin}"
+    else
+        restic-fleet::common::err "Bash 4.1+ is required (found ${BASH_VERSION:-unknown}: ${_bash_bin})"
+        _failures=$((_failures + 1))
+    fi
+
+    printf 'OK: core runtime (self-contained)\n'
+    _extensions=(hooks mqtt notify scheduler)
+    for _ext in "${_extensions[@]}"; do
+        if _ext_path="$(_doctor::ext_path "${_ext}")"; then
+            printf 'OK: extension installed: %s (%s)\n' "${_ext}" "${_ext_path}"
+        else
+            printf 'Info: extension not installed: %s\n' "${_ext}"
+        fi
+    done
+    if _ext_path="$(_doctor::ext_path "units")"; then
+        printf 'OK: command installed: units (%s)\n' "${_ext_path}"
+    else
+        printf 'Info: command not installed: units\n'
+    fi
+
+    _req_tools=(restic jq flock awk date)
+    for _tool in "${_req_tools[@]}"; do
+        if _tool_path="$(command -v "${_tool}" 2>/dev/null)" && [[ -n "${_tool_path}" ]]; then
+            printf 'OK: %s (%s)\n' "${_tool}" "${_tool_path}"
+        else
+            restic-fleet::common::err "Missing required tool: ${_tool}"
+            _failures=$((_failures + 1))
+        fi
+    done
+    if [[ "${_platform}" == "darwin" ]]; then
+        if _tool_path="$(command -v gdate 2>/dev/null)" && [[ -n "${_tool_path}" ]]; then
+            printf 'OK: gdate (%s)\n' "${_tool_path}"
+        fi
+    fi
+
+    _opt_tools=(mosquitto_pub timeout)
+    case "${_platform}" in
+        linux) _opt_tools+=(systemctl systemd-analyze notify-send systemd-inhibit) ;;
+        darwin) _opt_tools+=(launchctl plutil caffeinate) ;;
+        synology) _opt_tools+=(systemctl synodsmnotify) ;;
+    esac
+    for _tool in "${_opt_tools[@]}"; do
+        if _tool_path="$(command -v "${_tool}" 2>/dev/null)" && [[ -n "${_tool_path}" ]]; then
+            printf 'OK: %s (%s)\n' "${_tool}" "${_tool_path}"
+        else
+            restic-fleet::common::warn "Optional tool not found: ${_tool}"
+            _warnings=$((_warnings + 1))
+        fi
+    done
+
+    if [[ -n "${_config_path}" ]]; then
+        if ! restic-fleet::common::assert_decrypted "${_config_path}"; then
+            _failures=$((_failures + 1))
+            _cfg_ok=0
+        elif ! _doctor::check_perms "${_config_path}" code; then
+            _failures=$((_failures + 1))
+            _cfg_ok=0
+        else
+            _cfg_rc=0
+            _cfg_dir="$(_doctor::extract_config_dir "${_config_path}")" || _cfg_rc=$?
+            if [[ "${_cfg_rc}" -eq 2 ]]; then
+                restic-fleet::common::warn \
+                    "Cannot expand dynamic SCHED_CONFIG_DIR (${_cfg_dir}); skipping .env.* checks."
+                _warnings=$((_warnings + 1))
+                _cfg_ok=0
+            elif [[ -n "${_cfg_dir}" ]]; then
+                if [[ "${_cfg_dir}" != /* ]]; then
+                    _manifest_dir="$(dirname -- "${_config_path}")"
+                    if [[ -d "${_manifest_dir}/${_cfg_dir}" ]]; then
+                        _cfg_dir="${_manifest_dir}/${_cfg_dir}"
+                    fi
+                fi
+                if [[ -d "${_cfg_dir}" ]]; then
+                    for _env_file in "${_cfg_dir}"/.env.*; do
+                        [[ -f "${_env_file}" ]] || continue
+                        case "${_env_file}" in
+                            *.example) continue ;;
+                        esac
+                        if ! restic-fleet::common::assert_decrypted "${_env_file}"; then
+                            _failures=$((_failures + 1))
+                            _cfg_ok=0
+                        elif ! _doctor::check_perms "${_env_file}" secret; then
+                            _failures=$((_failures + 1))
+                            _cfg_ok=0
+                        fi
+                    done
+                    _doctor::check_config_extensions "${_cfg_dir}"
+                fi
+            fi
+        fi
+        if [[ "${_cfg_ok}" -eq 1 ]]; then
+            printf 'OK: config manifest checked (%s)\n' "${_config_path}"
+        fi
+    fi
+
+    printf 'Doctor summary: %d error(s), %d warning(s).\n' "${_failures}" "${_warnings}"
+    if [[ "${_failures}" -ne 0 ]]; then
+        exit 1
+    fi
+    exit 0
+}
+
+###############################################################################
+# Subcommand: units
+###############################################################################
+
+# Source optional units command manage.sh inside a subshell so it reuses
+# in-memory core helpers while isolating traps, globals, and exit codes.
+_cli::cmd_units() {
+    local _units_script=""
+    if [[ -n "${CMD_DIR}" && -f "${CMD_DIR}/units/manage.sh" && -r "${CMD_DIR}/units/manage.sh" ]]; then
+        _units_script="${CMD_DIR}/units/manage.sh"
+    else
+        restic-fleet::common::err \
+            "Unable to locate unit manager (command 'units' is not installed:" \
+            "${CMD_DIR:-${SCRIPT_DIR}/../lib/commands}/units/manage.sh;" \
+            'install with make install-commands COMMANDS="units").'
+        return 1
+    fi
+    (
+        # shellcheck source=/dev/null
+        source "${_units_script}" || exit 1
+        if ! declare -F restic-fleet::units::main >/dev/null 2>&1; then
+            restic-fleet::common::err \
+                "Unit manager command does not define restic-fleet::units::main: ${_units_script}"
+            exit 1
+        fi
+        restic-fleet::units::main "$@"
+    )
+}
+
+###############################################################################
+# Entrypoint
+###############################################################################
+
+# Dispatch top-level CLI subcommands.
+main() {
+    if [[ $# -eq 0 ]]; then
+        restic-fleet::common::err "Missing command."
+        _cli::usage_main >&2
+        exit 1
+    fi
+
+    local _cmd="$1"
+    shift
+    case "${_cmd}" in
+        -h | --help)
+            _cli::usage_main
+            exit 0
+            ;;
+        help)
+            if [[ $# -eq 0 ]]; then
+                _cli::usage_main
+                exit 0
+            fi
+            case "$1" in
+                backup) _backup::usage ;;
+                check) _check::usage ;;
+                copy) _copy::usage ;;
+                doctor) _doctor::usage ;;
+                prune) _prune::usage ;;
+                stats) _stats::usage ;;
+                units) _cli::cmd_units --help ;;
+                *)
+                    restic-fleet::common::err "Unknown command: $1"
+                    exit 1
+                    ;;
+            esac
+            exit 0
+            ;;
+        backup) _backup::cmd "$@" ;;
+        check) _check::cmd "$@" ;;
+        copy) _copy::cmd "$@" ;;
+        doctor) _doctor::cmd "$@" ;;
+        prune) _prune::cmd "$@" ;;
+        stats) _stats::cmd "$@" ;;
+        units) _cli::cmd_units "$@" ;;
+        *)
+            restic-fleet::common::err "Unknown command: ${_cmd}"
+            exit 1
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

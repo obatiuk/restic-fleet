@@ -1,23 +1,23 @@
 # Configuration Reference
 
-Read when: authoring `.env.restic.<env>`, `.env.mqtt`, `.conf.backup.<conf>`, or `.conf.restic-fleet` files, using
-`src/lib/backup-helpers.sh` and preloaded helpers, configuring pre-flight or post-upload hooks, enabling notification
-backends, or integrating `Home Assistant` `MQTT` autodiscovery.
+Read when: authoring `.env.restic.<env>`, `.env.mqtt.<env>`, `.conf.backup.<conf>`, or `.conf.restic-fleet` files, using
+built-in `restic-fleet::backup::*` and preloaded helpers, configuring pre-flight or post-upload hooks, enabling
+notification backends, or integrating `Home Assistant` `MQTT` autodiscovery.
 
 ## Variable Namespace Overview & Load Order
 
 `restic-fleet` partitions every variable by prefix so you can tell at a glance which file owns a setting, whether it is
 exported to child processes, and whether it belongs to an upstream tool:
 
-| Prefix Namespace                           | Home File / Owner                  | Exported | Purpose                                                                                |
-| :----------------------------------------- | :--------------------------------- | :------- | :------------------------------------------------------------------------------------- |
-| `RESTIC_*`, `RCLONE_*`, `AWS_*`, `B2_*`    | `.env.restic.<env>` / unit env     | Yes      | Native upstream `restic`, `rclone`, and cloud SDK variables (`RESTIC_CACHE_DIR`, etc.) |
-| `XDG_*`, `PATH`, `NO_COLOR`                | Unit env / OS session              | Yes      | Standard freedesktop and POSIX environment variables                                   |
-| `REPO_*` (`25` variables)                  | `.env.restic.<env>`                | Yes*     | Per-repository locking, `restic` command/args, hooks, notifications, and `MQTT` toggle |
-| `MQTT_*` (`11` variables)                  | `.env.mqtt` (`REPO_MQTT_ENV_FILE`) | Yes*     | Shared `MQTT` broker connection, origin override, and uplink pre-flight check          |
-| `BACKUP_*` (`9` variables)                 | `.conf.backup.<conf>`              | No       | Per-backup-set `Bash` argument arrays, retention mode, OS/extra tags, and temp paths   |
-| `SCHED_*`, `SYSTEMD_*`, `LAUNCHD_*` (`41`) | `.conf.restic-fleet`               | No       | Cross-platform and dialect-specific scheduler unit generator directives                |
-| `RESTIC_FLEET_*` (`15` variables)          | Agents & rendered scheduler units  | Mixed    | Read-only runtime context globals and unit-injected internal runtime settings          |
+| Prefix Namespace                           | Home File / Owner                        | Exported | Purpose                                                                                |
+| :----------------------------------------- | :--------------------------------------- | :------- | :------------------------------------------------------------------------------------- |
+| `RESTIC_*`, `RCLONE_*`, `AWS_*`, `B2_*`    | `.env.restic.<env>` / unit env           | Yes      | Native upstream `restic`, `rclone`, and cloud SDK variables (`RESTIC_CACHE_DIR`, etc.) |
+| `XDG_*`, `PATH`, `NO_COLOR`                | Unit env / OS session                    | Yes      | Standard freedesktop and POSIX environment variables                                   |
+| `REPO_*` (`25` variables)                  | `.env.restic.<env>`                      | Yes*     | Per-repository locking, `restic` command/args, hooks, notifications, and `MQTT` toggle |
+| `MQTT_*` (`11` variables)                  | `.env.mqtt.<env>` (`REPO_MQTT_ENV_FILE`) | Yes*     | Shared `MQTT` broker connection, origin override, and uplink pre-flight check          |
+| `BACKUP_*` (`9` variables)                 | `.conf.backup.<conf>`                    | No       | Per-backup-set `Bash` argument arrays, retention mode, OS/extra tags, and temp paths   |
+| `SCHED_*`, `SYSTEMD_*`, `LAUNCHD_*` (`41`) | `.conf.restic-fleet`                     | No       | Cross-platform and dialect-specific scheduler unit generator directives                |
+| `RESTIC_FLEET_*` (`15` variables)          | Agents & rendered scheduler units        | Mixed    | Read-only runtime context globals and unit-injected internal runtime settings          |
 
 *\*`REPO_ARGS_*` are `Bash` indexed arrays (unexported in subshells), and `MQTT_PASSWORD` is immediately un-exported
 with `export -n` after sourcing `.env.restic.<env>` and `REPO_MQTT_ENV_FILE` so broker passwords stay in-process only.*
@@ -27,32 +27,38 @@ Agents load configuration in five deterministic stages:
 1. **Unit environment** (optional, injected before agent startup): `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`,
    `RESTIC_FLEET_LOG_DIR`, `RESTIC_FLEET_LOG_MAX_BYTES`, `RESTIC_FLEET_LOG_MAX_GENERATIONS`, `RESTIC_FLEET_BIN_PATH`,
    `RESTIC_FLEET_COPY_FROM_ENV_FILE` (`systemd` `restic-copy@` drop-ins), and `PATH`, rendered by
-   `scripts/manage-units.sh` from `.conf.restic-fleet`.
+   `restic-fleet units` (`src/lib/commands/units/manage.sh`) from `.conf.restic-fleet`.
 2. **Repository environment** (`.env.restic.<env>` or `--env-file <path>`, required): sourced with `set -a` so
    `restic` and backend tools inherit repository credentials (`MQTT_PASSWORD` is un-exported via `export -n`).
-3. **Shared `MQTT` environment** (`REPO_MQTT_ENV_FILE`, optional, such as `.env.mqtt`): sourced once with `set -a`
+3. **Shared `MQTT` environment** (`REPO_MQTT_ENV_FILE`, optional, such as `.env.mqtt.<env>`): sourced once with `set -a`
    (un-exporting `MQTT_PASSWORD`) whenever `REPO_MQTT_ENABLED="true"`, `REPO_NOTIFY_BACKENDS` includes `mqtt`, or
    `REPO_PREFLIGHT_MQTT="true"`.
-4. **Backup set configuration** (`.conf.backup.<conf>` or `--conf-file <path>`, `restic-backup` only): sourced
+4. **Backup set configuration** (`.conf.backup.<conf>` or `--conf-file <path>`, `restic-fleet backup` only): sourced
    in-process without `set -a` so local helper variables and `BACKUP_ARGS_*` `Bash` arrays stay unexported.
-5. **Copy source repository** (`--from-env-file <path>`, `restic-copy` only): a plain `.env.restic.<from_env>`
-   repository file loaded inside an isolated NUL-framed subshell. `restic-copy` maps its `RESTIC_REPOSITORY`,
+5. **Copy source repository** (`--from-env-file <path>`, `restic-fleet copy` only): a plain `.env.restic.<from_env>`
+   repository file loaded inside an isolated NUL-framed subshell. `restic-fleet copy` maps its `RESTIC_REPOSITORY`,
    `RESTIC_PASSWORD`, `RESTIC_PASSWORD_FILE`, `RESTIC_PASSWORD_COMMAND`, and `RESTIC_KEY_HINT` to `restic`'s
    `RESTIC_FROM_*` variables in memory without overwriting target `RESTIC_*` settings; any `RESTIC_FROM_*` variables
    defined inside the source file are ignored.
 
 ### Invocation Flags and Instance Resolution
 
-- `restic-check` and `restic-prune` take `--env-file <path>`; `restic-copy` requires `--env-file <target>` and
-  `--from-env-file <source>`.
-- `restic-backup` and `restic-stats` accept either explicit file flags (`--env-file`, plus `--conf-file` for
-  `restic-backup` or optional `--backup-conf-name <name>` for `restic-stats`) or
-  `--config-dir <dir> --instance <conf>-<env>` for `systemd` `@.service` template units and `launchd` plists.
-- **Longest-prefix `--instance` matching**: `src/lib/config.sh` lists all `.conf.backup.*` files in `<dir>` sorted by
-  descending short-name length (lexicographic tie-breaker) and picks the first `<conf>` where `<instance>` starts with
-  `<conf>-` and `<dir>/.env.restic.<rest>` exists on disk. Both `<conf>` and `<env>` may contain hyphens (for example,
-  `srv-primary-infra` resolves `conf=srv` and `env=primary-infra`, while `app-db-primary` resolves `conf=app-db` and
-  `env=primary`). Keep short names path-safe (letters, digits, hyphens, underscores, or dots; no slashes or spaces).
+- `restic-fleet check` and `restic-fleet prune` take `--env-file <path>`; `restic-fleet copy` requires
+  `--env-file <target>` and `--from-env-file <source>`.
+- `restic-fleet backup` and `restic-fleet stats` accept either explicit file flags (`--env-file`, plus `--conf-file`
+  for `backup` or optional `--backup-conf-name <name>` for `stats`) or `--config-dir <dir> --instance <conf>-<env>` for
+  `systemd` `@.service` template units and `launchd` plists.
+- `restic-fleet doctor [--config <path>]` runs read-only checks on `Bash`, self-contained core runtime, optional
+  extension installation status, required and optional tools, and optional manifest/secret permissions without sourcing
+  files or printing values. Absent optional extensions print `Info:` only; `doctor` fails only when required tools are
+  missing or decrypted `.env.*` / `.conf.backup.*` files enable an extension that is not installed (comments and
+  `*.example` files are skipped).
+- **Longest-prefix `--instance` matching**: `src/bin/restic-fleet` (folded config API) lists all `.conf.backup.*` files
+  in `<dir>` sorted by descending short-name length (lexicographic tie-breaker) and picks the first `<conf>` where
+  `<instance>` starts with `<conf>-` and `<dir>/.env.restic.<rest>` exists on disk. Both `<conf>` and `<env>` may
+  contain hyphens (for example, `srv-primary-infra` resolves `conf=srv` and `env=primary-infra`, while `app-db-primary`
+  resolves `conf=app-db` and `env=primary`). Keep short names path-safe (letters, digits, hyphens, underscores, or dots;
+  no slashes or spaces).
 - **Explicit file short-name derivation**: When invoked via `--env-file` or `--conf-file`, short names strip
   `.env.restic.`, `.env.`, trailing `.env`, `.conf.backup.`, `.conf.`, trailing `.conf`, or a leading `.`
   (`--backup-conf-name <name>` overrides the derived backup config name).
@@ -60,7 +66,7 @@ Agents load configuration in five deterministic stages:
 ### `git-crypt` Ciphertext Guard & File Permissions
 
 Before sourcing any `.env.restic.*`, `--from-env-file`, `REPO_MQTT_ENV_FILE`, `.conf.backup.*`, or `.conf.restic-fleet`
-file, `src/lib/common.sh` inspects the first `9` bytes for the `git-crypt` header (`004749544352595054`) and aborts
+file, `src/bin/restic-fleet` inspects the first `9` bytes for the `git-crypt` header (`004749544352595054`) and aborts
 with a clear unlock message if encrypted. It then checks both the file and its parent directory with POSIX `find -L`
 and `-perm` (`-L` follows symlinks to target modes so dotfile symlink managers work cleanly):
 
@@ -104,7 +110,7 @@ Store upstream `restic` / `rclone` credentials and all `25` per-repository `REPO
 | `REPO_POST_VERIFY_CMD`          | empty                                                           | Custom post-upload verification command executed via `bash -c` after `backup`, `prune`, or `copy`       |
 | `REPO_HOST_NAME`                | short `hostname` (`%%.*`)                                       | Override host label in snapshot tags and `Home Assistant` devices (keep consistent across all repos)    |
 | `REPO_MQTT_ENABLED`             | `false`                                                         | Set `true` to publish `Home Assistant` `MQTT` discovery, state, stats, and `mqtt` alerts for this repo  |
-| `REPO_MQTT_ENV_FILE`            | empty                                                           | Path to the shared `0600` `MQTT` broker and uplink-check file (such as `.env.mqtt`)                     |
+| `REPO_MQTT_ENV_FILE`            | empty                                                           | Path to the shared `0600` `MQTT` broker and uplink-check file (such as `.env.mqtt.default`)             |
 | `REPO_NOTIFY_BACKENDS`          | `none`                                                          | Whitespace-delimited notification backends (`none`, `notify-send`, `synology`, `mqtt`, `exec`)          |
 | `REPO_NOTIFY_SEND_APP`          | `restic backup`                                                 | Application name passed to `notify-send -a`                                                             |
 | `REPO_NOTIFY_SEND_ID`           | empty                                                           | Optional numeric desktop notification replacement ID passed to `notify-send -r`                         |
@@ -131,7 +137,7 @@ REPO_NOTIFY_MQTT_TOPIC="alerts/backups"
 REPO_NOTIFY_MQTT_SEVERITIES="err"
 
 REPO_MQTT_ENABLED="true"
-REPO_MQTT_ENV_FILE="${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/.env.mqtt"
+REPO_MQTT_ENV_FILE="${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/.env.mqtt.default"
 ```
 
 To run `restic` under `sudo` from an unprivileged user session for a repository, set a multi-word `REPO_RESTIC_CMD` in
@@ -143,15 +149,19 @@ REPO_RESTIC_CMD="sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD,RESTIC_CA
 
 > [!TIP]
 > If you also run `source ~/.config/restic-fleet/.env.restic.primary` interactively for manual `restic snapshots` or
-> `restic restore` commands, stick to plain `Bash` inside `.env.restic.<env>` and provide a default path fallback such
-> as `"${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/rclone.conf"`.
+> `restic restore` commands, plain-variable `.env.restic.<env>` files work standalone when you provide a default path
+> fallback such as `"${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/rclone.conf"`. Helper-based recipes (such as
+> `docs/examples/recipes/.env.restic.keyring`) require `source "$(command -v restic-fleet)"` first when sourced
+> interactively.
 
-## 2. Shared `MQTT` Environment (`.env.mqtt` / `REPO_MQTT_ENV_FILE`)
+## 2. Shared `MQTT` Environment (`.env.mqtt.<env>` / `REPO_MQTT_ENV_FILE`)
 
 Place shared broker credentials and the retained-topic uplink check definition in one `0600` file (such as
-`<config-dir>/.env.mqtt`) referenced via `REPO_MQTT_ENV_FILE` from each `.env.restic.<env>`. `src/lib/mqtt.sh` loads
-`REPO_MQTT_ENV_FILE` at most once per run whenever `REPO_MQTT_ENABLED="true"`, `REPO_NOTIFY_BACKENDS` includes `mqtt`,
-or `REPO_PREFLIGHT_MQTT="true"`:
+`<config-dir>/.env.mqtt.default`) referenced via `REPO_MQTT_ENV_FILE` from each `.env.restic.<env>`. The `<env>` suffix
+is not significant, is ignored by `restic-fleet`, and is kept only for consistency with `.env.restic.<env>`
+(`REPO_MQTT_ENV_FILE` accepts any path, including plain `.env.mqtt`).
+`src/lib/extensions/mqtt.sh` loads `REPO_MQTT_ENV_FILE` at most once per run whenever `REPO_MQTT_ENABLED="true"`,
+`REPO_NOTIFY_BACKENDS` includes `mqtt`, or `REPO_PREFLIGHT_MQTT="true"`:
 
 | Variable                 | Default                                 | Description                                                                                       |
 | :----------------------- | :-------------------------------------- | :------------------------------------------------------------------------------------------------ |
@@ -168,18 +178,18 @@ or `REPO_PREFLIGHT_MQTT="true"`:
 | `MQTT_PREFLIGHT_TIMEOUT` | `5`                                     | Positive integer timeout in seconds passed to `mosquitto_sub -W`                                  |
 
 **Password isolation**: Sourcing `.env.restic.<env>` or `REPO_MQTT_ENV_FILE` un-exports `MQTT_PASSWORD` (`export -n`)
-so broker passwords remain in-process only. When `MQTT_PASSWORD` is non-empty, `src/lib/mqtt.sh` creates a
+so broker passwords remain in-process only. When `MQTT_PASSWORD` is non-empty, `src/lib/extensions/mqtt.sh` creates a
 per-invocation `0700` directory under `$XDG_RUNTIME_DIR` (when writable, user-owned, and non-world-writable) or
 `$TMPDIR` (`/tmp`), writes `-P <password>` to a `0600` `mosquitto_pub` or `mosquitto_sub` config file, runs the client
 with `XDG_CONFIG_HOME` set to that directory for that call only, and removes the directory immediately afterward (with
 `EXIT`/`INT`/`TERM` trap protection) so passwords never appear in `ps` or `/proc/*/cmdline`. When `MQTT_PASSWORD` is
 non-empty, any user `~/.config/mosquitto_{pub,sub}` file is bypassed for those calls.
 
-## 3. Backup Set Configuration (`.conf.backup.<conf>`) & `src/lib/backup-helpers.sh`
+## 3. Backup Set Configuration (`.conf.backup.<conf>`) & Built-In Helpers
 
-`restic-backup` sources `.conf.backup.<conf>` in-process without `set -a`. Every `BACKUP_ARGS_*` variable is validated
-with `restic-fleet::common::require_array` and must be a `Bash` indexed array (non-empty strings fail immediately with
-an array-syntax example):
+`restic-fleet backup` sources `.conf.backup.<conf>` in-process without `set -a`. Every `BACKUP_ARGS_*` variable is
+validated with `restic-fleet::common::require_array` and must be a `Bash` indexed array (non-empty strings fail
+immediately with an array-syntax example):
 
 | Variable                | Default                          | Description                                                                                                 |
 | :---------------------- | :------------------------------- | :---------------------------------------------------------------------------------------------------------- |
@@ -193,12 +203,18 @@ an array-syntax example):
 | `BACKUP_TAG_OS_VERSION` | auto-detected (`detect_os_tags`) | OS version tag formatted as `<os_name>:<version>`                                                           |
 | `BACKUP_TEMP_FILES`     | empty `()`                       | `Bash` indexed array of temporary paths removed on exit (prefer `restic-fleet::config::register_temp_file`) |
 
-### `src/lib/backup-helpers.sh` Helpers
+### Built-In Backup Helpers
+
+`restic-fleet::backup::*` functions are built directly into `src/bin/restic-fleet`, so `.conf.backup.<conf>` files call
+them without any `source` line. When linting `.conf.backup.*` standalone with `shellcheck`, add
+`# shellcheck shell=bash disable=SC2034` at the top of the file (no `# shellcheck source=` directive is needed).
 
 1. **`restic-fleet::backup::detect_os_tags`**:
    Detects the host OS without sourcing host files and exports `BACKUP_TAG_OS_NAME` and `BACKUP_TAG_OS_VERSION`.
 2. **`restic-fleet::backup::preview [options] <folder> [exclude-file|-] [extra-files...]`**:
-   Supports `--follow-root` (`find -H` for symlinked roots such as `macOS` `/etc/synthetic.conf` `/srv`), `--sudo`, and
+   Supports `--follow-root` (`find -H` for symlinked roots such as `macOS` `/etc/synthetic.conf` `/srv`), `--sudo`,
+   `--home <dir>` (also `--home=<dir>`; overrides `$HOME` and unset `XDG_*_HOME` defaults when expanding exclude-file
+   entries without mutating caller `HOME` or overriding explicitly exported `XDG_*_HOME` variables), and
    `--style auto|ansi|journald|plain`. Prints a sorted top-level `[+]` / `[-]` preview of `<folder>` against
    `<exclude-file>` (pass `-` when no exclude file is used), expanding `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`,
    `$XDG_STATE_HOME`, and `$XDG_CACHE_HOME` in pure `Bash`, unescaping `[#]` and `\#` patterns (such as Synology DSM
@@ -207,7 +223,8 @@ an array-syntax example):
 3. **`restic-fleet::backup::build_standard_args [options] [--] [targets...]`**:
    Unsets and populates `BACKUP_ARGS_BACKUP` (`--exclude-caches --cleanup-cache ...`), `BACKUP_ARGS_COMPARE`,
    `BACKUP_ARGS_FORGET`, and `BACKUP_ARGS_STATS` as `Bash` indexed arrays in the current shell. Options:
-   `--conf-name`, `--host`, `--tag-prefix`, `--exclude-file`, `--exclude-flag` (default `--iexclude-file`),
+   `--conf-name`, `--host`, `--tag-prefix`, repeatable `--exclude-file` (preserves order, skips empty values, and shares
+   `--exclude-flag`), `--exclude-flag` (default `--iexclude-file`),
    `--group-by` (default `host`), `--keep-tag` (default `keep`; pass `""` to omit), `--keep-last` (`10`),
    `--keep-daily` (`7`), `--keep-weekly` (`4`), `--keep-monthly` (`12`), and `--keep-yearly` (`5`). Append extra
    `restic backup` flags afterward with `BACKUP_ARGS_BACKUP+=(--one-file-system)`.
@@ -219,22 +236,21 @@ an array-syntax example):
      protecting snapshots tagged `keep`.
    - **Overriding or omitting OS tags**: `build_standard_args` calls `detect_os_tags` automatically whenever either
      `BACKUP_TAG_OS_NAME` or `BACKUP_TAG_OS_VERSION` is empty. Set both variables to non-empty strings before calling
-     `build_standard_args` to override them, or omit `src/lib/backup-helpers.sh` and assign the four `BACKUP_ARGS_*`
+     `build_standard_args` to override them, or skip the helpers and assign the four `BACKUP_ARGS_*`
      arrays directly (if you omit `--tag` completely, set `BACKUP_ARGS_COMPARE=(--host "<host>")` explicitly so
      comparisons do not fall back to `--tag <conf>`).
 4. **`restic-fleet::backup::create_stage_dir <name>`**:
    Creates and validates a private `0700` staging directory `<base>/restic-fleet-stage/<name>` under the first
    existing, writable, non-world-writable directory in `XDG_RUNTIME_DIR`, `/run`, or `XDG_CACHE_HOME` (default
    `$HOME/.cache`), rejects invalid names, symlinks, non-directories, and paths not owned by the current user, registers
-   the `<name>` leaf directory with `restic-fleet::config::register_temp_file` when `config.sh` is loaded, and sets
-   `BACKUP_STAGE_DIR`. Call `restic-fleet::config::register_temp_file` directly for any custom temporary paths.
+   the `<name>` leaf directory with `restic-fleet::config::register_temp_file` when the `restic-fleet` config API is
+   loaded, and sets `BACKUP_STAGE_DIR`. Call `restic-fleet::config::register_temp_file` directly for any custom
+   temporary paths.
 
-Example `.conf.backup.srv` using `backup-helpers.sh`:
+Example `.conf.backup.srv` using built-in `restic-fleet::backup::*` helpers:
 
 ```bash
-# shellcheck source=src/lib/backup-helpers.sh
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
-
+# shellcheck shell=bash disable=SC2034
 BACKUP_PRUNE_MODE="forget"
 _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
 
@@ -249,7 +265,7 @@ BACKUP_ARGS_BACKUP+=(--one-file-system)
 unset _exclude_file
 ```
 
-Example hand-written `.conf.backup.home` without `backup-helpers.sh` (preserving paths containing spaces):
+Example hand-written `.conf.backup.home` without helper calls (preserving paths containing spaces):
 
 ```bash
 BACKUP_PRUNE_MODE="forget-prune"
@@ -267,8 +283,9 @@ BACKUP_ARGS_STATS=("${BACKUP_ARGS_COMPARE[@]}")
 
 ## 4. Schedule Manifest Variables (`.conf.restic-fleet`)
 
-`.conf.restic-fleet` configures `scripts/manage-units.sh` using `14` cross-platform `SCHED_*` directives, `19`
-`SYSTEMD_*` directives, and `8` `LAUNCHD_*` directives (`41` total), followed by `restic-fleet::job::*` declarations.
+`.conf.restic-fleet` configures `restic-fleet units` (`src/lib/commands/units/manage.sh`) using `14` cross-platform
+`SCHED_*` directives, `19` `SYSTEMD_*` directives, and `8` `LAUNCHD_*` directives (`41` total), followed by
+`restic-fleet::job::*` declarations.
 See [docs/schedulers.md](schedulers.md) for the full `restic-fleet::job::*` DSL, cache isolation rules, hardening
 presets, and scheduler lifecycle commands:
 
@@ -318,23 +335,23 @@ presets, and scheduler lifecycle commands:
 
 ## 5. Read-Only Runtime Context & Unit-Injected Environment (`RESTIC_FLEET_*`)
 
-Users never assign `RESTIC_FLEET_*` inside `.env.restic.<env>`, `.env.mqtt`, or `.conf.backup.<conf>` (except dynamic
-interactive-shell wrappers such as `${RESTIC_FLEET_ENV_NAME:-}` fallback checks when sourcing an env file outside an
-agent). Ten variables are populated at agent startup as read-only context for sourced configs, and five are injected
-by rendered scheduler units (alongside upstream `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`, and `PATH`):
+Users never assign `RESTIC_FLEET_*` inside `.env.restic.<env>`, `.env.mqtt.<env>`, or `.conf.backup.<conf>`
+(except dynamic interactive-shell wrappers such as `${RESTIC_FLEET_ENV_NAME:-}` fallback checks when sourcing an env
+file outside an agent). Ten variables are populated at agent startup as read-only context for sourced configs, and
+five are injected by rendered scheduler units (alongside upstream `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`, and `PATH`):
 
 | Variable                           | Populated / Injected By                                  | Default / Value                         | Description                                                                                      |
 | :--------------------------------- | :------------------------------------------------------- | :-------------------------------------- | :----------------------------------------------------------------------------------------------- |
-| `RESTIC_FLEET_LIB_DIR`             | Agent startup (exported)                                 | `<prefix>/lib/restic-fleet`             | Canonical directory holding `common.sh`, `backup-helpers.sh`, `mqtt.sh`, and sibling libraries   |
+| `RESTIC_FLEET_LIB_DIR`             | Agent startup (exported)                                 | `<prefix>/lib/restic-fleet`             | Library root (`extensions/` and `commands/`); empty when absent                                  |
 | `RESTIC_FLEET_PLATFORM`            | Agent `bootstrap_platform`                               | `linux`, `synology`, `darwin`           | Detected host OS token (`unknown` on unrecognized `uname -s`)                                    |
-| `RESTIC_FLEET_CONFIG_DIR`          | Agent `config::parse_args`                               | `dirname` of active env file            | Active configuration directory (use for sibling paths such as `lst.exclude.*` or `rclone.conf`)  |
-| `RESTIC_FLEET_ENV_NAME`            | Agent `config::parse_args` (or `copy` source subshell)   | Derived `<env>` short name              | Active target repository name (or source `<from_env>` inside `restic-copy`'s source subshell)    |
-| `RESTIC_FLEET_ENV_FILE`            | Agent `config::parse_args` (or `copy` source subshell)   | Resolved `.env.restic.<env>`            | Active target repository env file path (or `--from-env-file` inside `restic-copy` subshell)      |
-| `RESTIC_FLEET_CONF_NAME`           | Agent `config::parse_args` (`backup`, linked `stats`)    | Derived `<conf>` short name             | Active backup set name (empty in repo-only `check`, `prune`, `copy`, and unlinked `stats` runs)  |
-| `RESTIC_FLEET_CONF_FILE`           | Agent `config::parse_args` (`backup`, unit `stats`)      | Resolved `.conf.backup.<conf>`          | Active backup set config file path                                                               |
-| `RESTIC_FLEET_INSTANCE`            | Agent `config::parse_args`                               | `<conf>-<env>` or `<env>`               | Combined instance identifier in `backup`/linked `stats` mode, or `<env>` in repo-only modes      |
-| `RESTIC_FLEET_FROM_ENV_NAME`       | Agent `config::parse_args` (`copy` only)                 | Derived `<from_env>` short name         | Source repository short name in `restic-copy`                                                    |
-| `RESTIC_FLEET_FROM_ENV_FILE`       | Agent `config::parse_args` (`copy` only)                 | Resolved `--from-env-file` path         | Source repository env file path in `restic-copy`                                                 |
+| `RESTIC_FLEET_CONFIG_DIR`          | Agent `_config::parse_args`                              | `dirname` of active env file            | Active configuration directory (use for sibling paths such as `lst.exclude.*` or `rclone.conf`)  |
+| `RESTIC_FLEET_ENV_NAME`            | Agent `_config::parse_args` (or `copy` source subshell)  | Derived `<env>` short name              | Active target repository name (or source `<from_env>` inside `copy`'s source subshell)           |
+| `RESTIC_FLEET_ENV_FILE`            | Agent `_config::parse_args` (or `copy` source subshell)  | Resolved `.env.restic.<env>`            | Active target repository env file path (or `--from-env-file` inside `copy`'s source subshell)    |
+| `RESTIC_FLEET_CONF_NAME`           | Agent `_config::parse_args` (`backup`, linked `stats`)   | Derived `<conf>` short name             | Active backup set name (empty in repo-only `check`, `prune`, `copy`, and unlinked `stats` runs)  |
+| `RESTIC_FLEET_CONF_FILE`           | Agent `_config::parse_args` (`backup`, unit `stats`)     | Resolved `.conf.backup.<conf>`          | Active backup set config file path                                                               |
+| `RESTIC_FLEET_INSTANCE`            | Agent `_config::parse_args`                              | `<conf>-<env>` or `<env>`               | Combined instance identifier in `backup`/linked `stats` mode, or `<env>` in repo-only modes      |
+| `RESTIC_FLEET_FROM_ENV_NAME`       | Agent `_config::parse_args` (`copy` only)                | Derived `<from_env>` short name         | Source repository short name in `restic-fleet copy`                                              |
+| `RESTIC_FLEET_FROM_ENV_FILE`       | Agent `_config::parse_args` (`copy` only)                | Resolved `--from-env-file` path         | Source repository env file path in `restic-fleet copy`                                           |
 | `RESTIC_FLEET_LOG_DIR`             | Unit env (`LAUNCHD_LOG_DIR` or `SCHED_ENVIRONMENT`)      | empty (disabled)                        | Directory of top-level `*.log` files rotated with `gzip` `copytruncate` before each agent run    |
 | `RESTIC_FLEET_LOG_MAX_BYTES`       | Unit env (`LAUNCHD_LOG_MAX_BYTES` / `SCHED_ENVIRONMENT`) | `10485760` (`10 MiB`)                   | Byte threshold above which `*.log` files in `RESTIC_FLEET_LOG_DIR` are rotated                   |
 | `RESTIC_FLEET_LOG_MAX_GENERATIONS` | Unit env (`LAUNCHD_LOG_MAX_GENERATIONS` / env)           | `5`                                     | Number of `.1.gz`..`.N.gz` archives retained per log (`0` truncates without keeping `.gz` files) |
@@ -343,9 +360,16 @@ by rendered scheduler units (alongside upstream `RESTIC_CACHE_DIR`, `XDG_CACHE_H
 
 ### Preloaded Helpers & Platform `PATH` Bootstrap
 
-Because `src/lib/common.sh` and `src/lib/config.sh` load before configuration files run, these helpers are available
-inside `.env.restic.<env>` and `.conf.backup.<conf>` without an extra `source` line:
+Because the folded `common`, `backup`, and `config` APIs in `src/bin/restic-fleet` load before configuration files run,
+these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>` without an extra `source` line:
 
+- `restic-fleet::common::require_cmd <cmd>...`: verifies one or more required executables exist in `PATH` (returning
+  `1` with an actionable error if any command is missing or no arguments are passed).
+- `restic-fleet::common::secret_tool_lookup [--export] <var_name> <attr> <value>...`: fetches a non-empty secret via
+  `secret-tool lookup`, assigns it with `printf -v` (and exports it with `--export`), isolates locals behind `_rf_st_`
+  prefixes (rejecting `_rf_st_*` targets), and fails closed with stderr diagnostics on lookup errors or empty output.
+- `restic-fleet::config::derive_env_name <path>`: derives `<env>` by stripping `.env.restic.`, `.env.`, or trailing
+  `.env` while preserving dotted names (such as `.env.restic.s3.prod` -> `s3.prod`).
 - `restic-fleet::config::register_temp_file <path>...`: registers temporary files or directories (such as database
   dumps or router archives) for automatic `rm -rf` cleanup on exit, error, `SIGINT`, or `SIGTERM` (refusing `/`, `.`,
   and `..`).
@@ -353,10 +377,11 @@ inside `.env.restic.<env>` and `.conf.backup.<conf>` without an extra `source` l
   `stdout` and `Warning:` / `ERROR:` lines to `stderr`.
 - `restic-fleet::common::detect_platform`, `restic-fleet::common::assert_decrypted <path>`, and
   `restic-fleet::common::resolve_path <path>`.
-- `restic-fleet::common::notify <info|warn|err> <title> [message]`: dispatches notifications once `src/lib/notify.sh`
-  is loaded. Agents load `notify.sh` after `config::init` completes, so to send a custom notification during
-  `.conf.backup.<conf>` evaluation, explicitly run `source "${RESTIC_FLEET_LIB_DIR}/notify.sh"` inside
-  `.conf.backup.<conf>` first (never inside `.env.*`, which runs under `set -a`).
+- `restic-fleet::common::notify <info|warn|err> <title> [message]`: dispatches notifications once
+  `src/lib/extensions/notify.sh` is loaded. Agents load `notify.sh` after `_config::init` completes, so to send a custom
+  notification during `.conf.backup.<conf>` evaluation, explicitly run
+  `source "${RESTIC_FLEET_LIB_DIR}/extensions/notify.sh"`
+  inside `.conf.backup.<conf>` first (never inside `.env.*`, which runs under `set -a`).
 
 `restic-fleet::common::bootstrap_platform` normalizes `PATH` at startup before loading any config file:
 
@@ -370,37 +395,36 @@ inside `.env.restic.<env>` and `.conf.backup.<conf>` without an extra `source` l
 
 ## Locking, Exit Codes, Retention & Log Rotation
 
-- **Safe local lock resolution and open mode**: When `REPO_LOCK_FILE` is unset, `src/lib/lock.sh` resolves
-  `restic-fleet-<env>.lock` in the first safe directory across: writable user-owned non-world-writable
+- **Safe local lock resolution and open mode**: When `REPO_LOCK_FILE` is unset, the lock API in `src/bin/restic-fleet`
+  resolves `restic-fleet-<env>.lock` in the first safe directory across: writable user-owned non-world-writable
   `$XDG_RUNTIME_DIR`, the first writable non-world-writable system runtime directory in `/run/lock`, `/run`, `/var/run`
   (skipping `1777` sticky directories), `${XDG_CACHE_HOME:-$HOME/.cache}/restic-fleet` (created `0700` when creatable),
   and `/tmp` last. Locks open in append mode (`>>`) without truncating existing files and refuse symlinks, non-regular
   files, and files owned by another user both before and after opening.
-- **External lock contention (`exit 11`)**: Every locking agent passes `--retry-lock "${REPO_RETRY_LOCK:-30m}"` and
-  never runs `restic unlock` on `exit 11`. When `restic` itself exits `11`, `restic-backup` and `restic-copy` report
-  `Failure` with an `err` notification, whereas `restic-check` and `restic-prune` report `Skipped` with a `warn`
-  notification (leaving `HASS_REPO_STATE_TOPIC` untouched). If a follow-up step (`REPO_POST_VERIFY_CMD` or
-  `--with-stats`) fails with exit `11` after `prune` or `copy` succeeded, it reports `Failure` and `err` with that
-  follow-up failure reason.
+- **External lock contention (`exit 11`)**: Every locking command passes `--retry-lock "${REPO_RETRY_LOCK:-30m}"` and
+  never runs `restic unlock` on `exit 11`. When `restic` itself exits `11`, `backup` and `copy` report `Failure` with an
+  `err` notification, whereas `check` and `prune` report `Skipped` with a `warn` notification (leaving
+  `HASS_REPO_STATE_TOPIC` untouched). If a follow-up step (`REPO_POST_VERIFY_CMD` or `--with-stats`) fails with exit
+  `11` after `prune` or `copy` succeeded, it reports `Failure` and `err` with that follow-up failure reason.
 - **Graceful `SIGTERM` stops (`exit 143`)**: Stopping a running unit via `SIGTERM` (`systemctl stop`) runs bounded
   `restic unlock` if a mutating `restic` step was armed, cleans `BACKUP_TEMP_FILES`, releases the local `flock`,
   reverts an active `Running` `MQTT` state to `Idle`, sends a `warn` notification instead of `err`, and exits `143`.
 - **Partial backup reads (`exit 3`)**: When `restic backup` exits `3` (snapshot saved, some source files unreadable),
-  `restic-backup` disarms unlock, logs a warning, completes snapshot diff, `forget`/`prune` retention,
+  `restic-fleet backup` disarms unlock, logs a warning, completes snapshot diff, `forget`/`prune` retention,
   `REPO_POST_VERIFY_CMD`, snapshot stats, and optional `--with-stats`, publishes `Backup State` `Partial`, sends a
   `warn` notification, and exits `3`. An exit code `3` from any follow-up step reports `Failure` and `err`.
 - **Retention modes (`BACKUP_PRUNE_MODE`)**: `forget` marks expired snapshots fast without pruning (pair with a weekly
-  `restic-prune` job on one host when sharing a repository across machines), `forget-prune` runs `restic forget --prune`
-  inline (suited for single-host repositories), and `none` skips retention.
+  `restic-fleet prune` job on one host when sharing a repository across machines), `forget-prune` runs
+  `restic forget --prune` inline (suited for single-host repositories), and `none` skips retention.
 
 | Exit Code      | Meaning & Lifecycle Behavior                                                                                            |
 | :------------- | :---------------------------------------------------------------------------------------------------------------------- |
 | `0`            | Primary operation and all enabled follow-up steps succeeded (`Idle`)                                                    |
-| `1`            | CLI, config, permission, prerequisite, or JSON validation failure (`restic-check` also exits `1` when `num_errors > 0`) |
-| `3`            | `restic-backup` saved a partial snapshot (`Partial` + `warn`); `3` from follow-up steps or other agents is `Failure`    |
+| `1`            | CLI, config, permission, prerequisite, or JSON validation failure (`check` also exits `1` when `num_errors > 0`)        |
+| `3`            | `backup` saved a partial snapshot (`Partial` + `warn`); `3` from follow-up steps or other commands is `Failure`         |
 | `11`           | External repository lock contention (`Failure` + `err` on `backup`/`copy`; `Skipped` + `warn` on `check`/`prune`)       |
 | `143`          | Graceful `SIGTERM` stop (`Idle` when `Running` was published + `warn`)                                                  |
-| Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `restic-stats`           |
+| Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh          |
 
 ## Pre-Flight & Post-Upload Hooks
 
@@ -421,8 +445,8 @@ All hooks are opt-in and run in a secret-scoped subshell that keeps target `REST
    subshell (`MQTT_PASSWORD` and `RESTIC_FROM_*` unset), discarding `stdout`, treating exit `0` as pass, and aborting
    on non-zero with that exact exit code. `jq` is only required when `MQTT_PREFLIGHT_CMD` itself invokes `jq` (for
    example `jq -e '.wire_connected == true'` for `JSON` payloads or `grep -Fx 'online'` for plain text).
-3. **Post-upload verification**: `REPO_POST_VERIFY_CMD` runs via `bash -c` after `forget`/`prune` in `restic-backup`
-   (and after `restic prune` or `restic copy`) strictly before publishing `Idle` or `Partial`.
+3. **Post-upload verification**: `REPO_POST_VERIFY_CMD` runs via `bash -c` after `forget`/`prune` in
+   `restic-fleet backup` (and after `restic prune` or `restic copy`) strictly before publishing `Idle` or `Partial`.
 
 ## Composable Notification Backends
 
@@ -440,7 +464,7 @@ Each backend listed in `REPO_NOTIFY_BACKENDS` runs in isolation so a missing too
 ## Opt-In `Home Assistant` `MQTT` Autodiscovery & Next-Run Discovery
 
 When `REPO_MQTT_ENABLED="true"` is set in `.env.restic.<env>`, `restic-fleet::mqtt::build_backup_discovery` and
-`restic-fleet::mqtt::build_repo_discovery` in `src/lib/mqtt.sh` publish retained `Home Assistant` discovery payloads
+`restic-fleet::mqtt::build_repo_discovery` in `src/lib/extensions/mqtt.sh` publish retained `Home Assistant` discovery
 preserving downstream `Home Assistant` and `Telegraf` topic contracts:
 
 | Device     | `device.name` Format                 | Retained Topics                                                                                  |
@@ -453,20 +477,62 @@ preserving downstream `Home Assistant` and `Telegraf` topic contracts:
   in every backup device ID lets multiple machines reuse identical `.conf.backup.srv` and `.env.restic.primary` names
   without topic collisions, while linking every host's backup device via `via_device` to the shared
   `Restic Repository: <env>` device.
-- **Automatic `next_start` timer discovery**: When `restic-stats` runs linked to a backup configuration (`--instance`
-  or `--backup-conf-name`), `src/lib/scheduler.sh` automatically queries both the system `systemd` manager and
-  `systemctl --user` for active timers matching `restic-backup-*@<conf>-<env>.timer` (using JSON output on `Linux` with
-  text fallback, and text `list-timers` on `Synology DSM 7`), publishing the earliest upcoming UTC ISO-8601 timestamp
-  to `.../next_start`. When no matching timer exists, when `systemctl` is absent (such as on `Synology DSM 6`), or on
-  `macOS` (`launchd` exposes no next-run CLI), `restic-stats` publishes literal `null` without error. Repository-only
-  `restic-stats` runs (such as from `restic-prune --with-stats` or `restic-copy --with-stats`) skip timer lookup.
+- **Automatic `next_start` timer discovery**: When `restic-fleet stats` runs linked to a backup configuration
+  (`--instance` or `--backup-conf-name`), `src/lib/extensions/scheduler.sh` (when installed) queries both the system
+  `systemd` manager and `systemctl --user` for active timers matching `restic-backup-*@<conf>-<env>.timer` (using JSON
+  output on `Linux` with text fallback, and text `list-timers` on `Synology DSM 7`), publishing the earliest upcoming
+  UTC ISO-8601 timestamp to `.../next_start`. If `scheduler.sh` is not installed, `stats` skips `next_start` cleanly
+  (warning on `Linux` when `REPO_MQTT_ENABLED="true"`, silent when `MQTT` is disabled). When no matching timer exists,
+  when `systemctl` is absent (such as on `Synology DSM 6`), or on `macOS` (`launchd` exposes no next-run CLI),
+  `restic-fleet stats` publishes literal `null` without error. Repository-only `stats` runs (such as from
+  `prune --with-stats` or `copy --with-stats`) skip timer lookup.
 - **Lifecycle states & constant-memory / buffered JSON**:
-  - `Backup State` (`.../state`) declares `["Running", "Idle", "Failure", "Partial"]`; `restic-backup` stream-filters
-    `restic backup --json` line-by-line with `jq` in constant memory and merges the final `summary` with
+  - `Backup State` (`.../state`) declares `["Running", "Idle", "Failure", "Partial"]`; `restic-fleet backup`
+    stream-filters `restic backup --json` line-by-line with `jq` in constant memory and merges the final `summary` with
     `restic --no-lock stats latest --json` before publishing `.../stats`.
   - `Check State` (`.../check_state`), `Stats State` (`.../stats_state`), and `Prune State` (`.../prune_state`) each
     declare `["Running", "Idle", "Failure", "Skipped"]`.
-  - `restic-stats` buffers `restic --no-lock stats --mode raw-data --json` in memory before publishing `.../stats` so
-    slow cloud scans never drop broker connections, and prints the validated compact JSON object to `stdout`.
-  - `restic-check` buffers `restic check --json`, enriches the `summary` object with `last_checked` (UTC ISO-8601), and
-    publishes `.../state` only when a valid `summary` is present and the exit code is not `11`.
+  - `restic-fleet stats` buffers `restic --no-lock stats --mode raw-data --json` in memory before publishing `.../stats`
+    so slow cloud scans never drop broker connections, and prints the validated compact JSON object to `stdout`.
+  - `restic-fleet check` buffers `restic check --json`, enriches the `summary` object with `last_checked` (UTC
+    ISO-8601), and publishes `.../state` only when a valid `summary` is present and the exit code is not `11`.
+
+## Execution Modes & `sudo` Pitfalls
+
+Every `.conf.backup.*` and `.env.restic.*` file under `docs/examples/` declares its `# Execution mode:` at the top so
+you can pick the right user, scheduler dialect, and privilege model before enabling a timer:
+
+| Example File(s)                                                                                    | Execution Mode                                       | Uses `sudo` |
+| :------------------------------------------------------------------------------------------------- | :--------------------------------------------------- | :---------- |
+| `fedora-desktop/{.conf.backup.home,.env.restic.primary}`                                           | Unattended (`systemd-user`, regular user)            | No default  |
+| `fedora-server/{.conf.backup.srv,.env.restic.{primary,cloud}-infra}`                               | Unattended (`systemd-system`, `root` service)        | No          |
+| `synology-dsm/{.conf.backup.srv,.env.restic.{primary,cloud}-infra}`                                | Unattended (`systemd-219` / Task Scheduler, `root`)  | No          |
+| `macos/{.conf.backup.home,.env.restic.{primary,cloud}-infra}`                                      | Unattended (`launchd-daemon` or `launchd-agent`)     | No          |
+| `recipes/.conf.backup.openwrt`                                                                     | Unattended (any scheduler, passwordless `SSH` key)   | No          |
+| `recipes/{.env.restic.keyring,.conf.backup.openwrt-luci}`                                          | Unattended (`systemd-user`, unlocked keyring) or TTY | No          |
+| `recipes/.conf.backup.postgres-podman{,-auto,-stream}`                                             | Unattended as container owner (`podman` / `docker`)  | No          |
+| `recipes/.conf.backup.postgres{,-per-db}`                                                          | Manual interactive or `root` service (`sudo -u`)     | Yes         |
+| `recipes/.conf.backup.postgres-stream`                                                             | Manual interactive or `root` service (no TTY child)  | Yes         |
+| `recipes/.conf.backup.system`                                                                      | Manual interactive regular user (or `root` unit)     | Yes         |
+
+Keep these `sudo` and privilege boundaries in mind:
+
+- **`NoNewPrivileges=yes` breaks `sudo` and `setcap`**: Blocks privilege gain across `execve(2)`. Omit it whenever
+  `REPO_RESTIC_CMD`, a hook, or a recipe invokes `sudo` (or when `restic` relies on `setcap` file capabilities).
+- **No-TTY failure and `NOPASSWD`**: Unattended non-`root` runs hang or fail at a password prompt without a scoped
+  `NOPASSWD` sudoers rule. Under `restic --stdin-from-command` (`.conf.backup.postgres-stream`), `sudo` has no TTY and
+  fails immediately.
+- **`sudo` `env_reset` vs. blanket `sudo -E`**: Use `sudo --preserve-env=<allowlist>` in `REPO_RESTIC_CMD` (no spaces
+  or quotes) so `RESTIC_REPOSITORY`, `RESTIC_PASSWORD*`, `RESTIC_REST_*`, `RCLONE_*`, `RESTIC_CACHE_DIR`, and
+  `RESTIC_PROGRESS_FPS` pass through without leaking unrelated caller secrets.
+- **`$HOME` mismatch in previews**: `restic` under `sudo` expands `$HOME` as `/root`, so pass
+  `restic-fleet::backup::preview --sudo --home /root` for `/root` (explicitly exported `XDG_*_HOME` remains inherited).
+- **Root-owned `RESTIC_CACHE_DIR` mixing**: Running `sudo` `backup` and unprivileged `check`/`prune`/`stats` against
+  the same cache creates root-owned files that unprivileged runs cannot update or clean. Use dedicated cache dirs or
+  run all jobs touching that cache with the same user.
+- **D-Bus keyring loss under `sudo restic-fleet`**: Never run `sudo restic-fleet backup` as a shortcut; it shifts
+  `HOME` to `/root`, drops desktop D-Bus sessions (`secret-tool`, `notify-send`), runs config shell code as `root`, and
+  leaves root-owned logs, locks, and staging directories.
+- **Avoiding `sudo` cleanly**: Run host `PostgreSQL` jobs as `User=postgres` or via `PGHOST`/`PGUSER`/`PGPASSFILE`;
+  run system backups as a `root` `systemd-system` unit with plain `REPO_RESTIC_CMD="restic"`; and run rootless `podman`
+  under `systemd-user` with lingering enabled (remember the `docker` group grants root-equivalent access).

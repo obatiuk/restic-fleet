@@ -1,0 +1,11 @@
+# Exclude patterns for macOS $HOME backups (restic-fleet expands $HOME and $XDG_* variables)
+.DS_Store
+.Trash
+$HOME/Library/Caches
+$HOME/Downloads
+$XDG_CACHE_HOME
+node_modules
+.venv
+__pycache__
+*.tmp
+*.sock

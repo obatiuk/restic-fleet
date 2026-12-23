@@ -1,0 +1,42 @@
+# shellcheck shell=bash disable=SC2034
+# Live PostgreSQL cluster backup streamed straight into Restic with zero local staging disk.
+# Execution mode: Manual interactive run (regular user with sudo) or root-enabled service
+#   (systemd-system / systemd-219).
+#
+# Privilege and sudo notes:
+#   `sudo -u postgres` is kept for local Unix socket peer authentication.
+#   - As root: runs unattended unless NoNewPrivileges=yes is set (which breaks setuid sudo).
+#   - As a regular user: sudo runs as a child of `restic --stdin-from-command` with no TTY, so
+#     unattended non-root runs without NOPASSWD (or any run with NoNewPrivileges=yes) fail
+#     immediately.
+#   - To drop sudo completely, run the service as User=postgres or use PGHOST/PGUSER/PGPASSFILE.
+#
+# Requirements:
+#   - Restic 0.17+ for `--stdin-from-command`.
+#     See https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin
+#
+# Related variants:
+#   - Staged full-cluster dump for any Restic version: .conf.backup.postgres
+#   - Staged per-database SQL files: .conf.backup.postgres-per-db
+#   - Containerized Podman or Docker equivalents: .conf.backup.postgres-podman,
+#     .conf.backup.postgres-podman-auto, and .conf.backup.postgres-podman-stream
+#
+# How to use this file:
+#   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres-stream and schedule `--instance postgres-stream-<env>`.
+
+# Plain uncompressed SQL lets Restic deduplicate unchanged blocks across snapshots.
+_host_name="$(restic-fleet::common::host_name)"
+restic-fleet::backup::detect_os_tags
+restic-fleet::backup::build_standard_args --conf-name postgres-stream || {
+    unset _host_name
+    return 1
+}
+
+BACKUP_ARGS_BACKUP+=(
+    --stdin-filename "postgres-${_host_name}-all.sql"
+    --stdin-from-command
+    --
+    sudo -u postgres pg_dumpall --clean --if-exists
+)
+
+unset _host_name

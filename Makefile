@@ -21,30 +21,33 @@ DESTDIR ?=
 PREFIX ?= /usr/local
 BINDIR := $(PREFIX)/bin
 LIBDIR := $(PREFIX)/lib/restic-fleet
+EXTDIR := $(LIBDIR)/extensions
+CMDDIR := $(LIBDIR)/commands
 
-CONFIG ?=
-WORKDIR ?= $(CURDIR)
+ALL_EXTENSIONS := hooks mqtt notify scheduler
+EXTENSIONS ?= $(ALL_EXTENSIONS)
+
+ALL_COMMANDS := units
+COMMANDS ?= $(ALL_COMMANDS)
+
 TOOLS_DIR ?= $(CURDIR)/.tools
 TEST_FILTER ?=
 BATS_JOBS ?=
 
-BIN_SCRIPTS := $(sort $(wildcard src/bin/*))
-LIB_SCRIPTS := $(sort $(wildcard src/lib/*.sh))
-HELPER_SCRIPTS := $(sort $(wildcard build/*.sh scripts/*.sh scripts/units/*.sh))
+EXTENSION_FILES := $(sort $(wildcard src/lib/extensions/*.sh))
+
 TEST_HELPERS := $(sort $(wildcard tests/helpers/*.sh tests/helpers/*.bash))
+
 EXAMPLE_CONFIGS := $(sort $(wildcard \
-	docs/examples/*/.env.*.example \
+	docs/examples/*/.env.restic.* \
+	docs/examples/*/.env.mqtt.* \
 	docs/examples/*/.conf.backup.* \
 	docs/examples/*/.conf.restic-fleet))
+
 TEST_BATS := $(sort $(wildcard tests/test_*.bats))
-SHELL_FILES := $(strip $(BIN_SCRIPTS) $(LIB_SCRIPTS) \
-	$(HELPER_SCRIPTS) $(TEST_HELPERS) $(EXAMPLE_CONFIGS))
 
-INSTALL_DIRS := $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR)
-BIN_TARGETS := $(patsubst src/bin/%,$(DESTDIR)$(BINDIR)/%,$(BIN_SCRIPTS))
-LIB_TARGETS := $(patsubst src/lib/%.sh,$(DESTDIR)$(LIBDIR)/%.sh,$(LIB_SCRIPTS))
-
-UNIT_ACTIONS := install uninstall check enable disable status
+SHELL_FILES := $(sort src/bin/restic-fleet $(EXTENSION_FILES) \
+	$(wildcard build/*.sh src/lib/commands/units/*.sh) $(TEST_HELPERS) $(EXAMPLE_CONFIGS))
 
 # Lazily evaluated test runner knobs so non-test targets pay zero subshell cost
 BATS_BIN = $(shell [ -x "$(TOOLS_DIR)/bin/bats" ] && printf '%s' "$(TOOLS_DIR)/bin/bats" \
@@ -66,12 +69,11 @@ BATS_FILTER_ARGS = $(if $(TEST_FILTER),-f '$(subst ','\'',$(TEST_FILTER))')
 # Functions
 #
 
-define unit-target
-$(eval _action := $(strip $(1)))
-.PHONY: $(_action)-units
-$(_action)-units: scripts/manage-units.sh
-	@$$(if $$(CONFIG),,$$(error CONFIG=<path/to/.conf.restic-fleet> is required))
-	./$$< $(_action) --config "$$(CONFIG)" --workdir "$$(WORKDIR)" --prefix "$$(PREFIX)" --destdir "$$(DESTDIR)"
+define restorecon-dir
+if [ -z "$(DESTDIR)" ] && [ -d "$(strip $(1))" ] && \
+	command -v restorecon >/dev/null 2>&1 && selinuxenabled 2>/dev/null; then
+	restorecon -RF "$(strip $(1))" 2>/dev/null || true
+fi
 endef
 
 ########################################################################################################################
@@ -86,27 +88,39 @@ bootstrap-bats: build/bootstrap-bats.sh ## Install pinned bats-core and helper l
 
 ########################################################################################################################
 #
-# Packages & Services
+# Installation
 #
 ##@ Build
 
-$(INSTALL_DIRS):
-	@install -d "$@"
+.PHONY: install-core
+install-core: src/bin/restic-fleet ## Install standalone restic-fleet binary into PREFIX/bin
+	@_dst="$(DESTDIR)$(BINDIR)/restic-fleet"
+	cmp -s "$<" "$${_dst}" 2>/dev/null \
+		|| { install -d "$(DESTDIR)$(BINDIR)" && install -m 0755 "$<" "$${_dst}"; }
+	$(call restorecon-dir,$(DESTDIR)$(BINDIR))
 
-$(BIN_TARGETS): $(DESTDIR)$(BINDIR)/%: src/bin/% | $(DESTDIR)$(BINDIR)
-	@cmp -s "$<" "$@" 2>/dev/null || install -m 0755 "$<" "$@"
+.PHONY: install-extensions
+install-extensions: $(addprefix install-ext-,$(EXTENSIONS)) ## Install selected optional extensions
+	@$(call restorecon-dir,$(DESTDIR)$(EXTDIR))
 
-$(LIB_TARGETS): $(DESTDIR)$(LIBDIR)/%.sh: src/lib/%.sh | $(DESTDIR)$(LIBDIR)
-	@cmp -s "$<" "$@" 2>/dev/null || install -m 0644 "$<" "$@"
+.PHONY: $(addprefix install-ext-,$(ALL_EXTENSIONS))
+$(addprefix install-ext-,$(ALL_EXTENSIONS)): install-ext-%: src/lib/extensions/%.sh
+	@_dst="$(DESTDIR)$(EXTDIR)/$*.sh"
+	cmp -s "$<" "$${_dst}" 2>/dev/null \
+		|| { install -d "$(DESTDIR)$(EXTDIR)" && install -m 0644 "$<" "$${_dst}"; }
 
-.PHONY: install-scripts
-install-scripts: $(BIN_TARGETS) $(LIB_TARGETS) ## Install restic-fleet scripts and libraries into PREFIX
-	@if [ -z "$(DESTDIR)" ] && command -v restorecon >/dev/null 2>&1 && selinuxenabled 2>/dev/null; then
-		restorecon -RF "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" 2>/dev/null || true
-	fi
+.PHONY: install-commands
+install-commands: $(addprefix install-cmd-,$(COMMANDS)) ## Install selected optional CLI commands
+	@$(call restorecon-dir,$(DESTDIR)$(CMDDIR))
 
-install-units: ## Render, validate, and install scheduler units from CONFIG
-uninstall-units: ## Disable and remove managed scheduler units for CONFIG
+.PHONY: $(addprefix install-cmd-,$(ALL_COMMANDS))
+$(addprefix install-cmd-,$(ALL_COMMANDS)): install-cmd-%: src/lib/commands/%
+	@while IFS= read -r _f; do
+		_dst="$(DESTDIR)$(CMDDIR)/$${_f#src/lib/commands/}"
+		if [ -x "$${_f}" ]; then _mode=0755; else _mode=0644; fi
+		cmp -s "$${_f}" "$${_dst}" 2>/dev/null \
+			|| { install -d "$${_dst%/*}" && install -m "$${_mode}" "$${_f}" "$${_dst}"; }
+	done < <(find "$<" -type f | sort)
 
 ########################################################################################################################
 #
@@ -140,33 +154,26 @@ test: $(TEST_BATS) ## Run isolated unit test suite
 	fi
 	"$(BATS_BIN)" $(BATS_PARALLEL_ARGS) $(BATS_FILTER_ARGS) $^
 
-check-units: ## Verify installed binaries and scheduler units match CONFIG
-
-########################################################################################################################
-#
-# Lifecycle
-#
-##@ Lifecycle
-
-enable-units: ## Enable and start declared scheduler timers and triggers
-disable-units: ## Stop and disable declared scheduler timers and triggers
-status-units: ## Show active status and schedule of managed units
-
-$(foreach action,$(UNIT_ACTIONS),$(eval $(call unit-target,$(action))))
-
 ########################################################################################################################
 #
 # Main Targets
 #
 ##@ Bootstrap & General
 
-install: install-scripts ## Install restic-fleet scripts and libraries
+install: install-core install-extensions install-commands ## Install core, extensions, and optional commands
 
-uninstall: $(if $(CONFIG),uninstall-units) ## Remove installed restic-fleet files and optional managed units
-	@$(if $(BIN_TARGETS),rm -f -- $(BIN_TARGETS))
-	if [ -n "$(PREFIX)" ]; then
-		rm -rf -- "$(DESTDIR)$(LIBDIR)"
+uninstall: ## Remove installed restic-fleet binary, extensions, and commands
+	@rm -f -- "$(DESTDIR)$(BINDIR)/restic-fleet"
+	for _f in $(EXTENSION_FILES); do
+		rm -f -- "$(DESTDIR)$(EXTDIR)/$${_f#src/lib/extensions/}"
+	done
+	while IFS= read -r _f; do
+		rm -f -- "$(DESTDIR)$(CMDDIR)/$${_f#src/lib/commands/}"
+	done < <(find src/lib/commands -type f | sort)
+	if [ -d "$(DESTDIR)$(CMDDIR)" ]; then
+		find "$(DESTDIR)$(CMDDIR)" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
 	fi
+	rmdir -- "$(DESTDIR)$(EXTDIR)" "$(DESTDIR)$(LIBDIR)" 2>/dev/null || true
 
 check: lint fmt-check check-pii test ## Run all non-mutating lint, formatting, PII, and test checks
 
@@ -186,8 +193,10 @@ print-vars: ## Print effective Makefile configuration variables
 	printf 'PREFIX=%s\n' "$(PREFIX)"
 	printf 'BINDIR=%s\n' "$(BINDIR)"
 	printf 'LIBDIR=%s\n' "$(LIBDIR)"
-	printf 'CONFIG=%s\n' "$(CONFIG)"
-	printf 'WORKDIR=%s\n' "$(WORKDIR)"
+	printf 'EXTDIR=%s\n' "$(EXTDIR)"
+	printf 'CMDDIR=%s\n' "$(CMDDIR)"
+	printf 'EXTENSIONS=%s\n' "$(EXTENSIONS)"
+	printf 'COMMANDS=%s\n' "$(COMMANDS)"
 	printf 'TOOLS_DIR=%s\n' "$(TOOLS_DIR)"
 	printf 'TEST_FILTER=%s\n' "$(TEST_FILTER)"
 	printf 'BATS_JOBS=%s\n' "$(BATS_JOBS)"

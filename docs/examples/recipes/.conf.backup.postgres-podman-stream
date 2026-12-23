@@ -1,0 +1,46 @@
+# shellcheck shell=bash disable=SC2034
+# Live PostgreSQL cluster backup streamed from a Podman or Docker container with zero staging disk.
+# Execution mode: Unattended as the container owner (no sudo).
+# Run rootless podman via systemd-user (with lingering enabled), or root / systemd-system for
+# rootful podman or docker (the docker group grants root-equivalent access).
+#
+# Requirements:
+#   - Restic 0.17+ for `--stdin-from-command`.
+#     See https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin
+#
+# Related variants:
+#   - Staged explicit database dumps: .conf.backup.postgres-podman
+#   - Staged dynamic database discovery: .conf.backup.postgres-podman-auto
+#   - Host PostgreSQL equivalents: .conf.backup.postgres, .conf.backup.postgres-per-db,
+#     and .conf.backup.postgres-stream
+#
+# How to use this file:
+#   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres-podman-stream and schedule with
+#   `--instance postgres-podman-stream-<env>`.
+
+_container_runtime="${CONTAINER_RUNTIME:-podman}"
+_pg_container="${POSTGRES_CONTAINER:-postgres}"
+_pg_user="${POSTGRES_USER:-postgres}"
+_pg_admin_db="${POSTGRES_DB:-postgres}"
+
+restic-fleet::common::require_cmd "${_container_runtime}" || {
+    unset _container_runtime _pg_container _pg_user _pg_admin_db
+    return 1
+}
+
+restic-fleet::backup::detect_os_tags
+_host_name="$(restic-fleet::common::host_name)"
+restic-fleet::backup::build_standard_args --conf-name postgres-podman-stream || {
+    unset _container_runtime _pg_container _pg_user _pg_admin_db _host_name
+    return 1
+}
+
+BACKUP_ARGS_BACKUP+=(
+    --stdin-filename "postgres-${_host_name}-${_pg_container}-all.sql"
+    --stdin-from-command
+    --
+    "${_container_runtime}" exec "${_pg_container}"
+    pg_dumpall -U "${_pg_user}" -l "${_pg_admin_db}" --clean --if-exists
+)
+
+unset _container_runtime _pg_container _pg_user _pg_admin_db _host_name

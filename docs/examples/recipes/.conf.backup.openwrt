@@ -1,5 +1,6 @@
 # shellcheck shell=bash disable=SC2034
 # Agentless OpenWrt router backup pulled over SSH from a Linux, macOS, or NAS host.
+# Execution mode: Unattended (any scheduler backend or interactive user with passwordless SSH key; no sudo).
 #
 # What this recipe backs up:
 #   - `openwrt-sysupgrade.tar.gz`: LuCI and `sysupgrade -r` compatible archive of `/etc/config/*`
@@ -10,10 +11,6 @@
 # How to use this file:
 #   1. Ensure passwordless SSH key authentication works for your router (`ssh root@router.example.com`).
 #   2. Copy this file to <SCHED_CONFIG_DIR>/.conf.backup.openwrt and schedule `--instance openwrt-<env>`.
-
-# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
-# shellcheck source=src/lib/backup-helpers.sh
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
 
 # --- 1. Connection settings and private temp folder ---
 

@@ -4,7 +4,7 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    MQTT_LIB="${REPO_ROOT}/src/lib/mqtt.sh"
+    MQTT_LIB="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
     DISC_MOCK_BIN="${BATS_TEST_TMPDIR}/disc-mock-bin"
     mock_install_uname "${DISC_MOCK_BIN}"
     mock_install_hostname "${DISC_MOCK_BIN}"

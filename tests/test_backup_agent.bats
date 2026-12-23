@@ -4,7 +4,7 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    BACKUP_BIN="${REPO_ROOT}/src/bin/restic-backup"
+    FLEET_BIN="${REPO_ROOT}/src/bin/restic-fleet"
 
     CASE_DIR="${BATS_TEST_TMPDIR}/case"
     CASE_CFG="${CASE_DIR}/cfg"
@@ -55,11 +55,41 @@ _run_backup_bin() {
         shift
     done
     _backup_env "${_bin_path}"
-    env "${BACKUP_BASE_ENV[@]}" ${_env[@]+"${_env[@]}"} "${_bin}" "$@"
+    env "${BACKUP_BASE_ENV[@]}" ${_env[@]+"${_env[@]}"} "${_bin}" backup "$@"
 }
 
 _run_backup() {
-    _run_backup_bin "${BACKUP_BIN}" "$@"
+    _run_backup_bin "${FLEET_BIN}" "$@"
+}
+
+_install_raw_stats_fail_bin() {
+    local _dir="$1"
+    local _exit_code="$2"
+    mkdir -p "${_dir}"
+    write_exec "${_dir}/restic" <<EOF
+#!${BASH}
+set -uo pipefail
+_has_stats=0
+_has_raw=0
+_prev=""
+for _a in "\$@"; do
+    if [[ "\${_a}" == "stats" ]]; then
+        _has_stats=1
+    elif [[ "\${_a}" == "--mode=raw-data" || ("\${_prev}" == "--mode" && "\${_a}" == "raw-data") ]]; then
+        _has_raw=1
+    fi
+    _prev="\${_a}"
+done
+if ((_has_stats && _has_raw)); then
+    printf 'RESTIC(stats|repo=%s|from=%s):' "\${RESTIC_REPOSITORY:-}" "\${RESTIC_FROM_REPOSITORY:-}" >>"${MOCK_LOG}"
+    for _a in "\$@"; do
+        printf '[%s]' "\${_a}" >>"${MOCK_LOG}"
+    done
+    printf '\n' >>"${MOCK_LOG}"
+    exit ${_exit_code}
+fi
+exec "${MOCK_BIN}/restic" "\$@"
+EOF
 }
 
 _run_backup_pgroup() {
@@ -79,7 +109,7 @@ _run_backup_pgroup() {
         shift
     done
     _backup_env "${_bin_path}"
-    _run_in_new_pgroup env "${BACKUP_BASE_ENV[@]}" ${_env[@]+"${_env[@]}"} "${BACKUP_BIN}" "$@"
+    _run_in_new_pgroup env "${BACKUP_BASE_ENV[@]}" ${_env[@]+"${_env[@]}"} "${FLEET_BIN}" backup "$@"
 }
 
 _install_notify_exec() {
@@ -106,7 +136,7 @@ _run_in_new_pgroup() {
     fi
 }
 
-@test "backup-agent: Verify restic-backup --help documents options and rejects unknown, removed, or missing flags" {
+@test "backup-agent: Verify restic-fleet backup --help documents options and rejects unknown, removed, or missing flags" {
     run --separate-stderr _run_backup --help
     assert_success
     assert_output --partial "Usage:"
@@ -635,51 +665,74 @@ EOF
 
 @test "backup-agent: Verify --with-stats forwards args before Idle and failure transitions to Failure" {
     local _staged="${CASE_DIR}/staged-with-stats"
-    setup_prefix_layout "${_staged}" "${BACKUP_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # Case 1: Explicit mode --with-stats
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    # Case 1: Explicit mode --with-stats runs internal stats before backup Idle
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --conf-file "${CASE_CFG}/.conf.backup.srv" \
         --with-stats
     assert_success
 
+    local _bkp_base="homeassistant/device/restic-backup-myhost-srv-primary-infra"
+    local _repo_base="homeassistant/device/restic-repo-primary-infra"
+    assert_equal "$(mock_mqtt_count)" "10"
+    assert_equal "$(mock_mqtt_topic 3)" "${_bkp_base}/stats"
+    assert_equal "$(mock_mqtt_topic 4)" "${_repo_base}/config"
+    assert_equal "$(mock_mqtt_topic 5)" "${_bkp_base}/config"
+    assert_equal "$(mock_mqtt_topic 6)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 6)" '{"state":"Running"}'
+    assert_equal "$(mock_mqtt_topic 7)" "${_bkp_base}/next_start"
+    assert_equal "$(mock_mqtt_topic 8)" "${_repo_base}/stats"
+    assert_equal "$(mock_mqtt_topic 9)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Idle"}'
+    assert_equal "$(mock_mqtt_topic 10)" "${_bkp_base}/state"
+    assert_equal "$(mock_mqtt_payload 10)" '{"state":"Idle"}'
+
     run cat "${MOCK_LOG}"
     assert_output --partial \
-        "RESTIC_STATS:[--env-file][${CASE_CFG}/.env.restic.primary-infra][--backup-conf-name][srv]"
+        "RESTIC(stats|repo=sftp:alice@backup.example.com:/srv/restic/primary-infra|from=):[--no-lock][stats][--mode][raw-data][--json]"
 
-    # Verify strict order: stats publish (seq=3) -> RESTIC_STATS -> Idle publish (seq=4)
-    local _stats_pub_line _restic_stats_line _idle_pub_line
+    # Verify strict order: backup stats publish (seq=3) -> raw-data stats -> backup Idle publish (seq=10)
+    local _stats_pub_line _raw_stats_line _idle_pub_line
     _stats_pub_line="$(grep -n 'MOSQUITTO_PUB(.*seq=3)' "${MOCK_LOG}" | cut -d: -f1)"
-    _restic_stats_line="$(grep -n '^RESTIC_STATS:' "${MOCK_LOG}" | cut -d: -f1)"
-    _idle_pub_line="$(grep -n 'MOSQUITTO_PUB(.*seq=4)' "${MOCK_LOG}" | cut -d: -f1)"
-    assert [ "${_stats_pub_line}" -lt "${_restic_stats_line}" ]
-    assert [ "${_restic_stats_line}" -lt "${_idle_pub_line}" ]
+    _raw_stats_line="$(grep -n '\[--mode\]\[raw-data\]' "${MOCK_LOG}" | cut -d: -f1)"
+    _idle_pub_line="$(grep -n 'MOSQUITTO_PUB(.*seq=10)' "${MOCK_LOG}" | cut -d: -f1)"
+    assert [ "${_stats_pub_line}" -lt "${_raw_stats_line}" ]
+    assert [ "${_raw_stats_line}" -lt "${_idle_pub_line}" ]
 
-    # Case 2: Unit mode --with-stats
+    # Case 2: Unit mode --with-stats runs internal stats with backup discovery and next_start
     mock_reset_logs
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_success
-    run cat "${MOCK_LOG}"
-    assert_output --partial \
-        "RESTIC_STATS:[--config-dir][${CASE_CFG}][--instance][srv-primary-infra]"
+    assert_equal "$(mock_mqtt_count)" "10"
+    assert_equal "$(mock_mqtt_topic 7)" "${_bkp_base}/next_start"
+    assert_equal "$(mock_mqtt_topic 9)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Idle"}'
+    assert_equal "$(mock_mqtt_topic 10)" "${_bkp_base}/state"
+    assert_equal "$(mock_mqtt_payload 10)" '{"state":"Idle"}'
 
-    # Case 3: restic-stats failure prevents Idle and publishes Failure without spurious unlock
+    # Case 3: raw-data stats failure prevents Idle and publishes Failure without spurious unlock
     mock_reset_logs
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    local _fail_bin="${CASE_DIR}/raw-stats-fail-5"
+    _install_raw_stats_fail_bin "${_fail_bin}" 5
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
+        PATH="${_fail_bin}:${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
-        MOCK_RESTIC_STATS_EXIT=5 \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_failure 5
-    assert_equal "$(mock_mqtt_count)" "4"
-    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_count)" "9"
+    assert_equal "$(mock_mqtt_topic 8)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 8)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_topic 9)" "${_bkp_base}/state"
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
 }
@@ -789,16 +842,14 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "backup-agent: Verify installed PREFIX layout resolves sibling restic-stats and integrates lib/backup-helpers.sh" {
+@test "backup-agent: Verify installed PREFIX layout runs internal stats and uses built-in backup helpers" {
     local _prefix="${CASE_DIR}/prefix"
-    setup_prefix_layout "${_prefix}" "${BACKUP_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
 
     local _os_rel="${CASE_DIR}/os-release"
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-# shellcheck disable=SC1091
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
 restic-fleet::backup::build_standard_args --conf-name srv /srv/app
 EOF
 
@@ -809,15 +860,16 @@ EOF
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
         REPO_MQTT_ENABLED="true" \
-        "${_prefix}/bin/restic-backup" \
+        "${_prefix}/bin/restic-fleet" backup \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_success
-    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
+    assert_equal "$(mock_mqtt_count)" "10"
+    assert_equal "$(mock_mqtt_payload 10)" '{"state":"Idle"}'
     run cat "${MOCK_LOG}"
     assert_output --partial "[--tag][srv,fedora,fedora:44][/srv/app]"
-    assert_output --partial "RESTIC_STATS:[--config-dir][${CASE_CFG}][--instance][srv-primary-infra]"
+    assert_output --partial "[--no-lock][stats][--mode][raw-data][--json]"
 }
 
 @test "backup-agent: Verify non-blocking lock contention skips restic, unlock, and MQTT while notifying critical" {
@@ -1111,9 +1163,9 @@ EOF
     assert_output --partial "NOTIFY_EXEC:[warn]["
 }
 
-@test "backup-agent: Verify --with-stats uses sibling restic-stats and ignores RESTIC_STATS_BIN" {
+@test "backup-agent: Verify --with-stats runs internal stats and ignores RESTIC_STATS_BIN" {
     local _staged="${CASE_DIR}/staged-sibling"
-    setup_prefix_layout "${_staged}" "${BACKUP_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
     local _hijack="${CASE_DIR}/hijack-restic-stats"
     write_exec "${_hijack}" <<EOF
@@ -1126,32 +1178,30 @@ EOF
 RESTIC_STATS_BIN="${_hijack}"
 EOF
 
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         RESTIC_STATS_BIN="${_hijack}" \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_success
     run cat "${MOCK_LOG}"
-    assert_output --partial "RESTIC_STATS:[--config-dir][${CASE_CFG}][--instance][srv-primary-infra]"
+    assert_output --partial "[--no-lock][stats][--mode][raw-data][--json]"
+    refute_output --partial "RESTIC_STATS:"
     refute_output --partial "HIJACKED_STATS"
 
-    # Missing sibling restic-stats fails closed even when RESTIC_STATS_BIN points to an executable
+    # Internal stats failure fails closed even when RESTIC_STATS_BIN points to an executable
     mock_reset_logs
-    local _missing_stage="${CASE_DIR}/staged-no-stats"
-    setup_prefix_layout "${_missing_stage}" "${BACKUP_BIN}"
-    local _missing_stage_real
-    _missing_stage_real="$(cd -P -- "${_missing_stage}" && pwd -P)"
-
-    run --separate-stderr _run_backup_bin "${_missing_stage}/bin/restic-backup" \
+    local _fail_bin="${CASE_DIR}/raw-stats-fail-1"
+    _install_raw_stats_fail_bin "${_fail_bin}" 1
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
+        PATH="${_fail_bin}:${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
         RESTIC_STATS_BIN="${MOCK_BIN}/restic-stats" \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_failure 1
-    assert_stderr --partial "restic-stats executable not found: ${_missing_stage_real}/bin/restic-stats"
-    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC_STATS:"
     refute_output --partial "RESTIC(unlock|"
@@ -1214,7 +1264,7 @@ EOF
     refute_output --partial "[--prune]"
 }
 
-@test "backup-agent: Regression: restic-backup passes a target path with spaces as one restic argument" {
+@test "backup-agent: Regression: restic-fleet backup passes a target path with spaces as one restic argument" {
     # 1. Hand-written array configuration with spaces across backup, compare, prune, and snapshot stats
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
 BACKUP_ARGS_BACKUP=(
@@ -1244,14 +1294,12 @@ EOF
     assert_output --partial "[forget][--keep-last][5][--keep-tag][pinned copy][--host][myhost][--tag][srv,my set]"
     assert_output --partial "[--no-lock][stats][latest][--json][--host][myhost][--tag][srv,my set]"
 
-    # 2. End-to-end via lib/backup-helpers.sh build_standard_args + BACKUP_ARGS_BACKUP+=(...)
+    # 2. End-to-end via built-in build_standard_args + BACKUP_ARGS_BACKUP+=(...)
     mock_reset_logs
     local _os_rel="${CASE_DIR}/os-release-spaces"
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-# shellcheck disable=SC1091
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
 restic-fleet::backup::build_standard_args \
     --conf-name srv \
     --exclude-file "/Users/alice/My Config/lst.exclude.home" \
@@ -1337,9 +1385,9 @@ EOF
     assert_output --partial "[--no-lock][stats][latest][--json][--host][myhost][--tag][srv]"
 }
 
-@test "backup-agent: Regression: restic-backup exit 3 still runs forget and publishes stats" {
+@test "backup-agent: Regression: restic-fleet backup exit 3 still runs forget and publishes stats" {
     local _staged="${CASE_DIR}/staged-partial"
-    setup_prefix_layout "${_staged}" "${BACKUP_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
     local _tmp_artifact="${CASE_DIR}/partial-temp.dss"
     local _verify_marker="${CASE_DIR}/partial-verified.ok"
@@ -1348,7 +1396,7 @@ printf 'temp\n' >"${_tmp_artifact}"
 restic-fleet::config::register_temp_file "${_tmp_artifact}"
 EOF
 
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         REPO_POST_VERIFY_CMD="printf 'verified\n' >'${_verify_marker}'" \
         MOCK_RESTIC_EXIT_BACKUP=3 \
@@ -1362,16 +1410,19 @@ EOF
     run flock -n "${CASE_LOCK}" true
     assert_success
 
-    assert_equal "$(mock_mqtt_count)" "4"
+    assert_equal "$(mock_mqtt_count)" "10"
     local _base_topic="homeassistant/device/restic-backup-myhost-srv-primary-infra"
+    local _repo_base="homeassistant/device/restic-repo-primary-infra"
     assert_equal "$(mock_mqtt_topic 1)" "${_base_topic}/config"
     assert_equal "$(mock_mqtt_topic 2)" "${_base_topic}/state"
     assert_equal "$(mock_mqtt_payload 2)" '{"state":"Running"}'
     assert_equal "$(mock_mqtt_topic 3)" "${_base_topic}/stats"
     assert_equal "$(mock_mqtt_retain 3)" "1"
-    assert_equal "$(mock_mqtt_topic 4)" "${_base_topic}/state"
-    assert_equal "$(mock_mqtt_retain 4)" "1"
-    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Partial"}'
+    assert_equal "$(mock_mqtt_topic 9)" "${_repo_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Idle"}'
+    assert_equal "$(mock_mqtt_topic 10)" "${_base_topic}/state"
+    assert_equal "$(mock_mqtt_retain 10)" "1"
+    assert_equal "$(mock_mqtt_payload 10)" '{"state":"Partial"}'
 
     local _stats_json
     _stats_json="$(mock_mqtt_payload 3)"
@@ -1385,7 +1436,7 @@ EOF
     assert_output --partial "RESTIC(diff|"
     assert_output --partial "RESTIC(forget|"
     assert_output --partial "RESTIC(stats|"
-    assert_output --partial "RESTIC_STATS:[--config-dir][${CASE_CFG}][--instance][srv-primary-infra]"
+    assert_output --partial "[--no-lock][stats][--mode][raw-data][--json]"
 
     # Also verify REPO_MQTT_ENABLED=false runs forget and stats cleanly and exits 3
     mock_reset_logs
@@ -1523,13 +1574,11 @@ EOF
     refute_output --partial "NOTIFY_EXEC:[warn]["
 }
 
-@test "backup-agent: Regression: restic-backup parses the summary from large progress output" {
+@test "backup-agent: Regression: restic-fleet backup parses the summary from large progress output" {
     local _os_rel="${CASE_DIR}/os-release-large"
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-# shellcheck disable=SC1091
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
 restic-fleet::backup::build_standard_args --conf-name srv /srv/app
 EOF
 
@@ -1705,7 +1754,7 @@ EOF
     assert_output --partial "TIMEOUT:[15][restic][unlock]"
 }
 
-@test "backup-agent: Verify restic-backup ignores caller BACKUP_PRETTY_NAME and formats canonical job_label" {
+@test "backup-agent: Verify restic-fleet backup ignores caller BACKUP_PRETTY_NAME and formats canonical job_label" {
     local _notify_hook="${CASE_DIR}/notify-label.sh"
     _install_notify_exec "${_notify_hook}"
 
@@ -1745,10 +1794,10 @@ EOF
     _install_notify_exec "${_notify_hook}"
 
     local _staged="${CASE_DIR}/staged-bkp-followup11"
-    setup_prefix_layout "${_staged}" "${BACKUP_BIN}" "${MOCK_BIN}/restic-stats"
+    setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
     # 1. REPO_POST_VERIFY_CMD exiting 11 reports Post-upload verification failed, not repo lock contention
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
@@ -1765,16 +1814,18 @@ EOF
 
     # 2. --with-stats exiting 11 reports Repository stats refresh failed, not repo lock contention
     mock_reset_logs
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    local _fail_bin="${CASE_DIR}/raw-stats-fail-11"
+    _install_raw_stats_fail_bin "${_fail_bin}" 11
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
+        PATH="${_fail_bin}:${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
-        MOCK_RESTIC_STATS_EXIT=11 \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
         --with-stats
     assert_failure 11
-    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_payload 9)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
     assert_output --partial \
@@ -1783,7 +1834,7 @@ EOF
 
     # 3. MQTT publish exiting 11 (MOSQ_ERR_AUTH) reports MQTT publish failed, not repo lock contention
     mock_reset_logs
-    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-backup" \
+    run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
@@ -1826,7 +1877,7 @@ EOF
         "NOTIFY_EXEC:[info][Restic Backup: srv/primary-infra@mqtt-box][Backup completed successfully.]"
 }
 
-@test "backup-agent: Regression: restic-backup fails fast when readlink -f is unavailable" {
+@test "backup-agent: Regression: restic-fleet backup fails fast when readlink -f is unavailable" {
     local _no_readlink="${CASE_DIR}/no-readlink-bin"
     mkdir -p "${_no_readlink}"
     cat >"${_no_readlink}/readlink" <<'EOF'
@@ -1835,7 +1886,28 @@ exit 1
 EOF
     chmod 0755 "${_no_readlink}/readlink"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${REPO_ROOT}/src/bin/restic-backup" --help
+    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${FLEET_BIN}" backup --help
     assert_failure
     assert_stderr --partial "readlink -f"
+}
+
+@test "backup-agent: Regression: --with-stats does not inherit unexported vars from .conf.backup.*" {
+    local _preflight_log="${CASE_DIR}/conf-preflight.log"
+    cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF
+REPO_PREFLIGHT_CMD="printf 'PREFLIGHT\n' >> '${_preflight_log}'"
+REPO_MQTT_ENABLED="true"
+EOF
+
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --with-stats
+    assert_success
+
+    # Backup ran preflight once and published 3 backup MQTT msgs (config, Running, stats) + Idle (4);
+    # internal stats MUST NOT inherit unexported REPO_PREFLIGHT_CMD or REPO_MQTT_ENABLED from .conf.backup.srv.
+    assert_equal "$(wc -l <"${_preflight_log}" | tr -d ' \t\n')" "1"
+    assert_equal "$(mock_mqtt_count)" "4"
+    run cat "${MOCK_LOG}"
+    assert_output --partial "[--no-lock][stats][--mode][raw-data][--json]"
 }

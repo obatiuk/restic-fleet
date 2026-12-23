@@ -4,8 +4,8 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    SCHEDULER_LIB="${REPO_ROOT}/src/lib/scheduler.sh"
-    STATS_BIN="${REPO_ROOT}/src/bin/restic-stats"
+    SCHEDULER_LIB="${REPO_ROOT}/src/lib/extensions/scheduler.sh"
+    FLEET_BIN="${REPO_ROOT}/src/bin/restic-fleet"
 }
 
 _run_next_run() {
@@ -57,7 +57,8 @@ _make_no_systemctl_bin() {
 
 _run_stats_bin() {
     local _bin="$1"
-    shift
+    local _subcmd="$2"
+    shift 2
     local _host_path="${PATH}"
     local _bin_path="${MOCK_BIN}"
     local _custom_path=""
@@ -79,14 +80,14 @@ _run_stats_bin() {
         RESTIC_FLEET_BIN_PATH="${_bin_path}" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         ${_env[@]+"${_env[@]}"} \
-        "${_bin}" "$@"
+        "${_bin}" "${_subcmd}" "$@"
 }
 
 _run_stats() {
-    _run_stats_bin "${STATS_BIN}" "$@"
+    _run_stats_bin "${FLEET_BIN}" stats "$@"
 }
 
-@test "stats-schedulers: Verify lib/scheduler.sh auto-sources common.sh, is idempotent, and detects platform parsers" {
+@test "stats-schedulers: Verify extensions/scheduler.sh auto-sources restic-fleet, is idempotent, detects parsers" {
     local _mock_bin="${BATS_TEST_TMPDIR}/plat-bin"
     local _log="${BATS_TEST_TMPDIR}/plat.log"
     local _dsm_ver="${BATS_TEST_TMPDIR}/dsm-VERSION"
@@ -394,7 +395,7 @@ _run_stats() {
     assert_equal "$(cat "${_log}")" ""
 }
 
-@test "stats-schedulers: Verify lib/scheduler.sh runs without separate backend files and across working directories" {
+@test "stats-schedulers: Verify extensions/scheduler.sh runs standalone across working directories" {
     local _case="${BATS_TEST_TMPDIR}/direct_sched"
     local _mock_bin="${_case}/bin"
     local _log="${_case}/calls.log"
@@ -446,7 +447,7 @@ EOF
     refute_stderr
 }
 
-@test "stats-schedulers: Verify restic-stats --help documents options and rejects unknown or removed flags" {
+@test "stats-schedulers: Verify restic-fleet stats --help documents options and rejects unknown or removed flags" {
     _setup_stats_case
 
     run --separate-stderr _run_stats --help
@@ -488,7 +489,7 @@ EOF
     assert_equal "$(cat "${MOCK_LOG}")" ""
 }
 
-@test "stats-schedulers: Verify restic-stats modes publish discovery, state, next_start, and stats" {
+@test "stats-schedulers: Verify restic-fleet stats modes publish discovery, state, next_start, and stats" {
     _setup_stats_case
 
     local _log_dir="${CASE_DIR}/logs"
@@ -572,12 +573,12 @@ EOF
     assert_equal "$(mock_mqtt_payload 6)" '{"state":"Idle"}'
 }
 
-@test "stats-schedulers: Verify restic-stats repo-only mode skips backup discovery and next-run introspection" {
+@test "stats-schedulers: Verify restic-fleet stats repo-only mode skips backup discovery and next-run introspection" {
     _setup_stats_case
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
-    # Explicit --env-file only (used directly and by restic-prune / restic-copy --with-stats)
+    # Explicit --env-file only (used directly and by restic-fleet prune / copy --with-stats)
     run --separate-stderr _run_stats \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
@@ -602,7 +603,7 @@ EOF
     refute_output --partial "SYSTEMCTL:"
 }
 
-@test "stats-schedulers: Verify restic-stats platform discovery across Synology, Linux fallback, macOS, and no tool" {
+@test "stats-schedulers: Verify restic-fleet stats platform discovery across Synology, Linux fallback, macOS, and no tool" {
     _setup_stats_case
 
     local _dsm_ver="${CASE_DIR}/dsm-VERSION"
@@ -672,7 +673,7 @@ EOF
     refute_output --partial "SYSTEMCTL:"
 }
 
-@test "stats-schedulers: Verify restic-stats transitions to Failure and notifies err on restic or JSON errors" {
+@test "stats-schedulers: Verify restic-fleet stats transitions to Failure and notifies err on restic or JSON errors" {
     _setup_stats_case
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
@@ -739,7 +740,7 @@ EOF
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "stats-schedulers: Verify restic-stats MQTT-disabled, Skipped, multi-word cmd, and prefix layout" {
+@test "stats-schedulers: Verify restic-fleet stats MQTT-disabled, Skipped, multi-word cmd, and prefix layout" {
     _setup_stats_case
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
@@ -788,12 +789,12 @@ EOF
     assert_output --partial \
         "WRAPPER(fake-sudo):[--preserve-env=RESTIC_REPOSITORY][restic][--no-lock][stats][--mode][raw-data][--json]"
 
-    # 4. Installed prefix layout (<prefix>/bin/restic-stats + lib/restic-fleet)
+    # 4. Installed prefix layout (<prefix>/bin/restic-fleet + lib/restic-fleet)
     mock_reset_logs
     local _prefix="${CASE_DIR}/prefix"
-    setup_prefix_layout "${_prefix}" "${STATS_BIN}"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
 
-    run --separate-stderr _run_stats_bin "${_prefix}/bin/restic-stats" \
+    run --separate-stderr _run_stats_bin "${_prefix}/bin/restic-fleet" stats \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
     assert_success
@@ -803,7 +804,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
 }
 
-@test "stats-schedulers: Verify restic-stats MQTT pre-flight gate, scheduler failures, and broker publish failures" {
+@test "stats-schedulers: Verify restic-fleet stats MQTT pre-flight gate, scheduler failures, and broker publish failures" {
     _setup_stats_case
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
@@ -1066,7 +1067,7 @@ EOF
     assert_equal "$(mock_mqtt_retain 4)" "1"
 }
 
-@test "stats-schedulers: Verify restic-stats enforces file permission checks while keeping stdout pure JSON on 0644" {
+@test "stats-schedulers: Verify restic-fleet stats enforces file permission checks while keeping stdout pure JSON on 0644" {
     _setup_stats_case
     chmod 0644 "${CASE_CFG}/.conf.backup.srv"
 
@@ -1100,7 +1101,7 @@ _run_with_default_signals() {
     fi
 }
 
-@test "stats-schedulers: Regression: restic-stats handles SIGTERM and signal exits without leaving Running state" {
+@test "stats-schedulers: Regression: restic-fleet stats handles SIGTERM and signal exits without leaving Running state" {
     _setup_stats_case
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
@@ -1196,7 +1197,7 @@ EOF
             REPO_MQTT_ENABLED="true" \
             REPO_NOTIFY_BACKENDS="exec" \
             REPO_NOTIFY_CMD="${_notify_hook}" \
-            "${STATS_BIN}" --env-file "${CASE_CFG}/.env.restic.primary-infra"
+            "${FLEET_BIN}" stats --env-file "${CASE_CFG}/.env.restic.primary-infra"
 
         wait "${_signaller_pid}" || true
 
@@ -1217,9 +1218,9 @@ EOF
         assert_output --partial "NOTIFY_EXEC:[${_expected_sev}][Restic Stats: primary-infra@myhost]"
     done
 
-    # 3. Parent restic-prune --with-stats reverts both stats_state and prune_state to Idle on SIGTERM (exit 143)
+    # 3. Parent restic-fleet prune --with-stats reverts both stats_state and prune_state to Idle on SIGTERM (exit 143)
     mock_reset_logs
-    run --separate-stderr _run_stats_bin "${REPO_ROOT}/src/bin/restic-prune" \
+    run --separate-stderr _run_stats_bin "${FLEET_BIN}" prune \
         REPO_MQTT_ENABLED="true" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
@@ -1241,7 +1242,7 @@ EOF
     assert_equal "$(mock_mqtt_payload 6)" '{"state":"Idle"}'
 }
 
-@test "stats-schedulers: Regression: restic-stats fails fast when readlink -f is unavailable" {
+@test "stats-schedulers: Regression: restic-fleet stats fails fast when readlink -f is unavailable" {
     local _no_readlink="${BATS_TEST_TMPDIR}/no-readlink-bin"
     mkdir -p "${_no_readlink}"
     cat >"${_no_readlink}/readlink" <<'EOF'
@@ -1250,7 +1251,7 @@ exit 1
 EOF
     chmod 0755 "${_no_readlink}/readlink"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${REPO_ROOT}/src/bin/restic-stats" --help
+    run --separate-stderr env PATH="${_no_readlink}:${PATH}" "${BASH}" "${FLEET_BIN}" stats --help
     assert_failure
     assert_stderr --partial "readlink -f"
 }

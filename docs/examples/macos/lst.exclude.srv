@@ -1,8 +1,0 @@
-# Exclude patterns for macOS /srv backups
-.DS_Store
-.Spotlight-V100
-.Trashes
-/srv/data/*/cache
-/srv/data/*/tmp
-*.tmp
-*.sock

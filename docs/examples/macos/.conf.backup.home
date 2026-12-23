@@ -1,0 +1,28 @@
+# shellcheck shell=bash disable=SC2034
+# Backup specification for $HOME on macOS.
+# Execution mode: Unattended (launchd-daemon as LAUNCHD_DAEMON_USER, or launchd-agent as your user; no sudo).
+# Copy to ~/.config/restic-fleet/.conf.backup.home (matching SCHED_CONFIG_DIR in .conf.restic-fleet)
+# and pair with an `.env.restic.<env>` file using `--instance home-<env>`.
+
+# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# to a weekly `restic-fleet prune` schedule when multiple machines share a repository.
+# Switch to "forget-prune" for dedicated single-machine repositories.
+BACKUP_PRUNE_MODE="forget"
+
+# Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.
+_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
+
+# 1. Detect macOS version (for example `macos` and `macos:15.3`) for automatic snapshot tagging.
+restic-fleet::backup::detect_os_tags
+
+# 2. Print a readable `[+]` included / `[-]` excluded preview of top-level folders in $HOME.
+restic-fleet::backup::preview "${HOME}" "${_exclude_file}"
+
+# 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `home`
+#    with default retention (10 last, 7 daily, 4 weekly, 12 monthly, 5 yearly, keeping `keep`).
+restic-fleet::backup::build_standard_args \
+    --conf-name home \
+    --exclude-file "${_exclude_file}" \
+    "${HOME}"
+
+unset _exclude_file

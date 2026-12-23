@@ -1,14 +1,11 @@
 # shellcheck shell=bash disable=SC2034
 # Backup specification for /srv on Synology DSM with optional live DSM (.dss) config export.
+# Execution mode: Unattended (systemd-219 or Task Scheduler, root-enabled service; no sudo).
 # Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
 # using `--instance srv-<env>`.
 
-# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
-# shellcheck source=src/lib/backup-helpers.sh
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
-
 # Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
-# to a weekly `restic-prune` schedule when multiple machines share a repository.
+# to a weekly `restic-fleet prune` schedule when multiple machines share a repository.
 BACKUP_PRUNE_MODE="forget"
 
 _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
@@ -22,10 +19,11 @@ _preview_args=(/srv "${_exclude_file}")
 restic-fleet::backup::detect_os_tags
 
 # Optional: export a fresh Synology DSM system configuration archive (.dss) into a private 0700 staging dir.
+# `synoconfbkp export` requires root; remove this optional block if running unprivileged.
 # Keeping a stable directory under /run (when run as root) avoids /tmp exposure and keeps snapshot paths stable.
 if command -v synoconfbkp >/dev/null 2>&1; then
     _host_name="$(restic-fleet::common::host_name)"
-    _dsm_ver="$(awk -F= '$1 == "productversion" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' /etc/VERSION)"
+    _dsm_ver="${BACKUP_TAG_OS_VERSION#*:}"
     _dsm_build="$(awk -F= '$1 == "buildnumber" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' /etc/VERSION)"
     _dsm_ver="${_dsm_ver:-unknown}"
     _dsm_build="${_dsm_build:-unknown}"

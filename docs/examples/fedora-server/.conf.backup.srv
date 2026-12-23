@@ -1,14 +1,11 @@
 # shellcheck shell=bash disable=SC2034
 # Backup specification for /srv on a Fedora server.
+# Execution mode: Unattended (systemd-system, root-enabled service; no sudo).
 # Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
 # using `--instance srv-<env>`.
 
-# Load the optional folder-preview and standard-argument helper functions from restic-fleet.
-# shellcheck source=src/lib/backup-helpers.sh
-source "${RESTIC_FLEET_LIB_DIR}/backup-helpers.sh"
-
 # Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
-# to a weekly `restic-prune` schedule when multiple machines share a repository.
+# to a weekly `restic-fleet prune` schedule when multiple machines share a repository.
 BACKUP_PRUNE_MODE="forget"
 
 # Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.

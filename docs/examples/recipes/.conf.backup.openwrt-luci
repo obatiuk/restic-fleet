@@ -1,5 +1,7 @@
 # shellcheck shell=bash disable=SC2034
 # Agentless OpenWrt router backup over HTTPS LuCI without requiring SSH access.
+# Execution mode: Unattended (systemd-user with unlocked desktop keyring) or interactive desktop terminal.
+# Cannot run headless as root / systemd-system; uses no sudo.
 #
 # How it works:
 #   1. Fetches the router URL, username, and password from your Linux desktop keyring via `secret-tool`.
@@ -9,8 +11,8 @@
 #
 # How to use this file:
 #   Copy to ~/.config/restic-fleet/.conf.backup.router and schedule with `--instance router-<env>`.
-#   Keep the `.conf.backup.<name>` filename suffix matching `_router_host_name` below so `restic-backup`
-#   and `restic-stats` report the same configuration name.
+#   Keep the `.conf.backup.<name>` filename suffix matching `_router_host_name` below so `restic-fleet backup`
+#   and `restic-fleet stats` report the same configuration name.
 #
 # Requirements:
 #   - Restic 0.17+ for `--stdin-from-command`
@@ -31,16 +33,9 @@
 
 # --- 1. Check required tools ---
 
-for _cmd in curl jq secret-tool; do
-    if ! command -v "${_cmd}" >/dev/null 2>&1; then
-        printf "ERROR: Required command '%s' not found. Aborting.\n" "${_cmd}" >&2
-        unset _cmd
-        return 1
-    fi
-done
-unset _cmd
+restic-fleet::common::require_cmd curl jq secret-tool || return 1
 
-# --- 2. Router settings and helper functions ---
+# --- 2. Router settings and cleanup helper ---
 
 # Short host label used for snapshot `--host` (keep matching the `.conf.backup.<name>` filename suffix).
 _router_host_name="router"
@@ -60,45 +55,14 @@ _lookup_base=(
 # If your router uses a private CA, replace `(-k)` with `(--cacert /etc/pki/ca-trust/source/anchors/router-ca.crt)`.
 _curl_tls_args=(-k)
 
-# Look up one secret from the desktop keyring and assign it to a caller variable by name.
-_load_secret() {
-    local _var_name="$1"
-    local _secret_type="$2"
-    local _secret_output=""
-    local _exit_code=0
-
-    # Explicit if/else captures the real exit code safely under `set -e`.
-    if _secret_output="$(secret-tool lookup "${_lookup_base[@]}" type "${_secret_type}" 2>&1)"; then
-        _exit_code=0
-    else
-        _exit_code=$?
-    fi
-
-    if [[ "${_exit_code}" -ne 0 ]]; then
-        printf 'ERROR: Failed to retrieve %s from keyring (exit %d).\n' "${_secret_type}" "${_exit_code}" >&2
-        printf '       Lookup: secret-tool lookup %s type %s\n' "${_lookup_base[*]}" "${_secret_type}" >&2
-        printf '       Detail: %s\n' "${_secret_output:-<no output>}" >&2
-        return 1
-    fi
-
-    if [[ -z "${_secret_output}" ]]; then
-        printf 'ERROR: Keyring entry for %s exists but is empty.\n' "${_secret_type}" >&2
-        return 1
-    fi
-
-    # Store the value into the variable whose name was passed in `_var_name`.
-    printf -v "${_var_name}" '%s' "${_secret_output}"
-}
-
-# Remove all temporary helper variables and credentials before returning control to restic-backup.
+# Remove all temporary variables and plaintext credentials before returning control to `restic-fleet backup`.
 _cleanup_env() {
-    unset _router_host_name _router_host _lookup_base _secrets_loaded
+    unset _router_host_name _router_host _lookup_base
     unset _router_luci_url _router_luci_username _router_luci_password
     unset _curl_tls_args _auth_token_payload _auth_response _rpc_auth_token
     unset _os_version_payload _os_version_response _os_ver
     unset _cookie_jar _session_id
-    unset _tag_keep _tag_os_name _tag_os_version _backup_tags _query_tags
-    unset -f _load_secret _cleanup_env
+    unset -f _cleanup_env
 }
 
 # --- 3. Load router URL and credentials from the desktop keyring ---
@@ -106,23 +70,19 @@ _cleanup_env() {
 _router_luci_url=""
 _router_luci_username=""
 _router_luci_password=""
-_secrets_loaded="true"
 
-if ! _load_secret "_router_luci_url" "url"; then
-    _secrets_loaded="false"
-fi
-if ! _load_secret "_router_luci_username" "username"; then
-    _secrets_loaded="false"
-fi
-if ! _load_secret "_router_luci_password" "password"; then
-    _secrets_loaded="false"
-fi
-
-if [[ "${_secrets_loaded}" != "true" ]]; then
-    printf "ERROR: OpenWrt credentials for '%s' were not found or failed to load. Aborting.\n" "${_router_host}" >&2
+restic-fleet::common::secret_tool_lookup _router_luci_url "${_lookup_base[@]}" type url || {
     _cleanup_env
     return 1
-fi
+}
+restic-fleet::common::secret_tool_lookup _router_luci_username "${_lookup_base[@]}" type username || {
+    _cleanup_env
+    return 1
+}
+restic-fleet::common::secret_tool_lookup _router_luci_password "${_lookup_base[@]}" type password || {
+    _cleanup_env
+    return 1
+}
 
 # Strip any trailing slash from the stored URL before appending /cgi-bin.
 _router_luci_url="${_router_luci_url%/}/cgi-bin"
@@ -188,27 +148,21 @@ fi
 
 # --- 6. Build Restic command argument arrays ---
 
-_tag_keep="keep"
-_tag_os_name="openwrt"
-
 # Replace any spaces in the version string with hyphens so it forms a single Restic tag.
-_tag_os_version="${_tag_os_name}:${_os_ver// /-}"
+BACKUP_TAG_OS_NAME="openwrt"
+BACKUP_TAG_OS_VERSION="openwrt:${_os_ver// /-}"
 
-# Backup snapshots get both the base OpenWrt tags and the exact firmware version tag.
-_backup_tags="system,stream,${_tag_os_name},${_tag_os_version}"
-
-# Compare, prune, and stats intentionally omit the firmware version tag so retention and snapshot
-# comparisons continue across OpenWrt firmware upgrades without stranding older snapshots.
-_query_tags="system,stream,${_tag_os_name}"
+# Compare, prune, and stats omit the firmware version tag so retention continues across OpenWrt upgrades.
+restic-fleet::backup::build_standard_args \
+    --host "${_router_host_name}" \
+    --tag-prefix "system,stream" || {
+    _cleanup_env
+    return 1
+}
 
 # Stream `/cgi-bin/cgi-backup` straight into Restic via `--stdin-from-command` with no local temp files.
-unset -v BACKUP_ARGS_BACKUP BACKUP_ARGS_COMPARE BACKUP_ARGS_FORGET BACKUP_ARGS_STATS
-BACKUP_ARGS_BACKUP=(
-    --exclude-caches
-    --cleanup-cache
+BACKUP_ARGS_BACKUP+=(
     --no-cache
-    --host "${_router_host_name}"
-    --tag "${_backup_tags}"
     --stdin-filename "openwrt-luci-backup-${_router_host}.tgz"
     --stdin-from-command
     --
@@ -216,25 +170,6 @@ BACKUP_ARGS_BACKUP=(
     "${_router_luci_url}/cgi-backup"
     --data-raw "sessionid=${_session_id}"
 )
-
-BACKUP_ARGS_COMPARE=(
-    --host "${_router_host_name}"
-    --tag "${_query_tags}"
-)
-
-BACKUP_ARGS_FORGET=(
-    --keep-last 10
-    --keep-daily 7
-    --keep-weekly 4
-    --keep-monthly 12
-    --keep-yearly 5
-    --group-by host
-    --host "${_router_host_name}"
-    --keep-tag "${_tag_keep}"
-    --tag "${_query_tags}"
-)
-
-BACKUP_ARGS_STATS=("${BACKUP_ARGS_COMPARE[@]}")
 
 # Wipe temporary variables and plaintext router credentials before restic runs.
 _cleanup_env

@@ -2,7 +2,7 @@
 
 setup() {
     load 'helpers/bats_common'
-    RENDERER="${REPO_ROOT}/scripts/render-template.awk"
+    RENDERER="${REPO_ROOT}/src/lib/commands/units/render-template.awk"
 }
 
 _render_tmpl() {

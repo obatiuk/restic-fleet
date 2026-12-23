@@ -4,9 +4,9 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
-    MQTT_LIB="${REPO_ROOT}/src/lib/mqtt.sh"
-    NOTIFY_LIB="${REPO_ROOT}/src/lib/notify.sh"
-    HOOKS_LIB="${REPO_ROOT}/src/lib/hooks.sh"
+    MQTT_LIB="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
+    NOTIFY_LIB="${REPO_ROOT}/src/lib/extensions/notify.sh"
+    HOOKS_LIB="${REPO_ROOT}/src/lib/extensions/hooks.sh"
     UNSET_MQTT=(
         -u REPO_MQTT_ENV_FILE -u MQTT_ENV_FILE -u MQTT_PORT -u MQTT_USERNAME
         -u MQTT_PASSWORD -u MQTT_CAFILE -u MQTT_CLIENT_ID -u MQTT_INSECURE
@@ -82,7 +82,7 @@ EOF
         --exit-var MOCK_SYNONOTIFY_EXIT
 }
 
-@test "notify-mqtt: Verify lib/mqtt.sh auto-sources common.sh, is idempotent, and disabled mode is a no-op" {
+@test "notify-mqtt: Verify extensions/mqtt.sh auto-sources restic-fleet, is idempotent, and disabled mode is a no-op" {
     local _empty_bin="${BATS_TEST_TMPDIR}/empty-bin"
     mkdir -p "${_empty_bin}"
 
@@ -95,7 +95,7 @@ EOF
             ! declare -F restic-fleet::common::load_mqtt_env >/dev/null
             ! declare -F restic-fleet::common::resolve_mqtt_args >/dev/null
             ! declare -F restic-fleet::common::run_mosquitto_client >/dev/null
-            declare -F restic-fleet::mqtt::load_env >/dev/null
+            declare -F _mqtt::load_env >/dev/null
             declare -F restic-fleet::mqtt::resolve_args >/dev/null
             declare -F restic-fleet::mqtt::run_client >/dev/null
             declare -F restic-fleet::mqtt::init >/dev/null
@@ -107,7 +107,7 @@ EOF
             printf "DEFAULT=%s\n" "${REPO_MQTT_ENABLED}"
             REPO_MQTT_ENV_FILE="/nonexistent/missing.env"
             restic-fleet::mqtt::init
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             restic-fleet::mqtt::publish --retain "test/topic" "{\"ok\":true}"
             printf "NOOP_OK\n"
         ' _ "${MQTT_LIB}"
@@ -159,10 +159,10 @@ EOF
             esac
             printf "EXPORTED=%s\n" "$(bash -c "printf %s \"\${MQTT_HOST}\"")"
             printf "MQTT_HOST=\"changed.example.org\"\n" >"$2"
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             printf "IDEMPOTENT=%s\n" "${MQTT_HOST}"
             REPO_MQTT_ENV_FILE="$3"
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             printf "SWITCHED=%s:%s\n" "${MQTT_HOST}" "${MQTT_PORT}"
         ' _ "${MQTT_LIB}" "${_env1}" "${_env2}"
 
@@ -296,12 +296,12 @@ EOF
     local _arg
     for _arg in "-f" "--force" "extra" ""; do
         run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED REPO_MQTT_ENABLED=true \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
+            "${BASH}" -euo pipefail -c 'source "$1"; _mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
 
         run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED REPO_MQTT_ENABLED=false \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
+            "${BASH}" -euo pipefail -c 'source "$1"; _mqtt::load_env "$2"' _ "${MQTT_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
 
@@ -371,7 +371,7 @@ EOF
     refute_stderr
 }
 
-@test "notify-mqtt: Verify lib/hooks.sh preflight_mqtt shares mqtt::resolve_args with lib/mqtt.sh" {
+@test "notify-mqtt: Verify extensions/hooks.sh preflight_mqtt shares mqtt::resolve_args with extensions/mqtt.sh" {
     local _mock_bin="${BATS_TEST_TMPDIR}/hooks-mqtt-bin"
     local _log="${BATS_TEST_TMPDIR}/hooks-mqtt.log"
     local _stdin="${BATS_TEST_TMPDIR}/hooks-mqtt.stdin"
@@ -401,7 +401,7 @@ EOF
         MOCK_XDG_REPORT_FILE="${_xdg_report}" \
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; source "$2"; restic-fleet::hooks::preflight_mqtt' _ "${MQTT_LIB}" "${HOOKS_LIB}"
+        'source "$1"; source "$2"; _hooks::preflight_mqtt' _ "${MQTT_LIB}" "${HOOKS_LIB}"
 
     assert_success
     refute_stderr
@@ -413,7 +413,7 @@ EOF
     assert_equal "$(cat "${_xdg_body}"; printf 'X')" $'-P secret\nX'
 }
 
-@test "notify-mqtt: Verify lib/notify.sh auto-sources common, lazy-loads mqtt, is idempotent, defaults none" {
+@test "notify-mqtt: Verify extensions/notify.sh auto-sources restic-fleet, lazy-loads mqtt, is idempotent, defaults" {
     local _empty_bin="${BATS_TEST_TMPDIR}/empty-notify-bin"
     local _mock_bin="${BATS_TEST_TMPDIR}/lazy-mqtt-bin"
     local _log="${BATS_TEST_TMPDIR}/lazy-mqtt.log"
@@ -785,13 +785,13 @@ EOF
         REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
         MOCK_SUB_PAYLOAD='{"connected":true}' \
         "${BASH}" -euo pipefail -c '
-            source "$1/common.sh"
-            restic-fleet::common::load_optional_libs "$1"
+            source "$1"
+            _common::load_optional_libs "$2"
             restic-fleet::mqtt::init
-            restic-fleet::hooks::preflight_mqtt
+            _hooks::preflight_mqtt
             restic-fleet::mqtt::publish --retain "test/state" "{\"state\":\"Running\"}"
             restic-fleet::notify::send err "Backup" "Failed"
-        ' _ "${REPO_ROOT}/src/lib"
+        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
@@ -805,13 +805,13 @@ EOF
         REPO_PREFLIGHT_MQTT="true" \
         MOCK_SUB_PAYLOAD='{"connected":true}' \
         "${BASH}" -euo pipefail -c '
-            source "$1/common.sh"
-            restic-fleet::common::load_optional_libs "$1"
-            restic-fleet::hooks::preflight_mqtt
-            restic-fleet::hooks::preflight_mqtt
+            source "$1"
+            _common::load_optional_libs "$2"
+            _hooks::preflight_mqtt
+            _hooks::preflight_mqtt
             restic-fleet::mqtt::resolve_args
-            restic-fleet::mqtt::load_env
-        ' _ "${REPO_ROOT}/src/lib"
+            _mqtt::load_env
+        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
@@ -825,10 +825,10 @@ EOF
         REPO_MQTT_ENV_FILE="${_env_file}" \
         "${BASH}" -euo pipefail -c '
             source "$1/mqtt.sh"
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             restic-fleet::mqtt::resolve_args
             restic-fleet::mqtt::resolve_args
-        ' _ "${REPO_ROOT}/src/lib"
+        ' _ "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
@@ -843,10 +843,10 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             source "$2"
-            restic-fleet::mqtt::load_env
+            _mqtt::load_env
             restic-fleet::mqtt::resolve_args
             restic-fleet::mqtt::init
-            restic-fleet::hooks::preflight_mqtt
+            _hooks::preflight_mqtt
         ' _ "${MQTT_LIB}" "${HOOKS_LIB}"
     assert_success
     refute_stderr
@@ -957,11 +957,11 @@ EOF
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c '
             umask 0000
-            source "$1/config.sh"
-            source "$1/mqtt.sh"
+            source "$1"
+            source "$2"
             restic-fleet::mqtt::publish "test/topic" "payload"
             printf "REGISTERED=%d\n" "${#BACKUP_TEMP_FILES[@]}"
-        ' _ "${REPO_ROOT}/src/lib"
+        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions/mqtt.sh"
     assert_success
     assert_output "REGISTERED=1"
     refute_stderr
@@ -1030,11 +1030,9 @@ EOF
         MOCK_XDG_REPORT_FILE="${_xdg_report}" \
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c '
-            source "$1/common.sh"
-            source "$1/config.sh"
-            source "$1/lock.sh"
+            source "$2"
             source "$1/mqtt.sh"
-            restic-fleet::config::install_temp_cleanup_trap
+            _config::install_temp_cleanup_trap
             restic-fleet::mqtt::init
 
             restic-fleet::mqtt::publish -r "test/state" "{\"seq\":1}"
@@ -1042,19 +1040,19 @@ EOF
             _ok_locked() {
                 restic-fleet::mqtt::publish -r "test/state" "{\"seq\":2}"
             }
-            restic-fleet::lock::run_with_lock --disarmed _ok_locked
+            _lock::run_with_lock --disarmed _ok_locked
 
             _fail_locked() {
                 restic-fleet::mqtt::publish -r "test/state" "{\"seq\":3}"
                 return 9
             }
             _sub_rc=0
-            restic-fleet::lock::run_with_lock --disarmed _fail_locked || _sub_rc=$?
+            _lock::run_with_lock --disarmed _fail_locked || _sub_rc=$?
             [[ "${_sub_rc}" -eq 9 ]]
 
             restic-fleet::mqtt::publish -r "test/state" "{\"seq\":4}"
             printf "AFTER_SUBSHELL_OK\n"
-        ' _ "${REPO_ROOT}/src/lib"
+        ' _ "${REPO_ROOT}/src/lib/extensions" "${REPO_ROOT}/src/bin/restic-fleet"
     assert_success
     assert_output "AFTER_SUBSHELL_OK"
     refute_stderr

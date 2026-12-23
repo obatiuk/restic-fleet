@@ -1,7 +1,10 @@
 # shellcheck shell=bash disable=SC2034
 # Example macOS schedule manifest (`launchd-daemon` dialect).
+# Execution mode: Unattended (launchd-daemon as LAUNCHD_DAEMON_USER, or launchd-agent as your user; no sudo).
+# Create SCHED_CONFIG_DIR, LAUNCHD_LOG_DIR, and the parent directory of SCHED_FLOCK_FILE owned by `alice`
+# before enabling jobs.
 # Preview rendered plist files safely into /tmp without touching /Library/LaunchDaemons:
-#   ./scripts/manage-units.sh render \
+#   ./src/bin/restic-fleet units render \
 #       --config docs/examples/macos/.conf.restic-fleet \
 #       --workdir docs/examples/macos \
 #       --prefix /Users/alice/.local \
@@ -12,23 +15,25 @@
 # Install system-wide launchd plists under /Library/LaunchDaemons so jobs run even when logged out.
 # For a personal Mac laptop without administrator privileges, switch to `launchd-agent`.
 SCHED_BACKEND="launchd-daemon"
-SCHED_CONFIG_DIR="/srv/app/restic"
+SCHED_CONFIG_DIR="/Users/alice/.config/restic-fleet"
 
 # --- 2. macOS launchd identity, logs, and PATH ---
 
 # Reverse-DNS prefix for generated launchd job labels (`<prefix>-<type>-<schedule>.<id>`, or `<prefix>.<name>` for
 # custom jobs; defaults to `local.restic` if omitted). `com.example` reverses the `example.com` domain used in the
-# example files `.env.restic.example` (`backup.example.com`) and `.env.mqtt.example` (`mqtt.example.com`) in this
-# folder; paired with `.conf.backup.srv` and `.env.restic.primary-infra` (copied from `.env.restic.example`), the daily
-# backup job below renders as `com.example.restic-backup-daily.srv-primary-infra.plist`.
+# example files `.env.restic.primary-infra` (`backup.example.com`) and `.env.mqtt.default` (`mqtt.example.com`) in this
+# folder; paired with `.conf.backup.home`, the daily
+# backup job below renders as `com.example.restic-backup-daily.home-primary-infra.plist`.
 LAUNCHD_LABEL_PREFIX="com.example.restic"
 
 # Local macOS user account that executes the daemon jobs.
+# `launchd` sets HOME=/Users/alice when UserName=alice; switch to `launchd-agent` on a personal laptop
+# without administrator privileges.
 LAUNCHD_DAEMON_USER="alice"
 
-# Folder where launchd writes stdout and stderr logs, with automatic gzip rotation limits
+# Native macOS per-user log directory with automatic gzip rotation limits
 # (10 MiB per log file and up to 5 rotated `.gz` archives injected into the plist environment).
-LAUNCHD_LOG_DIR="/opt/homebrew/var/log/restic"
+LAUNCHD_LOG_DIR="/Users/alice/Library/Logs/restic-fleet"
 LAUNCHD_LOG_MAX_BYTES="10485760"
 LAUNCHD_LOG_MAX_GENERATIONS="5"
 
@@ -36,11 +41,10 @@ LAUNCHD_LOG_MAX_GENERATIONS="5"
 LAUNCHD_PATH="/Users/alice/.local/bin:/opt/homebrew/opt/coreutils/libexec/gnubin:/opt/homebrew/bin"
 LAUNCHD_PATH+=":/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-# Point to Homebrew's `flock` binary and share one lock file across jobs on this Mac.
-# When LAUNCHD_DAEMON_USER is non-root, pre-create /var/run/restic-fleet.flock owned by that user or choose a
-# user-writable path.
+# Point to Homebrew's `flock` binary and share one lock file under alice's cache directory
+# (writable by non-root `alice` without root pre-creating a directory under /var/run).
 SCHED_FLOCK_BIN="/opt/homebrew/bin/flock"
-SCHED_FLOCK_FILE="/var/run/restic-fleet.flock"
+SCHED_FLOCK_FILE="/Users/alice/Library/Caches/restic-fleet/restic-fleet.flock"
 
 # Opt-in background disk I/O and CPU priority preset (launchd equivalents of IOSchedulingClass=idle and Nice=10).
 # LAUNCHD_EXTRA_XML="    <key>LowPriorityIO</key>
@@ -59,22 +63,22 @@ SCHED_STATS_ENABLED="true"
 
 # --- 3. Scheduled jobs ---
 
-# Daily backups of `.conf.backup.srv` to `.env.restic.primary-infra` and `.env.restic.cloud-infra` (copied from the
-# example file `.env.restic.example` in this folder) using launchd StartCalendarInterval syntax
-# (`Hour=...,Minute=...`).
+# Daily backups of `.conf.backup.home` to `.env.restic.primary-infra` and `.env.restic.cloud-infra` in this folder
+# using launchd StartCalendarInterval syntax (`Hour=...,Minute=...`).
 restic-fleet::job::backup \
     --schedule daily \
-    --instance srv-primary-infra \
+    --instance home-primary-infra \
     --calendar 'Hour=4,Minute=0'
 
 restic-fleet::job::backup \
     --schedule daily \
-    --instance srv-cloud-infra \
+    --instance home-cloud-infra \
     --calendar 'Hour=4,Minute=30'
 
-# Monthly cold-backup custom job running on day 1 of each month at 05:30 via Homebrew `gmake`.
+# Monthly Homebrew package manifest export running on day 1 of each month at 03:45
+# (before the 04:00 daily backup captures ~/.config/restic-fleet/Brewfile).
 restic-fleet::job::custom \
-    --name restic-full-backup-monthly \
-    --calendar 'Day=1,Hour=5,Minute=30' \
-    --command '/opt/homebrew/bin/gmake -C /Users/alice/srv-ops backup-apps-and-restart' \
-    --label com.example.restic-full-backup-monthly
+    --name restic-brew-bundle-monthly \
+    --calendar 'Day=1,Hour=3,Minute=45' \
+    --command '/opt/homebrew/bin/brew bundle dump --force --file=/Users/alice/.config/restic-fleet/Brewfile' \
+    --label com.example.restic-brew-bundle-monthly

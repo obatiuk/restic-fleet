@@ -22,7 +22,7 @@ Before finishing any change or committing, run these read-only checks from the r
 - **Cross-Platform Portability**: Support `Linux` (`systemd` system and `--user`), `Synology DSM 7` (`systemd 219`) and
   `DSM 6` (`Bash 4.1+` agents via Task Scheduler, native OS paths ahead of `/opt/bin`), and `macOS` (`launchd` with
   `Bash 4.1+` re-exec). Avoid `envsubst` and GNU-only `sed`/`awk` extensions; render `__TOKEN__` templates through
-  `scripts/render-template.awk` (`POSIX` `awk`).
+  `src/lib/commands/units/render-template.awk` (`POSIX` `awk`).
 - **Safe Command & Lock Handling**: Keep `BACKUP_ARGS_*` and `REPO_ARGS_*` as `Bash` indexed arrays and split
   `REPO_RESTIC_CMD` into an array before invoking `restic`. Never run `restic unlock` on `exit 11` (lock held by
   another host), and stream-filter or buffer `restic` JSON output before publishing to `MQTT`.
@@ -41,7 +41,7 @@ Before finishing any change or committing, run these read-only checks from the r
 | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
 | [README.md](README.md)                         | Reviewing public overview, Quick Start, platform matrix, CLI summary, or `Makefile` targets.                               |
 | [docs/architecture.md](docs/architecture.md)   | Understanding module boundaries, config prefix namespaces, locking/exit state machine, secret isolation, or unit pipeline. |
-| [docs/configuration.md](docs/configuration.md) | Editing `.env.restic.<env>`, `.env.mqtt`, or `.conf.backup.<conf>` layering, `backup-helpers.sh`, hooks, or `MQTT`. |
+| [docs/configuration.md](docs/configuration.md) | Editing `.env.restic.<env>`, `.env.mqtt`, or `.conf.backup.<conf>` layering, built-in helpers, hooks, or `MQTT`.           |
 | [docs/schedulers.md](docs/schedulers.md)       | Editing `.conf.restic-fleet` manifests, `restic-fleet::job::*` DSL, templates, or scheduler dialects.                      |
 | [docs/examples/](docs/examples/)               | Updating runnable Zero-PII starter configs and recipes for `fedora-server`, `fedora-desktop`, `synology-dsm`, or `macos`.  |
 | [Makefile](Makefile)                           | Modifying install, scheduler-unit, or verification targets (`# makefile-profile: app`, `GNU Make 4+`).                     |

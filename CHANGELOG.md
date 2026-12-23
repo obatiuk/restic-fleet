@@ -4,6 +4,17 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Add preloaded command check, keyring lookup, and environment name helpers plus preview home overrides and repeatable
+  exclude-file options
+- Refresh starter examples and recipes with dot-free environment names, aligned macOS user paths, split PostgreSQL and
+  cloud variants, execution-mode notes, and a privileged system backup recipe
+- Unify backup, check, copy, prune, stats, and unit commands into a standalone core executable with no extra source
+  lines required in backup configs
+- Split optional runtime hooks, notifications, MQTT telemetry, and scheduler discovery into extensions and unit
+  management into an optional command module
+- Simplify Make install and uninstall targets to core-only, selective extensions, and optional commands without unit
+  lifecycle wrappers
+- Add a read-only doctor command validating core files, optional extensions and commands, tools, and config permissions
 - Initialize the public MIT repository layout with Make install and verification targets, portable template rendering,
   PII scanning, and cross-platform CI
 - Add core shell libraries with platform bootstrapping, permission checks, indexed argument arrays, private staging
