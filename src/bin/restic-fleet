@@ -3050,6 +3050,7 @@ _runner::reset_state() {
     _RF_CLI_SUBSET_SET=0
     _RF_CLI_SUBSET=""
     _RF_CHECK_SUBSET=""
+    _RF_OUTPUT_MODE="human"
     _RF_LOCK_ACQUIRED=0
     _RF_MQTT_STATE_RUNNING=0
     _RF_PARTIAL_COMPLETED=0
@@ -3067,6 +3068,25 @@ _runner::reset_state() {
     _RF_COPY_TAGS=()
     _RF_COPY_HOSTS=()
     _RF_COPY_EXTRA_ARGS=()
+}
+
+# Validate --output mode ('human' or 'json') and assign _RF_OUTPUT_MODE.
+_runner::parse_output_mode() {
+    local _arg_count="$1"
+    local _value="${2:-}"
+    if [[ "${_arg_count}" -lt 2 ]]; then
+        restic-fleet::common::err "--output requires a value (human or json)."
+        return 1
+    fi
+    case "${_value}" in
+        human | json)
+            _RF_OUTPUT_MODE="${_value}"
+            ;;
+        *)
+            restic-fleet::common::err "Invalid --output mode (expected human or json): ${_value}"
+            return 1
+            ;;
+    esac
 }
 
 # Validate a config CLI flag value and append the pair to _config_args.
@@ -3565,8 +3585,70 @@ Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --subset <size|none>        Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
                               to omit; overrides REPO_CHECK_SUBSET; default: 1G)
+  --output <mode>             Output format: human (default) or json
   -h, --help                  Show this help message and exit
 EOF
+}
+
+# Format an enriched restic check summary JSON object for human-readable stdout.
+_check::format_human() {
+    local _enriched_json="$1"
+    local _exit_code="${2:-0}"
+    local _fields="" _line=""
+    local _num_errors="0" _broken_packs="" _suggest_repair="false" _suggest_prune="false"
+    local _last_checked="" _error_word="errors" _status="OK" _actions_str=""
+    local -a _actions=()
+
+    _fields="$(
+        jq -r '
+            "num_errors=" + ((if (.num_errors | type) == "number" then .num_errors else 0 end) | tostring),
+            "broken_packs=" + (
+                if (.broken_packs | type) == "array" and (.broken_packs | length) > 0
+                then (.broken_packs | join(", "))
+                else "" end
+            ),
+            "suggest_repair_index=" + (if .suggest_repair_index == true then "true" else "false" end),
+            "suggest_prune=" + (if .suggest_prune == true then "true" else "false" end),
+            "last_checked=" + (.last_checked // "")
+        ' <<<"${_enriched_json}"
+    )" || return 1
+
+    while IFS= read -r _line; do
+        case "${_line}" in
+            num_errors=*) _num_errors="${_line#num_errors=}" ;;
+            broken_packs=*) _broken_packs="${_line#broken_packs=}" ;;
+            suggest_repair_index=*) _suggest_repair="${_line#suggest_repair_index=}" ;;
+            suggest_prune=*) _suggest_prune="${_line#suggest_prune=}" ;;
+            last_checked=*) _last_checked="${_line#last_checked=}" ;;
+        esac
+    done <<<"${_fields}"
+
+    if [[ "${_num_errors}" == "1" ]]; then
+        _error_word="error"
+    fi
+    if [[ "${_num_errors}" != "0" || "${_exit_code}" -ne 0 ]]; then
+        _status="FAILED"
+    fi
+    printf 'Repository check:  %s (%s %s)\n' "${_status}" "${_num_errors}" "${_error_word}"
+    if [[ -n "${_broken_packs}" ]]; then
+        printf 'Broken packs:      %s\n' "${_broken_packs}"
+    fi
+    if [[ "${_suggest_repair}" == "true" ]]; then
+        _actions+=("repair-index")
+    fi
+    if [[ "${_suggest_prune}" == "true" ]]; then
+        _actions+=("prune")
+    fi
+    if [[ "${#_actions[@]}" -gt 0 ]]; then
+        _actions_str="${_actions[0]}"
+        if [[ "${#_actions[@]}" -gt 1 ]]; then
+            _actions_str+=", ${_actions[1]}"
+        fi
+        printf 'Suggested actions: %s\n' "${_actions_str}"
+    fi
+    if [[ -n "${_last_checked}" ]]; then
+        printf 'Checked at:        %s\n' "${_last_checked}"
+    fi
 }
 
 # Extract the last JSON summary object from restic check output, ignoring noise lines.
@@ -3680,7 +3762,11 @@ _check::run() {
             fi
         fi
 
-        printf '%s\n' "${_enriched_json}"
+        if [[ "${_RF_OUTPUT_MODE}" == "json" ]]; then
+            printf '%s\n' "${_enriched_json}"
+        else
+            _check::format_human "${_enriched_json}" "${_check_exit}" || return 1
+        fi
 
         if [[ "${_check_exit}" -eq 0 && "${_RF_NUM_ERRORS}" -gt 0 ]]; then
             restic-fleet::common::err "Restic check reported ${_RF_NUM_ERRORS} error(s) despite exit 0."
@@ -3714,7 +3800,7 @@ _check::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --subset=* | --env-file=*)
+            --subset=* | --env-file=* | --output=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -3722,6 +3808,10 @@ _check::cmd() {
             -h | --help)
                 _check::usage
                 exit 0
+                ;;
+            --output)
+                _runner::parse_output_mode "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --subset)
                 if [[ $# -lt 2 ]]; then
@@ -4171,8 +4261,127 @@ Options:
   --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
   --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
                               (omit for repository-only stats)
+  --output <mode>             Output format: human (default) or json
   -h, --help                  Show this help message and exit
 EOF
+}
+
+# Format a validated raw-data restic stats JSON object for human-readable stdout.
+_stats::format_human() {
+    local _stats_json="$1"
+    local _next_run_checked="${2:-0}"
+    local _next_run="${3:-}"
+    local _fields="" _line=""
+    local _total_size="" _uncompressed_size="" _comp_ratio="" _comp_progress=""
+    local _comp_saving="" _blob_count="" _snapshots_count=""
+    local _printed=0 _comp_detail=""
+
+    _fields="$(
+        jq -r '
+            def fmt_bytes:
+                . as $raw
+                | if $raw < 1024 then
+                    "\($raw) B"
+                  else
+                    ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] as $u
+                    | {v: $raw, i: 0}
+                    | until(.v < 1024 or .i >= 5; {v: (.v / 1024), i: (.i + 1)})
+                    | ((.v * 100 | round) | tostring) as $c
+                    | (
+                        if ($c | length) == 1 then "0.0" + $c
+                        elif ($c | length) == 2 then "0." + $c
+                        else $c[0:-2] + "." + $c[-2:]
+                        end
+                    ) as $num
+                    | "\($num) \($u[.i]) (\($raw) bytes)"
+                  end;
+            def fmt_num:
+                (if . < 0 then "-" else "" end) as $sign
+                | ((if . < 0 then -. else . end) * 100 | round | tostring) as $c
+                | (
+                    if ($c | length) == 1 then "0.0" + $c
+                    elif ($c | length) == 2 then "0." + $c
+                    else $c[0:-2] + "." + $c[-2:]
+                    end
+                )
+                | sub("0+$"; "")
+                | sub("\\.$"; "")
+                | if . == "0" then "0" else $sign + . end;
+            "total_size=" + (if (.total_size | type) == "number" then (.total_size | fmt_bytes) else "" end),
+            "total_uncompressed_size=" + (
+                if (.total_uncompressed_size | type) == "number" then (.total_uncompressed_size | fmt_bytes) else "" end
+            ),
+            "compression_ratio=" + (
+                if (.compression_ratio | type) == "number" then (.compression_ratio | fmt_num) else "" end
+            ),
+            "compression_progress=" + (
+                if (.compression_progress | type) == "number" then (.compression_progress | fmt_num) else "" end
+            ),
+            "compression_space_saving=" + (
+                if (.compression_space_saving | type) == "number"
+                then (.compression_space_saving | fmt_num) else "" end
+            ),
+            "total_blob_count=" + (
+                if (.total_blob_count | type) == "number" then (.total_blob_count | tostring) else "" end
+            ),
+            "snapshots_count=" + (
+                if (.snapshots_count | type) == "number" then (.snapshots_count | tostring) else "" end
+            )
+        ' <<<"${_stats_json}"
+    )" || return 1
+
+    while IFS= read -r _line; do
+        case "${_line}" in
+            total_size=*) _total_size="${_line#total_size=}" ;;
+            total_uncompressed_size=*) _uncompressed_size="${_line#total_uncompressed_size=}" ;;
+            compression_ratio=*) _comp_ratio="${_line#compression_ratio=}" ;;
+            compression_progress=*) _comp_progress="${_line#compression_progress=}" ;;
+            compression_space_saving=*) _comp_saving="${_line#compression_space_saving=}" ;;
+            total_blob_count=*) _blob_count="${_line#total_blob_count=}" ;;
+            snapshots_count=*) _snapshots_count="${_line#snapshots_count=}" ;;
+        esac
+    done <<<"${_fields}"
+
+    if [[ -n "${_total_size}" ]]; then
+        printf 'Repository size:   %s\n' "${_total_size}"
+        _printed=1
+    fi
+    if [[ -n "${_uncompressed_size}" ]]; then
+        printf 'Uncompressed size: %s\n' "${_uncompressed_size}"
+        _printed=1
+    fi
+    if [[ -n "${_comp_ratio}" ]]; then
+        if [[ -n "${_comp_saving}" ]]; then
+            _comp_detail="${_comp_saving}% saved"
+        fi
+        if [[ -n "${_comp_progress}" ]]; then
+            if [[ -n "${_comp_detail}" ]]; then
+                _comp_detail+=", "
+            fi
+            _comp_detail+="${_comp_progress}% processed"
+        fi
+        if [[ -n "${_comp_detail}" ]]; then
+            printf 'Compression:       %sx (%s)\n' "${_comp_ratio}" "${_comp_detail}"
+        else
+            printf 'Compression:       %sx\n' "${_comp_ratio}"
+        fi
+        _printed=1
+    fi
+    if [[ -n "${_blob_count}" ]]; then
+        printf 'Blobs:             %s\n' "${_blob_count}"
+        _printed=1
+    fi
+    if [[ -n "${_snapshots_count}" ]]; then
+        printf 'Snapshots:         %s\n' "${_snapshots_count}"
+        _printed=1
+    fi
+    if [[ "${_next_run_checked}" -eq 1 ]]; then
+        printf 'Next run:          %s\n' "${_next_run:-none}"
+        _printed=1
+    fi
+    if [[ "${_printed}" -eq 0 ]]; then
+        printf '%s\n' "${_stats_json}"
+    fi
 }
 
 # Publish retained Failure state (when enabled) and send an error notification.
@@ -4253,13 +4462,14 @@ _stats::cmd() {
     local _config_mode="env"
     local _host_name=""
     local _instance_name="" _next_run=""
+    local _next_run_checked=0
     local _stats_stdout="" _stats_json=""
     local _scheduler_exit=0 _stats_exit=0
 
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=*)
+            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=* | --output=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -4267,6 +4477,10 @@ _stats::cmd() {
             -h | --help)
                 _stats::usage
                 exit 0
+                ;;
+            --output)
+                _runner::parse_output_mode "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --config-dir | --instance | --backup-conf-name)
                 _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
@@ -4343,6 +4557,7 @@ _stats::cmd() {
                     "Failed to query next scheduled run for ${_instance_name} (exit ${_scheduler_exit})."
                 exit "${_scheduler_exit}"
             fi
+            _next_run_checked=1
 
             if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_BACKUP_NEXT_START_TOPIC:-}" ]]; then
                 _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_BACKUP_NEXT_START_TOPIC}" "${_next_run:-null}" \
@@ -4382,7 +4597,11 @@ _stats::cmd() {
         _RF_MQTT_STATE_RUNNING=0
     fi
 
-    printf '%s\n' "${_stats_json}"
+    if [[ "${_RF_OUTPUT_MODE}" == "json" ]]; then
+        printf '%s\n' "${_stats_json}"
+    else
+        _stats::format_human "${_stats_json}" "${_next_run_checked}" "${_next_run}" || exit 1
+    fi
     exit 0
 }
 

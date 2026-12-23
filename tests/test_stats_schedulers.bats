@@ -459,10 +459,25 @@ EOF
     assert_output --partial ".conf.backup.*"
     assert_output --partial "  --instance <conf>-<env>"
     assert_output --partial -- "--backup-conf-name"
+    assert_output --partial "  --output <mode>"
     refute_output --partial "choose one"
     refute_output --partial -- "--env <"
     refute_output --partial -- "--conf <"
     refute_stderr
+    assert_equal "$(cat "${MOCK_LOG}")" ""
+
+    run --separate-stderr _run_stats \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=yaml
+    assert_failure 1
+    assert_stderr --partial "Invalid --output mode"
+    assert_equal "$(cat "${MOCK_LOG}")" ""
+
+    run --separate-stderr _run_stats \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output
+    assert_failure 1
+    assert_stderr --partial "--output requires a value"
     assert_equal "$(cat "${MOCK_LOG}")" ""
 
     run --separate-stderr _run_stats \
@@ -502,7 +517,7 @@ MQTT_HOST="mqtt.example.com"
 MQTT_PORT="8883"
 EOF
 
-    # 1. Explicit mode: --env-file + --backup-conf-name (keep stdout pure raw-data JSON)
+    # 1. Explicit mode: --env-file + --backup-conf-name (human stdout default, compact JSON on MQTT)
     local _daily_1='[{"next":1797123600000000,"unit":"restic-backup-daily@srv-primary-infra.timer"}]'
     run --separate-stderr _run_stats \
         RESTIC_FLEET_LOG_DIR="${_log_dir}" \
@@ -514,7 +529,13 @@ EOF
         --backup-conf-name srv
     assert_success
     refute_stderr
-    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+    assert_output --partial "Repository size:   10.00 GiB (10737418240 bytes)"
+    assert_output --partial "Uncompressed size: 14.00 GiB (15032385536 bytes)"
+    assert_output --partial "Compression:       1.4x (28.57% saved, 100% processed)"
+    assert_output --partial "Blobs:             4567"
+    assert_output --partial "Snapshots:         12"
+    assert_output --partial "Next run:          2026-12-13T01:00:00Z"
+    refute_output --partial '"total_size":'
     assert [ -f "${_log_dir}/stats.log.1.gz" ]
     assert_equal "$(mock_mqtt_count)" "6"
 
@@ -745,9 +766,10 @@ EOF
 
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
 
-    # 1. REPO_MQTT_ENABLED=false runs cleanly with zero mosquitto_pub calls and prints stats JSON
+    # 1. REPO_MQTT_ENABLED=false runs cleanly with zero mosquitto_pub calls and prints stats JSON with --output=json
     run --separate-stderr _run_stats \
-        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
     assert_success
     assert_equal "$(mock_mqtt_count)" "0"
     assert_equal "$(jq -r '.total_size' <<<"${output}")" "10737418240"
@@ -989,7 +1011,8 @@ EOF
         --config-dir "${CASE_CFG}" --instance "srv-primary-infra"
     assert_success
     refute_stderr
-    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+    assert_output --partial "Repository size:   10.00 GiB (10737418240 bytes)"
+    assert_output --partial "Next run:          2026-12-14T01:00:00Z"
     assert_equal "$(mock_mqtt_topic 4)" "homeassistant/device/restic-backup-myhost-srv-primary-infra/next_start"
     assert_equal "$(mock_mqtt_payload 4)" "2026-12-14T01:00:00Z"
 }
@@ -1061,7 +1084,8 @@ EOF
         --config-dir "${CASE_CFG}" --instance "srv-primary-infra"
     assert_success
     refute_stderr
-    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+    assert_output --partial "Repository size:   10.00 GiB (10737418240 bytes)"
+    assert_output --partial "Next run:          none"
     assert_equal "$(mock_mqtt_topic 4)" "homeassistant/device/restic-backup-myhost-srv-primary-infra/next_start"
     assert_equal "$(mock_mqtt_payload 4)" "null"
     assert_equal "$(mock_mqtt_retain 4)" "1"
@@ -1082,15 +1106,100 @@ EOF
     assert_equal "$(mock_mqtt_count)" "0"
     assert_equal "$(cat "${MOCK_LOG}")" ""
 
-    # 2. World-readable 0644 secret env file warns on stderr while stdout stays pure valid JSON
+    # 2. World-readable 0644 secret env file warns on stderr while --output=json stdout stays pure valid JSON
     chmod 0644 "${CASE_CFG}/.env.restic.primary-infra"
     run --separate-stderr _run_stats \
         MOCK_SYSTEMCTL_STDOUT='[]' \
-        --config-dir "${CASE_CFG}" --instance "srv-primary-infra"
+        --config-dir "${CASE_CFG}" --instance "srv-primary-infra" \
+        --output=json
     assert_success
     assert_stderr --partial "Warning:"
     assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
     assert_equal "$(jq -er '.snapshots_count' <<<"${output}")" "12"
+}
+
+@test "stats-schedulers: Verify restic-fleet stats human output handles omitted fields, unit scaling, and --output json" {
+    _setup_stats_case
+
+    local _custom_bin="${CASE_DIR}/stats-custom-bin"
+    mkdir -p "${_custom_bin}"
+    write_exec "${_custom_bin}/restic" <<EOF
+#!${BASH}
+printf '%s\n' "\${MOCK_STATS_PAYLOAD}"
+EOF
+
+    # 1. Optional compression fields omitted and repo-only run omits Next run
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":512,"snapshots_count":2}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+Repository size:   512 B
+Snapshots:         2
+EOF
+
+    # 2. Explicit --output json (space form) emits compact single-line JSON
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":2097152,"total_uncompressed_size":1099511627776,"snapshots_count":4}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output json
+    assert_success
+    refute_stderr
+    assert_equal "${output}" '{"total_size":2097152,"total_uncompressed_size":1099511627776,"snapshots_count":4}'
+
+    # 3. KiB / MiB / TiB scaling in human mode (with zero bytes edge case via separate run)
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":2097152,"total_uncompressed_size":1099511627776,"snapshots_count":4}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    assert_output --partial "Repository size:   2.00 MiB (2097152 bytes)"
+    assert_output --partial "Uncompressed size: 1.00 TiB (1099511627776 bytes)"
+
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":0,"snapshots_count":0}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    assert_output --partial "Repository size:   0 B"
+
+    # 4. Human mode rounds compression floats to at most 2 decimals while JSON preserves raw values
+    local _float_payload='{"total_size":1024,"compression_ratio":1.6633529145955717,"compression_space_saving":39.88046726433034,"compression_progress":99.996}'
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD="${_float_payload}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    refute_stderr
+    assert_output --partial "Compression:       1.66x (39.88% saved, 100% processed)"
+
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":1024,"compression_ratio":0.996,"compression_space_saving":-0.004,"compression_progress":50.504}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    refute_stderr
+    assert_output --partial "Compression:       1x (0% saved, 50.5% processed)"
+
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD='{"total_size":1024,"compression_ratio":0.95,"compression_space_saving":-5.266,"compression_progress":100}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    refute_stderr
+    assert_output --partial "Compression:       0.95x (-5.27% saved, 100% processed)"
+
+    run --separate-stderr _run_stats \
+        PATH="${_custom_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_STATS_PAYLOAD="${_float_payload}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    refute_stderr
+    assert_equal "${output}" "${_float_payload}"
 }
 
 _run_with_default_signals() {

@@ -398,7 +398,8 @@ EOF
     # 1. REPO_MQTT_ENABLED=false default
     run --separate-stderr _run_check \
         MOCK_DATE_UTC="2026-12-13T06:45:00Z" \
-        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
     assert_success
     assert_equal "$(mock_mqtt_count)" "0"
     assert_equal "$(jq -r '.last_checked' <<<"${output}")" "2026-12-13T06:45:00Z"
@@ -543,7 +544,8 @@ EOF
         REPO_MQTT_ENABLED="true" \
         MOCK_DATE_UTC="2026-12-20T12:34:56Z" \
         RESTIC_CHECK_TIMESTAMP="1999-01-01T00:00:00Z" \
-        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
     assert_success
     assert_equal "$(jq -r '.last_checked' <<<"${output}")" "2026-12-20T12:34:56Z"
     assert_equal "$(jq -r '.last_checked' <<<"$(mock_mqtt_payload 3)")" "2026-12-20T12:34:56Z"
@@ -562,7 +564,8 @@ EOF
         REPO_NOTIFY_BACKENDS="notify-send" \
         MOCK_RESTIC_EXIT_CHECK=1 \
         MOCK_RESTIC_STDOUT_CHECK="${_summary}" \
-        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
     assert_failure 1
     assert_equal "$(jq -r '.last_checked' <<<"${output}")" "2026-12-20T15:00:00Z"
     run cat "${MOCK_LOG}"
@@ -2295,11 +2298,87 @@ EOF
 
     run --separate-stderr _run_check \
         PATH="${_big_bin}:${MOCK_BIN}:${PATH}" \
-        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
     assert_success
     refute_stderr
     run jq -e '.num_errors == 0 and (.last_checked | length > 0)' <<<"${output}"
     assert_success
+}
+
+@test "check-prune: Verify restic-fleet check defaults to human summary and supports --output=json" {
+    local _check_bin="${CASE_DIR}/check-output-bin"
+    mkdir -p "${_check_bin}"
+    write_exec "${_check_bin}/restic" <<EOF
+#!${BASH}
+printf '%s\n' "\${MOCK_CHECK_PAYLOAD}"
+EOF
+
+    # 1. --help documents --output <mode>; invalid or missing value fails with zero mock calls
+    run --separate-stderr _run_check --help
+    assert_success
+    assert_output --partial "  --output <mode>"
+    refute_stderr
+    assert_equal "$(cat "${MOCK_LOG}")" ""
+
+    run --separate-stderr _run_check \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=yaml
+    assert_failure 1
+    assert_stderr --partial "Invalid --output mode"
+    assert_equal "$(cat "${MOCK_LOG}")" ""
+
+    run --separate-stderr _run_check \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output
+    assert_failure 1
+    assert_stderr --partial "--output requires a value"
+    assert_equal "$(cat "${MOCK_LOG}")" ""
+
+    # 2. Default human summary for clean check keeps MQTT payload compact JSON
+    run --separate-stderr _run_check \
+        REPO_MQTT_ENABLED="true" \
+        MOCK_DATE_UTC="2026-12-13T06:00:00Z" \
+        PATH="${_check_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_CHECK_PAYLOAD='{"message_type":"summary","num_errors":0,"broken_packs":null,"suggest_repair_index":false,"suggest_prune":false}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    refute_stderr
+    assert_output --partial "Repository check:  OK (0 errors)"
+    assert_output --partial "Checked at:        2026-12-13T06:00:00Z"
+    refute_output --partial "Broken packs:"
+    refute_output --partial "Suggested actions:"
+    refute_output --partial '"message_type":'
+    assert_equal "$(jq -r '.num_errors' <<<"$(mock_mqtt_payload 3)")" "0"
+
+    # 3. Error summary prints FAILED, broken packs, and suggested actions (plural + singular)
+    run --separate-stderr _run_check \
+        PATH="${_check_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_CHECK_PAYLOAD='{"message_type":"summary","num_errors":2,"broken_packs":["pack123","pack456"],"suggest_repair_index":true,"suggest_prune":true}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_failure 1
+    assert_output --partial "Repository check:  FAILED (2 errors)"
+    assert_output --partial "Broken packs:      pack123, pack456"
+    assert_output --partial "Suggested actions: repair-index, prune"
+
+    run --separate-stderr _run_check \
+        PATH="${_check_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_CHECK_PAYLOAD='{"message_type":"summary","num_errors":1,"broken_packs":null,"suggest_repair_index":false,"suggest_prune":false}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_failure 1
+    assert_output --partial "Repository check:  FAILED (1 error)"
+
+    # 4. --output json (space form) emits pure compact JSON
+    run --separate-stderr _run_check \
+        MOCK_DATE_UTC="2026-12-13T06:00:00Z" \
+        PATH="${_check_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_CHECK_PAYLOAD='{"message_type":"summary","num_errors":0,"broken_packs":null,"suggest_repair_index":false,"suggest_prune":false}' \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output json
+    assert_success
+    refute_stderr
+    assert_equal "$(jq -r '.num_errors' <<<"${output}")" "0"
+    assert_equal "$(jq -r '.last_checked' <<<"${output}")" "2026-12-13T06:00:00Z"
 }
 
 @test "check-prune: Regression: restic-fleet copy accepts relative leading-hyphen --from-env-file directories" {

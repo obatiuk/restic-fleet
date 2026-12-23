@@ -667,13 +667,15 @@ EOF
     local _staged="${CASE_DIR}/staged-with-stats"
     setup_prefix_layout "${_staged}" "${FLEET_BIN}"
 
-    # Case 1: Explicit mode --with-stats runs internal stats before backup Idle
+    # Case 1: Explicit mode --with-stats runs internal stats before backup Idle (human stdout, no raw JSON)
     run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
         REPO_MQTT_ENABLED="true" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --conf-file "${CASE_CFG}/.conf.backup.srv" \
         --with-stats
     assert_success
+    assert_output --partial "Repository size:   10.00 GiB (10737418240 bytes)"
+    refute_output --partial '"total_size":'
 
     local _bkp_base="homeassistant/device/restic-backup-myhost-srv-primary-infra"
     local _repo_base="homeassistant/device/restic-repo-primary-infra"

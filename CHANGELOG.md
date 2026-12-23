@@ -4,6 +4,7 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Default stats and check output to human-readable summaries and add an output format option for compact JSON
 - Add preloaded command check, keyring lookup, and environment name helpers plus preview home overrides and repeatable
   exclude-file options
 - Refresh starter examples and recipes with dot-free environment names, aligned macOS user paths, split PostgreSQL and

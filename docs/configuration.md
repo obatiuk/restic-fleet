@@ -493,9 +493,11 @@ preserving downstream `Home Assistant` and `Telegraf` topic contracts:
   - `Check State` (`.../check_state`), `Stats State` (`.../stats_state`), and `Prune State` (`.../prune_state`) each
     declare `["Running", "Idle", "Failure", "Skipped"]`.
   - `restic-fleet stats` buffers `restic --no-lock stats --mode raw-data --json` in memory before publishing `.../stats`
-    so slow cloud scans never drop broker connections, and prints the validated compact JSON object to `stdout`.
+    so slow cloud scans never drop broker connections, and prints a human-readable summary to `stdout` by default (or
+    the validated compact JSON object with `--output=json`).
   - `restic-fleet check` buffers `restic check --json`, enriches the `summary` object with `last_checked` (UTC
-    ISO-8601), and publishes `.../state` only when a valid `summary` is present and the exit code is not `11`.
+    ISO-8601), publishes `.../state` only when a valid `summary` is present and the exit code is not `11`, and prints a
+    human-readable summary to `stdout` by default (or compact JSON with `--output=json`).
 
 ## Execution Modes & `sudo` Pitfalls
 
