@@ -109,7 +109,11 @@ _assert_file_eq() {
     run --separate-stderr _run_manage render --unknown-flag
     assert_failure
 
-    run --separate-stderr _run_manage install
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${MOCK_BIN}:${PATH}" \
+        MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" install
     assert_failure
 
     # git-crypt ciphertext config is rejected before sourcing
@@ -3911,4 +3915,72 @@ EOF
         "${BASH}" "${MANAGE_UNITS}" --help
     assert_failure
     assert_stderr --partial "readlink -f"
+}
+
+@test "manage-units: Verify default manifest auto-discovery follows --config > RESTIC_FLEET_CONFIG > XDG_CONFIG_HOME > HOME/.config" {
+    local _empty_home="${CASE_DIR}/empty-home"
+    local _fake_home="${CASE_DIR}/def-home"
+    local _home_cfg="${_fake_home}/.config/restic-fleet"
+    local _xdg_base="${CASE_DIR}/def-xdg"
+    local _xdg_cfg="${_xdg_base}/restic-fleet"
+    local _env_cfg="${CASE_DIR}/def-env"
+    local _cli_cfg="${CASE_DIR}/def-cli"
+    local _out="${CASE_DIR}/def-out"
+    mkdir -p "${_empty_home}" "${_home_cfg}" "${_xdg_cfg}" "${_env_cfg}" "${_cli_cfg}"
+
+    local _label _d
+    for _pair in "home:${_home_cfg}" "xdg:${_xdg_cfg}" "env:${_env_cfg}" "cli:${_cli_cfg}"; do
+        _label="${_pair%%:*}"
+        _d="${_pair#*:}"
+        cat >"${_d}/.conf.restic-fleet" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="${_d}"
+restic-fleet::job::backup --schedule daily --instance "${_label}-primary" --calendar daily
+EOF
+        chmod 0644 "${_d}/.conf.restic-fleet"
+    done
+
+    # 1. No default manifest fails closed with actionable error
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${_empty_home}" PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" render --output-dir "${_out}/none"
+    assert_failure 1
+    assert_stderr --partial ".conf.restic-fleet"
+
+    # 2. HOME/.config/restic-fleet/.conf.restic-fleet auto-discovered
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${_fake_home}" PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" render --output-dir "${_out}/user-cfg"
+    assert_success
+    run cat "${_out}/user-cfg/restic-backup@.service"
+    assert_output --partial "--config-dir ${_home_cfg}"
+
+    # 3. XDG_CONFIG_HOME overrides HOME/.config
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" render --output-dir "${_out}/xdg"
+    assert_success
+    run cat "${_out}/xdg/restic-backup@.service"
+    assert_output --partial "--config-dir ${_xdg_cfg}"
+
+    # 4. RESTIC_FLEET_CONFIG overrides XDG_CONFIG_HOME
+    run --separate-stderr env \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG="${_env_cfg}/.conf.restic-fleet" \
+        PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" render --output-dir "${_out}/env"
+    assert_success
+    run cat "${_out}/env/restic-backup@.service"
+    assert_output --partial "--config-dir ${_env_cfg}"
+
+    # 5. Explicit --config overrides RESTIC_FLEET_CONFIG
+    run --separate-stderr env \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG="${_env_cfg}/.conf.restic-fleet" \
+        PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="${CASE_LOG}" \
+        "${MANAGE_UNITS}" render --config "${_cli_cfg}/.conf.restic-fleet" --output-dir "${_out}/cli"
+    assert_success
+    run cat "${_out}/cli/restic-backup@.service"
+    assert_output --partial "--config-dir ${_cli_cfg}"
 }

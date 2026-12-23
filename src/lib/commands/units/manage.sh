@@ -10,8 +10,8 @@
 #
 # CLI summary:
 #   Subcommands: render, install, uninstall, enable, disable, status, check.
-#   Options:     --config <path> (required), --workdir <dir>, --prefix <dir>,
-#                --destdir <dir> (may be empty), --output-dir <dir> (render),
+#   Options:     --config <path> (optional when default exists), --workdir <dir>,
+#                --prefix <dir>, --destdir <dir> (may be empty), --output-dir <dir> (render),
 #                -h | --help. Both "--opt val" and "--opt=val" forms work.
 #
 # Sourcing and idempotency:
@@ -1064,7 +1064,9 @@ Commands:
   check        Verify required binaries, installed units, and manifest state
 
 Options:
-  --config <path>      Path to .conf.restic-fleet manifest (required)
+  --config <path>      Path to .conf.restic-fleet manifest
+                       (default: RESTIC_FLEET_CONFIG, XDG/HOME/.config/restic-fleet/.conf.restic-fleet,
+                       or /etc/restic-fleet/.conf.restic-fleet)
   --workdir <dir>      Base directory for relative manifest paths (default: cwd)
   --prefix <dir>       Install prefix for restic-fleet binary (default: /usr/local)
   --destdir <dir>      Optional staging root; skips live systemctl/launchctl/restorecon
@@ -1159,7 +1161,14 @@ EOF
         done
 
         if [[ -z "${_CONFIG_PATH}" ]]; then
-            restic-fleet::common::err "--config <path> is required."
+            if [[ -n "${RESTIC_FLEET_CONFIG:-}" ]]; then
+                _CONFIG_PATH="${RESTIC_FLEET_CONFIG}"
+            else
+                _CONFIG_PATH="$(restic-fleet::common::default_manifest_path 2>/dev/null || true)"
+            fi
+        fi
+        if [[ -z "${_CONFIG_PATH}" ]]; then
+            restic-fleet::common::err "--config <path> is required (no default .conf.restic-fleet found)."
             return 1
         fi
         if [[ "${_SUBCMD}" == "render" && -z "${_OUTPUT_DIR}" ]]; then

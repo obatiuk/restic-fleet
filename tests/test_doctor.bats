@@ -77,6 +77,8 @@ _stage_full_prefix() {
     _stage_full_prefix "${_prefix}"
 
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -110,6 +112,8 @@ _stage_full_prefix() {
     rm -f "${_slim_bin}/restic" "${_slim_bin}/jq"
 
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${_slim_bin}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -127,6 +131,8 @@ _stage_full_prefix() {
         "${_prefix}/lib/restic-fleet/commands/units/manage.sh"
 
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -158,6 +164,8 @@ EOF
 
     # 1. Valid manifest and 0600 secret env file succeed without printing secrets
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -170,6 +178,8 @@ EOF
     # 2. World-writable secret env file fails closed without printing secrets
     chmod 0666 "${_cfg_dir}/.env.restic.primary"
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -182,6 +192,8 @@ EOF
 
     # 3. Missing manifest fails cleanly
     run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -265,7 +277,8 @@ EOF
 
     # 1. Zero extensions installed: exit 0, core OK, absent extensions reported as Info
     run --separate-stderr env \
-        -u RESTIC_FLEET_LIB_DIR \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
@@ -434,4 +447,80 @@ EOF
     assert_failure 1
     assert_stderr --partial "missing extension 'notify'"
     refute_stderr --partial "missing extension 'mqtt'"
+}
+
+@test "doctor: Verify default manifest auto-discovery follows --config > RESTIC_FLEET_CONFIG > XDG_CONFIG_HOME > HOME/.config" {
+    local _prefix="${CASE_DIR}/prefix-defaults"
+    local _empty_home="${CASE_DIR}/empty-home"
+    local _fake_home="${CASE_DIR}/def-home"
+    local _home_cfg="${_fake_home}/.config/restic-fleet"
+    local _xdg_base="${CASE_DIR}/def-xdg"
+    local _xdg_cfg="${_xdg_base}/restic-fleet"
+    local _env_cfg="${CASE_DIR}/def-env"
+    local _cli_cfg="${CASE_DIR}/def-cli"
+    _stage_full_prefix "${_prefix}"
+    mkdir -p "${_empty_home}"
+    mkdir -m 0700 -p "${_home_cfg}" "${_xdg_cfg}" "${_env_cfg}" "${_cli_cfg}"
+
+    local _d
+    for _d in "${_home_cfg}" "${_xdg_cfg}" "${_env_cfg}" "${_cli_cfg}"; do
+        cat >"${_d}/.conf.restic-fleet" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="${_d}"
+EOF
+        chmod 0644 "${_d}/.conf.restic-fleet"
+    done
+
+    # 1. No manifest present stays green without checking a manifest
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${_empty_home}" PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    refute_output --partial "OK: config manifest checked"
+
+    # 2. HOME/.config/restic-fleet/.conf.restic-fleet auto-discovered
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${_fake_home}" PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: config manifest checked (${_home_cfg}/.conf.restic-fleet)"
+
+    # 3. XDG_CONFIG_HOME overrides HOME/.config
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: config manifest checked (${_xdg_cfg}/.conf.restic-fleet)"
+
+    # 4. RESTIC_FLEET_CONFIG overrides XDG_CONFIG_HOME and fails closed if missing
+    run --separate-stderr env \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG="${_env_cfg}/.conf.restic-fleet" \
+        PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: config manifest checked (${_env_cfg}/.conf.restic-fleet)"
+
+    run --separate-stderr env \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG="${_env_cfg}/does-not-exist.conf" \
+        PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    # 5. Explicit --config overrides RESTIC_FLEET_CONFIG
+    run --separate-stderr env \
+        HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG="${_env_cfg}/does-not-exist.conf" \
+        PATH="${REQ_BIN}" MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor --config "${_cli_cfg}/.conf.restic-fleet"
+    assert_success
+    assert_output --partial "OK: config manifest checked (${_cli_cfg}/.conf.restic-fleet)"
 }

@@ -47,12 +47,17 @@ Agents load configuration in five deterministic stages:
   `--env-file <target>` and `--from-env-file <source>`.
 - `restic-fleet backup` and `restic-fleet stats` accept either explicit file flags (`--env-file`, plus `--conf-file`
   for `backup` or optional `--backup-conf-name <name>` for `stats`) or `--config-dir <dir> --instance <conf>-<env>` for
-  `systemd` `@.service` template units and `launchd` plists.
+  `systemd` `@.service` template units and `launchd` plists. When `--instance` is used without `--config-dir`,
+  `restic-fleet` falls back to `RESTIC_FLEET_CONFIG_DIR`, `${XDG_CONFIG_HOME}/restic-fleet` (or
+  `${HOME}/.config/restic-fleet` when `XDG_CONFIG_HOME` is unset), then `/etc/restic-fleet`.
 - `restic-fleet doctor [--config <path>]` runs read-only checks on `Bash`, self-contained core runtime, optional
   extension installation status, required and optional tools, and optional manifest/secret permissions without sourcing
-  files or printing values. Absent optional extensions print `Info:` only; `doctor` fails only when required tools are
-  missing or decrypted `.env.*` / `.conf.backup.*` files enable an extension that is not installed (comments and
-  `*.example` files are skipped).
+  files or printing values. When `--config` is omitted, both `doctor` and `units` fall back to `RESTIC_FLEET_CONFIG`,
+  `${XDG_CONFIG_HOME}/restic-fleet/.conf.restic-fleet` (or `${HOME}/.config/restic-fleet/.conf.restic-fleet` when
+  `XDG_CONFIG_HOME` is unset), then `/etc/restic-fleet/.conf.restic-fleet` (`doctor` stays green if none exist, while
+  `units` errors). Absent optional extensions print `Info:` only; `doctor` fails only when required tools are missing
+  or decrypted `.env.*` / `.conf.backup.*` files enable an extension that is not installed (comments and `*.example`
+  files are skipped).
 - **Longest-prefix `--instance` matching**: `src/bin/restic-fleet` (folded config API) lists all `.conf.backup.*` files
   in `<dir>` sorted by descending short-name length (lexicographic tie-breaker) and picks the first `<conf>` where
   `<instance>` starts with `<conf>-` and `<dir>/.env.restic.<rest>` exists on disk. Both `<conf>` and `<env>` may

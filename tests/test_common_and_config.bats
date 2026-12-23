@@ -523,7 +523,10 @@ EOF
     refute_stderr
 
     # Conflicting, missing, and removed alias flags fail closed
-    _run_parse_args backup --instance "srv-primary-infra"
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME \
+        HOME="${BATS_TEST_TMPDIR}/no-default-home" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; shift; _config::parse_args "$@"' _ "${CONFIG_LIB}" backup --instance "srv-primary-infra"
     assert_failure
     _run_parse_args backup --config-dir "${_cfg_dir}"
     assert_failure
@@ -2188,4 +2191,63 @@ EOF
         ' _ "${COMMON_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
+}
+
+@test "common-config: Verify --instance resolves default config directory from env, XDG_CONFIG_HOME, and HOME/.config" {
+    local _base="${BATS_TEST_TMPDIR}/default-cfg-dirs"
+    local _empty_home="${_base}/empty-home"
+    local _fake_home="${_base}/home"
+    local _home_cfg="${_fake_home}/.config/restic-fleet"
+    local _xdg_base="${_base}/xdg"
+    local _xdg_cfg="${_xdg_base}/restic-fleet"
+    local _env_cfg="${_base}/env-cfg"
+    local _cli_cfg="${_base}/cli-cfg"
+    mkdir -p "${_empty_home}" "${_home_cfg}" "${_xdg_cfg}" "${_env_cfg}" "${_cli_cfg}"
+
+    local _d
+    for _d in "${_home_cfg}" "${_xdg_cfg}" "${_env_cfg}" "${_cli_cfg}"; do
+        : >"${_d}/.env.restic.primary"
+        : >"${_d}/.conf.backup.home"
+    done
+
+    # 1. Missing default config dir fails closed
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${_empty_home}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; _config::parse_args backup --instance home-primary' _ "${CONFIG_LIB}"
+    assert_failure 1
+    assert_stderr --partial "--instance requires --config-dir"
+
+    # 2. HOME/.config/restic-fleet used when XDG_CONFIG_HOME and RESTIC_FLEET_CONFIG_DIR are unset
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${_fake_home}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; _config::parse_args backup --instance home-primary; printf "%s\n" "${RESTIC_FLEET_CONFIG_DIR}"' \
+        _ "${CONFIG_LIB}"
+    assert_success
+    assert_output "${_home_cfg}"
+
+    # 3. XDG_CONFIG_HOME/restic-fleet overrides HOME/.config/restic-fleet
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; _config::parse_args stats --instance home-primary; printf "%s\n" "${RESTIC_FLEET_CONFIG_DIR}"' \
+        _ "${CONFIG_LIB}"
+    assert_success
+    assert_output "${_xdg_cfg}"
+
+    # 4. RESTIC_FLEET_CONFIG_DIR overrides XDG_CONFIG_HOME/restic-fleet
+    run --separate-stderr env HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG_DIR="${_env_cfg}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; _config::parse_args backup --instance home-primary; printf "%s\n" "${RESTIC_FLEET_CONFIG_DIR}"' \
+        _ "${CONFIG_LIB}"
+    assert_success
+    assert_output "${_env_cfg}"
+
+    # 5. Explicit --config-dir overrides RESTIC_FLEET_CONFIG_DIR
+    run --separate-stderr env HOME="${_fake_home}" XDG_CONFIG_HOME="${_xdg_base}" \
+        RESTIC_FLEET_CONFIG_DIR="${_env_cfg}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; _config::parse_args backup --config-dir "$2" --instance home-primary; printf "%s\n" "${RESTIC_FLEET_CONFIG_DIR}"' \
+        _ "${CONFIG_LIB}" "${_cli_cfg}"
+    assert_success
+    assert_output "${_cli_cfg}"
 }

@@ -1377,6 +1377,51 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             *) printf 'restic-fleet\n' ;;
         esac
     }
+
+    # Resolve the default restic-fleet config directory when none is passed explicitly.
+    # Checks ${XDG_CONFIG_HOME}/restic-fleet (or ${HOME}/.config/restic-fleet when
+    # XDG_CONFIG_HOME is unset/empty), then /etc/restic-fleet.
+    # Globals:
+    #   XDG_CONFIG_HOME, HOME  User config base directories.
+    # Outputs:
+    #   Writes the first existing config directory path to stdout.
+    # Returns:
+    #   0 if an existing directory was found; 1 otherwise.
+    restic-fleet::common::default_config_dir() {
+        local _user_base="${XDG_CONFIG_HOME:-${HOME:+${HOME}/.config}}"
+        local _candidate=""
+        for _candidate in "${_user_base:+${_user_base}/restic-fleet}" "/etc/restic-fleet"; do
+            if [[ -n "${_candidate}" && -d "${_candidate}" ]]; then
+                printf '%s\n' "${_candidate}"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    # Resolve the default .conf.restic-fleet manifest path when none is passed explicitly.
+    # Checks ${XDG_CONFIG_HOME}/restic-fleet/.conf.restic-fleet (or
+    # ${HOME}/.config/restic-fleet/.conf.restic-fleet when XDG_CONFIG_HOME is unset/empty),
+    # then /etc/restic-fleet/.conf.restic-fleet.
+    # Globals:
+    #   XDG_CONFIG_HOME, HOME  User config base directories.
+    # Outputs:
+    #   Writes the first existing manifest file path to stdout.
+    # Returns:
+    #   0 if an existing manifest file was found; 1 otherwise.
+    restic-fleet::common::default_manifest_path() {
+        local _user_base="${XDG_CONFIG_HOME:-${HOME:+${HOME}/.config}}"
+        local _candidate=""
+        for _candidate in \
+            "${_user_base:+${_user_base}/restic-fleet/.conf.restic-fleet}" \
+            "/etc/restic-fleet/.conf.restic-fleet"; do
+            if [[ -n "${_candidate}" && -f "${_candidate}" ]]; then
+                printf '%s\n' "${_candidate}"
+                return 0
+            fi
+        done
+        return 1
+    }
 fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -2343,6 +2388,7 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
                 ;;
         esac
 
+        local _env_config_dir="${RESTIC_FLEET_CONFIG_DIR:-}"
         _config::reset_state
         _BACKUP_CONFIG_MODE="${_mode}"
 
@@ -2405,7 +2451,15 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
         case "${_mode}" in
             backup | stats)
                 if [[ -n "${_instance}" && -z "${_config_dir}" ]]; then
-                    restic-fleet::common::err "--instance requires --config-dir."
+                    if [[ -n "${_env_config_dir}" ]]; then
+                        _config_dir="${_env_config_dir}"
+                    else
+                        _config_dir="$(restic-fleet::common::default_config_dir 2>/dev/null || true)"
+                    fi
+                fi
+                if [[ -n "${_instance}" && -z "${_config_dir}" ]]; then
+                    restic-fleet::common::err \
+                        "--instance requires --config-dir (no default config directory found)."
                     return 1
                 fi
                 if [[ -n "${_config_dir}" && -z "${_instance}" ]]; then
@@ -3262,7 +3316,8 @@ Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>)
   --conf-file <path>          Path to backup configuration file (.conf.backup.<conf>)
   --config-dir <dir>          Directory holding .env.restic.* and .conf.backup.*
-                              (use with --instance for systemd/launchd unit invocations)
+                              (defaults to RESTIC_FLEET_CONFIG_DIR, XDG/HOME/.config/restic-fleet,
+                              or /etc/restic-fleet when used with --instance)
   --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
   --backup-conf-name <name>   Override backup configuration name derived from --conf-file or --instance
   --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
@@ -4257,7 +4312,8 @@ telemetry payloads.
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>)
   --config-dir <dir>          Directory holding .env.restic.* and .conf.backup.*
-                              (use with --instance for systemd/launchd unit invocations)
+                              (defaults to RESTIC_FLEET_CONFIG_DIR, XDG/HOME/.config/restic-fleet,
+                              or /etc/restic-fleet when used with --instance)
   --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
   --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
                               (omit for repository-only stats)
@@ -4619,7 +4675,9 @@ without network access, sudo, mutations, or printing secret values.
 
 Options:
   --config <path>   Validate manifest readability and secret .env.* permissions
-                    without printing variable values
+                    without printing variable values (defaults to RESTIC_FLEET_CONFIG,
+                    XDG/HOME/.config/restic-fleet/.conf.restic-fleet, or
+                    /etc/restic-fleet/.conf.restic-fleet)
   -h, --help        Show this help message and exit
 EOF
 }
@@ -4895,6 +4953,14 @@ _doctor::cmd() {
                 ;;
         esac
     done
+
+    if [[ -z "${_config_path}" ]]; then
+        if [[ -n "${RESTIC_FLEET_CONFIG:-}" ]]; then
+            _config_path="${RESTIC_FLEET_CONFIG}"
+        else
+            _config_path="$(restic-fleet::common::default_manifest_path 2>/dev/null || true)"
+        fi
+    fi
 
     _platform="$(restic-fleet::common::detect_platform)"
     _bash_bin="${BASH:-}"
