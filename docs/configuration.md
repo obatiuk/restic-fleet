@@ -244,7 +244,15 @@ them without any `source` line. When linting `.conf.backup.*` standalone with `s
      `build_standard_args` to override them, or skip the helpers and assign the four `BACKUP_ARGS_*`
      arrays directly (if you omit `--tag` completely, set `BACKUP_ARGS_COMPARE=(--host "<host>")` explicitly so
      comparisons do not fall back to `--tag <conf>`).
-4. **`restic-fleet::backup::create_stage_dir <name>`**:
+4. **`restic-fleet::backup::replace_tag <backup|compare|forget|stats> <tag>...`**:
+   Joins one or more non-empty tag arguments with commas and replaces the single `--tag` value in
+   `BACKUP_ARGS_BACKUP`, `BACKUP_ARGS_COMPARE`, `BACKUP_ARGS_FORGET`, or `BACKUP_ARGS_STATS` after
+   `build_standard_args` without modifying `build_standard_args` defaults. Stops scanning at `--`, preserves
+   `--tag <val>` versus `--tag=<val>` form, accepts either separate args/array expansions (`"${_tags[@]}"`) or a
+   comma-separated string, allows spaces and commas, and fails closed without modifying the target array if the target
+   is not a mutable indexed array, any tag value is empty, a `--tag` value is missing, or `--tag` does not appear
+   exactly once (useful for version-scoped `compare`/`stats` or appliance/DB `forget`).
+5. **`restic-fleet::backup::create_stage_dir <name>`**:
    Creates and validates a private `0700` staging directory `<base>/restic-fleet-stage/<name>` under the first
    existing, writable, non-world-writable directory in `XDG_RUNTIME_DIR`, `/run`, or `XDG_CACHE_HOME` (default
    `$HOME/.cache`), rejects invalid names, symlinks, non-directories, and paths not owned by the current user, registers

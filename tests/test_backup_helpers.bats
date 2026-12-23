@@ -1110,3 +1110,172 @@ EOF
     assert_failure 1
     assert_stderr --partial "--home"
 }
+
+@test "backup: Verify replace_tag updates a single --tag option across targets and ignores args after --" {
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_BACKUP=(
+            --host myhost
+            --tag "home,fedora,fedora:43"
+            --stdin-from-command -- curl --tag ignored-flag
+        )
+        BACKUP_ARGS_COMPARE=(--host myhost --tag=home,fedora)
+        BACKUP_ARGS_FORGET=(--keep-last 10 --group-by host --host myhost --tag home,fedora)
+        BACKUP_ARGS_STATS=(--host myhost --tag home,fedora)
+
+        restic-fleet::backup::replace_tag backup home fedora "my tag"
+        _cmp_tags=(home fedora "fedora:43")
+        restic-fleet::backup::replace_tag compare "${_cmp_tags[@]}"
+        restic-fleet::backup::replace_tag forget "stream,openwrt,openwrt:24.10"
+        restic-fleet::backup::replace_tag stats home fedora "fedora:43"
+
+        printf "B=[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"
+        printf "C=[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
+        printf "F=[%s]\n" "${BACKUP_ARGS_FORGET[@]}"
+        printf "S=[%s]\n" "${BACKUP_ARGS_STATS[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+B=[--host]
+B=[myhost]
+B=[--tag]
+B=[home,fedora,my tag]
+B=[--stdin-from-command]
+B=[--]
+B=[curl]
+B=[--tag]
+B=[ignored-flag]
+C=[--host]
+C=[myhost]
+C=[--tag=home,fedora,fedora:43]
+F=[--keep-last]
+F=[10]
+F=[--group-by]
+F=[host]
+F=[--host]
+F=[myhost]
+F=[--tag]
+F=[stream,openwrt,openwrt:24.10]
+S=[--host]
+S=[myhost]
+S=[--tag]
+S=[home,fedora,fedora:43]
+EOF
+}
+
+@test "backup: Verify replace_tag fails closed without mutating target array on invalid inputs" {
+    # Wrong arg count (missing tag value)
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::replace_tag compare' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    # Invalid target name
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::backup::replace_tag prune "home,fedora"' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    # Empty tag value (single or within variadic list)
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_COMPARE=(--host myhost --tag home)
+        if restic-fleet::backup::replace_tag compare ""; then
+            exit 99
+        fi
+        if restic-fleet::backup::replace_tag compare home "" fedora; then
+            exit 98
+        fi
+        printf "[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    assert_stderr --partial "ERROR:"
+    assert_output - <<'EOF'
+[--host]
+[myhost]
+[--tag]
+[home]
+EOF
+
+    # Unset array
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        unset -v BACKUP_ARGS_STATS
+        restic-fleet::backup::replace_tag stats "home,fedora"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    # Scalar (non-array) variable
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_STATS="--host myhost --tag home"
+        restic-fleet::backup::replace_tag stats "home,fedora"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    # Empty array / zero --tag options / only --tag after --
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_STATS=()
+        restic-fleet::backup::replace_tag stats "home,fedora"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_COMPARE=(--host myhost -- --tag ignored)
+        if restic-fleet::backup::replace_tag compare "home,fedora"; then
+            exit 99
+        fi
+        printf "[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    assert_stderr --partial "ERROR:"
+    assert_output - <<'EOF'
+[--host]
+[myhost]
+[--]
+[--tag]
+[ignored]
+EOF
+
+    # Multiple --tag options fail without mutating array
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_FORGET=(--host myhost --tag home --tag=fedora)
+        if restic-fleet::backup::replace_tag forget "home,fedora"; then
+            exit 99
+        fi
+        printf "[%s]\n" "${BACKUP_ARGS_FORGET[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    assert_stderr --partial "ERROR:"
+    assert_output - <<'EOF'
+[--host]
+[myhost]
+[--tag]
+[home]
+[--tag=fedora]
+EOF
+
+    # Dangling --tag with no value fails without mutating array
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        BACKUP_ARGS_BACKUP=(--host myhost --tag)
+        if restic-fleet::backup::replace_tag backup "home,fedora"; then
+            exit 99
+        fi
+        printf "[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"
+    ' _ "${BACKUP_HELPERS_LIB}"
+    assert_success
+    assert_stderr --partial "ERROR:"
+    assert_output - <<'EOF'
+[--host]
+[myhost]
+[--tag]
+EOF
+}

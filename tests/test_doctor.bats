@@ -524,3 +524,18 @@ EOF
     assert_success
     assert_output --partial "OK: config manifest checked (${_cli_cfg}/.conf.restic-fleet)"
 }
+
+@test "doctor: Verify doctor output reports restic-fleet version and binary path" {
+    local _prefix="${CASE_DIR}/prefix-ver"
+    _stage_full_prefix "${_prefix}"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: restic-fleet v0.0.1 (${_prefix}/bin/restic-fleet)"
+}

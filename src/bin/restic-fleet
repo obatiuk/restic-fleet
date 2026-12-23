@@ -77,6 +77,7 @@ _cli::resolve_exec_dirs() {
 ###############################################################################
 if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     _RESTIC_FLEET_COMMON_LOADED=1
+    readonly RESTIC_FLEET_VERSION="v0.0.1"
 
     RESTIC_FLEET_PLATFORM="${RESTIC_FLEET_PLATFORM:-}"
     RESTIC_FLEET_LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
@@ -2107,6 +2108,135 @@ if [[ -z "${_RESTIC_FLEET_BACKUP_LOADED:-}" ]]; then
         fi
     }
 
+    # Replace the single --tag value in BACKUP_ARGS_{BACKUP,COMPARE,FORGET,STATS}.
+    # Accepts one or more non-empty tag arguments and joins them with commas.
+    # Scans the target indexed array left to right, stops at "--", preserves
+    # whether the original option used "--tag <val>" or "--tag=<val>", and fails
+    # without modifying the array unless exactly one --tag option is found.
+    # Globals:
+    #   BACKUP_ARGS_BACKUP   Updated when target is "backup".
+    #   BACKUP_ARGS_COMPARE  Updated when target is "compare".
+    #   BACKUP_ARGS_FORGET   Updated when target is "forget".
+    #   BACKUP_ARGS_STATS    Updated when target is "stats".
+    # Arguments:
+    #   $1     Target array selector: backup, compare, forget, or stats.
+    #   $2...  One or more non-empty tag values (spaces and commas allowed).
+    # Returns:
+    #   0 on success; 1 on invalid arguments, non-array target, missing --tag
+    #   value, or tag option count != 1.
+    restic-fleet::backup::replace_tag() {
+        if [[ $# -lt 2 ]]; then
+            restic-fleet::common::err \
+                "Usage: restic-fleet::backup::replace_tag <backup|compare|forget|stats> <tag>..."
+            return 1
+        fi
+
+        local _target="$1"
+        shift
+        local _var_name=""
+        case "${_target}" in
+            backup) _var_name="BACKUP_ARGS_BACKUP" ;;
+            compare) _var_name="BACKUP_ARGS_COMPARE" ;;
+            forget) _var_name="BACKUP_ARGS_FORGET" ;;
+            stats) _var_name="BACKUP_ARGS_STATS" ;;
+            *)
+                restic-fleet::common::err \
+                    "restic-fleet::backup::replace_tag invalid target '${_target}'" \
+                    "(expected backup, compare, forget, or stats)."
+                return 1
+                ;;
+        esac
+
+        local _new_tag=""
+        local _tag_part=""
+        for _tag_part in "$@"; do
+            if [[ -z "${_tag_part}" ]]; then
+                restic-fleet::common::err "restic-fleet::backup::replace_tag tag values must not be empty."
+                return 1
+            fi
+            if [[ -n "${_new_tag}" ]]; then
+                _new_tag+=",${_tag_part}"
+            else
+                _new_tag="${_tag_part}"
+            fi
+        done
+
+        local _decl=""
+        if ! _decl="$(declare -p "${_var_name}" 2>/dev/null)"; then
+            restic-fleet::common::err "restic-fleet::backup::replace_tag target array ${_var_name} is not set."
+            return 1
+        fi
+        case "${_decl}" in
+            "declare -a "* | "declare -ax "*) ;;
+            *)
+                restic-fleet::common::err \
+                    "restic-fleet::backup::replace_tag target ${_var_name} must be a mutable indexed array."
+                return 1
+                ;;
+        esac
+
+        local -a _src=()
+        case "${_var_name}" in
+            BACKUP_ARGS_BACKUP) _src=(${BACKUP_ARGS_BACKUP[@]+"${BACKUP_ARGS_BACKUP[@]}"}) ;;
+            BACKUP_ARGS_COMPARE) _src=(${BACKUP_ARGS_COMPARE[@]+"${BACKUP_ARGS_COMPARE[@]}"}) ;;
+            BACKUP_ARGS_FORGET) _src=(${BACKUP_ARGS_FORGET[@]+"${BACKUP_ARGS_FORGET[@]}"}) ;;
+            BACKUP_ARGS_STATS) _src=(${BACKUP_ARGS_STATS[@]+"${BACKUP_ARGS_STATS[@]}"}) ;;
+        esac
+
+        local -a _replaced=()
+        local _i=0
+        local _after_dd=0
+        local _tag_count=0
+        local _arg=""
+        while ((_i < ${#_src[@]})); do
+            _arg="${_src[_i]}"
+            if ((_after_dd)); then
+                _replaced+=("${_arg}")
+                _i=$((_i + 1))
+                continue
+            fi
+            if [[ "${_arg}" == "--" ]]; then
+                _after_dd=1
+                _replaced+=("${_arg}")
+                _i=$((_i + 1))
+                continue
+            fi
+            if [[ "${_arg}" == "--tag" ]]; then
+                if ((_i + 1 >= ${#_src[@]})); then
+                    restic-fleet::common::err \
+                        "restic-fleet::backup::replace_tag missing value for --tag in ${_var_name}."
+                    return 1
+                fi
+                _tag_count=$((_tag_count + 1))
+                _replaced+=("--tag" "${_new_tag}")
+                _i=$((_i + 2))
+                continue
+            fi
+            if [[ "${_arg}" == --tag=* ]]; then
+                _tag_count=$((_tag_count + 1))
+                _replaced+=("--tag=${_new_tag}")
+                _i=$((_i + 1))
+                continue
+            fi
+            _replaced+=("${_arg}")
+            _i=$((_i + 1))
+        done
+
+        if ((_tag_count != 1)); then
+            restic-fleet::common::err \
+                "restic-fleet::backup::replace_tag expected exactly one --tag in ${_var_name}, found ${_tag_count}."
+            return 1
+        fi
+
+        # shellcheck disable=SC2034
+        case "${_var_name}" in
+            BACKUP_ARGS_BACKUP) BACKUP_ARGS_BACKUP=("${_replaced[@]}") ;;
+            BACKUP_ARGS_COMPARE) BACKUP_ARGS_COMPARE=("${_replaced[@]}") ;;
+            BACKUP_ARGS_FORGET) BACKUP_ARGS_FORGET=("${_replaced[@]}") ;;
+            BACKUP_ARGS_STATS) BACKUP_ARGS_STATS=("${_replaced[@]}") ;;
+        esac
+    }
+
     # Create a private 0700 staging directory and register it for EXIT cleanup.
     # Picks the first existing, writable, non-world-writable base from
     # XDG_RUNTIME_DIR, /run, and XDG_CACHE_HOME (default $HOME/.cache when HOME is
@@ -3276,6 +3406,7 @@ _runner::run_internal_stats() {
 
 # Print top-level CLI usage text to stdout.
 _cli::usage_main() {
+    printf 'restic-fleet %s\n' "${RESTIC_FLEET_VERSION}"
     cat <<'EOF'
 Usage: restic-fleet <command> [options]
 
@@ -3292,7 +3423,8 @@ Commands:
   units    Manage cross-platform systemd and launchd scheduler units
 
 Options:
-  -h, --help  Show this help message and exit
+  -V, --version  Show version information and exit
+  -h, --help     Show this help message and exit
 
 Run 'restic-fleet <command> --help' for command-specific options.
 EOF
@@ -4963,6 +5095,7 @@ _doctor::cmd() {
     fi
 
     _platform="$(restic-fleet::common::detect_platform)"
+    printf 'OK: restic-fleet %s (%s)\n' "${RESTIC_FLEET_VERSION}" "${_RF_SELF_BIN:-restic-fleet}"
     _bash_bin="${BASH:-}"
     if [[ -z "${_bash_bin}" ]]; then
         _bash_bin="$(command -v bash 2>/dev/null || printf 'bash')"
@@ -5115,6 +5248,10 @@ main() {
     local _cmd="$1"
     shift
     case "${_cmd}" in
+        -V | --version)
+            printf 'restic-fleet %s\n' "${RESTIC_FLEET_VERSION}"
+            exit 0
+            ;;
         -h | --help)
             _cli::usage_main
             exit 0
