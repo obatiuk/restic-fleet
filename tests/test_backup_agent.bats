@@ -1913,3 +1913,114 @@ EOF
     run cat "${MOCK_LOG}"
     assert_output --partial "[--no-lock][stats][--mode][raw-data][--json]"
 }
+
+@test "backup-agent: Verify backup --dry-run and -n use --no-lock and skip diff, unlock, hooks, MQTT, notify, and stats" {
+    run --separate-stderr _run_backup --help
+    assert_success
+    assert_output --partial "  -n, --dry-run"
+
+    # Case 1: --dry-run with forget-prune, MQTT, notify, post-verify, and --with-stats
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        REPO_POST_VERIFY_CMD="exit 19" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget-prune \
+        --with-stats \
+        --dry-run
+    assert_success
+    assert_output --partial "Dry-run mode enabled"
+    assert_output --partial "existing snapshots only"
+    assert_output --partial "Skipping --with-stats in dry-run mode"
+    assert_equal "$(mock_mqtt_count)" "0"
+
+    run cat "${MOCK_LOG}"
+    assert_output --partial "[--no-lock][backup][--dry-run]"
+    assert_output --partial "[--no-lock][forget][--prune][--dry-run]"
+    refute_output --partial "[--retry-lock]"
+    refute_output --partial "[backup][--json]"
+    refute_output --partial "RESTIC(snapshots|"
+    refute_output --partial "RESTIC(diff|"
+    refute_output --partial "RESTIC(stats|"
+    refute_output --partial "RESTIC(unlock|"
+    refute_output --partial "TIMEOUT:"
+    refute_output --partial "MOSQUITTO_PUB("
+    refute_output --partial "NOTIFY_SEND:"
+
+    # Case 2: -n shorthand with forget strips --prune
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget \
+        -n
+    assert_success
+    local _forget_line
+    _forget_line="$(grep '^RESTIC(forget|' "${MOCK_LOG}" || true)"
+    run printf '%s\n' "${_forget_line}"
+    assert_output --partial "[--no-lock][forget][--dry-run]"
+    refute_output --partial "[--prune]"
+
+    # Case 3: -n with --prune-mode none skips forget completely
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode none \
+        -n
+    assert_success
+    run cat "${MOCK_LOG}"
+    assert_output --partial "[--no-lock][backup][--dry-run]"
+    refute_output --partial "RESTIC(forget|"
+
+    # Case 4: --dry-run failure propagates exit code without unlock, MQTT, or notifications
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        MOCK_RESTIC_EXIT_BACKUP=1 \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --dry-run
+    assert_failure 1
+    assert_equal "$(mock_mqtt_count)" "0"
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(unlock|"
+    refute_output --partial "TIMEOUT:"
+    refute_output --partial "NOTIFY_SEND:"
+
+    # Case 5: --dry-run exit 3 continues to forget --dry-run and returns 3 without MQTT/notify/unlock
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        MOCK_RESTIC_EXIT_BACKUP=3 \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget \
+        --dry-run
+    assert_failure 3
+    assert_stderr --partial "exit 3"
+    assert_equal "$(mock_mqtt_count)" "0"
+    run cat "${MOCK_LOG}"
+    assert_output --partial "[--no-lock][forget][--dry-run]"
+    refute_output --partial "RESTIC(unlock|"
+    refute_output --partial "NOTIFY_SEND:"
+
+    # Case 6: --dry-run pre-flight failure skips MQTT and notifications
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        MOCK_NM_ONLINE_EXIT=4 \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --dry-run
+    assert_failure 4
+    assert_equal "$(mock_mqtt_count)" "0"
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC("
+    refute_output --partial "NOTIFY_SEND:"
+}

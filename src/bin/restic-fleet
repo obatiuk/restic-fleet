@@ -1134,9 +1134,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # Returns:
     #   0 always.
     restic-fleet::common::notify() {
-        if [[ -n "${_RESTIC_FLEET_NOTIFY_LOADED:-}" ]]; then
-            restic-fleet::notify::send "$@" || true
+        if [[ "${_RF_DRY_RUN:-0}" -eq 1 || -z "${_RESTIC_FLEET_NOTIFY_LOADED:-}" ]]; then
+            return 0
         fi
+        restic-fleet::notify::send "$@" || true
     }
 
     # Return 0 when $1 is an existing directory (following symlinks) that is not
@@ -3260,6 +3261,7 @@ fi
 
 # Reset all internal runner state globals before each command dispatch.
 _runner::reset_state() {
+    _RF_DRY_RUN=0
     _RF_WITH_STATS=0
     _RF_CLI_PRUNE_MODE=""
     _RF_CONFIG_UNIT_MODE=0
@@ -3489,6 +3491,7 @@ Options:
   --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
                               (overrides BACKUP_PRUNE_MODE; default: forget)
   --with-stats                Run repository stats refresh after backup, retention, and verification succeed
+  -n, --dry-run               Preview backup and retention without writing, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -3538,13 +3541,25 @@ _backup::run_locked_step() {
     _lock::disarm_unlock
 }
 
+# Execute a read-only restic dry-run step with --no-lock and without arming unlock.
+_backup::run_dry_step() {
+    local _exit_code=0
+
+    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+        "${RESTIC_CMD[@]}" --no-lock "$@" >/dev/null || _exit_code=$?
+    else
+        "${RESTIC_CMD[@]}" --no-lock "$@" || _exit_code=$?
+    fi
+    return "${_exit_code}"
+}
+
 # Exit callback invoked by lock::on_exit inside the backup locked subshell.
 # shellcheck disable=SC2329
 _backup::on_exit() {
     local _exit_code="${1:-1}"
     local _signal_name="${2:-}"
 
-    if [[ "${_RF_PARTIAL_COMPLETED:-0}" -eq 1 ]]; then
+    if [[ "${_RF_DRY_RUN:-0}" -eq 1 || "${_RF_PARTIAL_COMPLETED:-0}" -eq 1 ]]; then
         return 0
     fi
 
@@ -3566,8 +3581,59 @@ _backup::run() {
     local _snapshots_stdout="" _snapshot_ids_raw=""
     local _stats_stdout="" _snapshot_stats_json="" _merged_stats_json=""
     local _backup_exit=0 _backup_partial=0 _snapshots_exit=0 _diff_exit=0
-    local _stats_exit=0
+    local _forget_exit=0 _stats_exit=0
     local -a _snapshot_ids=() _stats_cmd_args=()
+
+    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
+        restic-fleet::common::info \
+            "Dry-run mode enabled: no repository changes, hooks, notifications, or MQTT messages will be sent."
+        restic-fleet::common::log_verbose "Running restic backup --dry-run for ${_RF_JOB_LABEL}..."
+        _backup::run_dry_step backup --dry-run "${_RF_BACKUP_ARGS[@]}" || _backup_exit=$?
+        if [[ "${_backup_exit}" -eq 3 ]]; then
+            _backup_partial=1
+            restic-fleet::common::warn \
+                "Restic backup dry-run completed with unreadable files (exit 3); continuing follow-up steps."
+        elif [[ "${_backup_exit}" -ne 0 ]]; then
+            _backup::log_step_nonzero "Restic backup dry-run" "${_backup_exit}"
+            return "${_backup_exit}"
+        fi
+
+        case "${BACKUP_PRUNE_MODE}" in
+            none)
+                restic-fleet::common::info "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
+                ;;
+            forget)
+                restic-fleet::common::info \
+                    "Note: forget --dry-run previews against existing snapshots only (no new snapshot was created)."
+                restic-fleet::common::log_verbose "Running retention preview (forget --dry-run)..."
+                _backup::run_dry_step forget --dry-run ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || _forget_exit=$?
+                if [[ "${_forget_exit}" -ne 0 ]]; then
+                    _backup::log_step_nonzero "Restic forget dry-run" "${_forget_exit}"
+                    return "${_forget_exit}"
+                fi
+                ;;
+            forget-prune)
+                restic-fleet::common::info \
+                    "Note: forget --prune --dry-run previews against existing snapshots only (no new snapshot was created)."
+                restic-fleet::common::log_verbose "Running retention preview (forget --prune --dry-run)..."
+                _backup::run_dry_step forget --prune --dry-run \
+                    ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || _forget_exit=$?
+                if [[ "${_forget_exit}" -ne 0 ]]; then
+                    _backup::log_step_nonzero "Restic forget --prune dry-run" "${_forget_exit}"
+                    return "${_forget_exit}"
+                fi
+                ;;
+        esac
+
+        if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
+            restic-fleet::common::info "Skipping --with-stats in dry-run mode."
+        fi
+        if [[ "${_backup_partial}" -eq 1 ]]; then
+            return 3
+        fi
+        restic-fleet::common::log_verbose "Finished backup dry-run for ${_RF_JOB_LABEL}."
+        return 0
+    fi
 
     _RF_LOCK_ACQUIRED=1
     _runner::publish_running_state \
@@ -3742,6 +3808,10 @@ _backup::cmd() {
                 export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
                 shift
                 ;;
+            -n | --dry-run)
+                _RF_DRY_RUN=1
+                shift
+                ;;
             --with-stats)
                 _RF_WITH_STATS=1
                 shift
@@ -3787,7 +3857,10 @@ _backup::cmd() {
     fi
 
     _common::load_optional_libs "${EXT_DIR}" --with-post-verify
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
+        REPO_MQTT_ENABLED="false"
+        REPO_NOTIFY_BACKENDS=""
+    elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
         restic-fleet::mqtt::init || exit 1
         restic-fleet::mqtt::build_backup_discovery || exit 1
     fi
@@ -4419,6 +4492,7 @@ post-upload verification, and optional repository statistics refresh.
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --with-stats                Run repository stats refresh in repository-only mode after prune succeeds
+  -n, --dry-run               Preview prune without modifying the repository, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -4430,6 +4504,10 @@ EOF
 _prune::on_exit() {
     local _exit_code="${1:-1}"
     local _signal_name="${2:-}"
+
+    if [[ "${_RF_DRY_RUN:-0}" -eq 1 ]]; then
+        return 0
+    fi
 
     _runner::report_exit --clear-running \
         "${_RF_JOB_LABEL}" "Repository prune" skip "${_exit_code}" \
@@ -4449,6 +4527,32 @@ _prune::run() {
         "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" prune
         ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
     )
+
+    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
+        restic-fleet::common::info \
+            "Dry-run mode enabled: no repository changes, hooks, notifications, or MQTT messages will be sent."
+        _prune_cmd=(
+            "${RESTIC_CMD[@]}" --no-lock prune --dry-run
+            ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
+        )
+        restic-fleet::common::log_verbose "Running restic prune --dry-run for ${_RF_JOB_LABEL}..."
+        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
+        else
+            "${_prune_cmd[@]}" || _prune_exit=$?
+        fi
+        if [[ "${_prune_exit}" -ne 0 ]]; then
+            if ! _common::is_graceful_stop "${_prune_exit}"; then
+                restic-fleet::common::err "Restic prune dry-run failed (exit ${_prune_exit})."
+            fi
+            return "${_prune_exit}"
+        fi
+        if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
+            restic-fleet::common::info "Skipping --with-stats in dry-run mode."
+        fi
+        restic-fleet::common::log_verbose "Finished prune dry-run for ${_RF_JOB_LABEL}."
+        return 0
+    fi
 
     _RF_LOCK_ACQUIRED=1
     _runner::publish_running_state \
@@ -4511,6 +4615,10 @@ _prune::cmd() {
                 export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
                 shift
                 ;;
+            -n | --dry-run)
+                _RF_DRY_RUN=1
+                shift
+                ;;
             --with-stats)
                 _RF_WITH_STATS=1
                 shift
@@ -4534,7 +4642,10 @@ _prune::cmd() {
     _RF_PRUNE_EXTRA_ARGS=(${REPO_ARGS_PRUNE[@]+"${REPO_ARGS_PRUNE[@]}"})
 
     _common::load_optional_libs "${EXT_DIR}" --with-post-verify
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
+    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
+        REPO_MQTT_ENABLED="false"
+        REPO_NOTIFY_BACKENDS=""
+    elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
         restic-fleet::mqtt::init || exit 1
         restic-fleet::mqtt::build_repo_discovery || exit 1
     fi

@@ -2418,3 +2418,61 @@ EOF
     assert_failure
     assert_stderr --partial "readlink -f"
 }
+
+@test "check-prune: Verify prune --dry-run and -n use --no-lock and skip unlock, hooks, MQTT, notify, and stats" {
+    run --separate-stderr _run_prune --help
+    assert_success
+    assert_output --partial "  -n, --dry-run"
+
+    # Case 1: --dry-run skips retry-lock, unlock, post-verify, --with-stats, MQTT, and notify
+    run --separate-stderr _run_prune \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        REPO_POST_VERIFY_CMD="exit 19" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --with-stats \
+        --dry-run
+    assert_success
+    assert_output --partial "Dry-run mode enabled"
+    assert_output --partial "Skipping --with-stats in dry-run mode"
+    assert_equal "$(mock_mqtt_count)" "0"
+
+    run cat "${MOCK_LOG}"
+    assert_output --partial "[--no-lock][prune][--dry-run]"
+    refute_output --partial "[--retry-lock]"
+    refute_output --partial "RESTIC(stats|"
+    refute_output --partial "RESTIC(unlock|"
+    refute_output --partial "TIMEOUT:"
+    refute_output --partial "MOSQUITTO_PUB("
+    refute_output --partial "NOTIFY_SEND:"
+
+    # Case 2: -n failure propagates exit code without unlock, MQTT, or notifications
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        MOCK_RESTIC_EXIT_PRUNE=5 \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        -n
+    assert_failure 5
+    assert_equal "$(mock_mqtt_count)" "0"
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(unlock|"
+    refute_output --partial "TIMEOUT:"
+    refute_output --partial "NOTIFY_SEND:"
+
+    # Case 3: --dry-run pre-flight failure skips MQTT Skipped state and notifications
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="notify-send" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        MOCK_NM_ONLINE_EXIT=4 \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --dry-run
+    assert_failure 4
+    assert_equal "$(mock_mqtt_count)" "0"
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC("
+    refute_output --partial "NOTIFY_SEND:"
+}

@@ -286,10 +286,19 @@ If you ever want complete manual control, skip those helper calls and assign `BA
 
 ### 4. Run your first backup by hand
 
-Before turning on a timer, run `restic-fleet backup` once in your terminal so you can see the folder preview and
-confirm everything connects cleanly:
+Before turning on a timer, preview the backup and retention rules with `--dry-run` so you can check the folder scope
+and confirm everything connects cleanly without writing data, triggering hooks, sending alerts, or publishing `MQTT`
+updates. Note that `forget --dry-run` only previews against existing snapshots because no new snapshot is created.
+Once the preview looks right, run the live backup:
 
 ```bash
+# Step 1: Preview first without changing the repository, sending alerts, or publishing MQTT.
+restic-fleet backup \
+    --env-file ~/.config/restic-fleet/.env.restic.primary \
+    --conf-file ~/.config/restic-fleet/.conf.backup.home \
+    --dry-run
+
+# Step 2: Run the live backup once the preview looks right.
 restic-fleet backup \
     --env-file ~/.config/restic-fleet/.env.restic.primary \
     --conf-file ~/.config/restic-fleet/.conf.backup.home
@@ -340,11 +349,18 @@ restic-fleet::job::check \
     --randomized-delay 1h
 ```
 
-Now render the native scheduler files with `restic-fleet units`, enable them, and show when they will run next. If you
-would rather inspect the generated files first without touching live services, add `--destdir /tmp/restic-preview` to
-`install`:
+Now render and validate the native scheduler files into a temporary directory first without touching live services,
+then install them, enable them, and show when they will run next:
 
 ```bash
+# Step 1: Preview rendered unit files without changing host services.
+restic-fleet units render \
+    --config ~/.config/restic-fleet/.conf.restic-fleet \
+    --workdir ~/.config/restic-fleet \
+    --prefix "$HOME/.local" \
+    --output-dir /tmp/restic-preview
+
+# Step 2: Install, enable, and check live schedules once the rendered files look right.
 restic-fleet units install \
     --config ~/.config/restic-fleet/.conf.restic-fleet \
     --workdir ~/.config/restic-fleet \
@@ -693,15 +709,15 @@ scheduler:
 You can call any subcommand directly from your terminal for ad-hoc backups, diagnostics, scheduler management, or
 Synology DSM 6 Task Scheduler entries:
 
-| Command               | What It Does                                                       | Primary Flags                                                                              |
-| :-------------------- | :----------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
-| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check     | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats`  |
-| `restic-fleet stats`  | Collects repository size stats and discovers the next timer run    | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`, `--output <human\|json>` |
-| `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`                            |
-| `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`                                                               |
-| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                         |
-| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                          |
-| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`       |
+| Command               | What It Does                                                       | Primary Flags                                                                                                 |
+| :-------------------- | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ |
+| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check     | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats`, `-n`/`--dry-run`   |
+| `restic-fleet stats`  | Collects repository size stats and discovers the next timer run    | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`, `--output <human\|json>`                    |
+| `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`                                               |
+| `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`, `-n`/`--dry-run`                                                                |
+| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                                            |
+| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                                             |
+| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`                          |
 
 To browse snapshots or restore files interactively, source `.env.restic.<env>` and follow Restic's
 [Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide.
