@@ -52,6 +52,7 @@ Read straight through from top to bottom for a first-time setup, or jump directl
 - [Supported Platforms](#supported-platforms)
 - [How It Fits Together](#how-it-fits-together)
 - [Quick Start](#quick-start)
+- [Reviewing Snapshots and Restoring Files with exec](#reviewing-snapshots-and-restoring-files-with-exec)
 - [Growing Your Setup](#growing-your-setup)
 - [Examples](#examples)
 - [Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites)
@@ -441,13 +442,198 @@ matching timer exists, it prints `none` locally when the scheduler extension is 
 
 > **Synology DSM 6 and macOS:** Hosts without `systemctl` skip timer lookup and publish `null` for `next_start`.
 
-You can stop right here if one daily backup covers what you need. Whenever you are ready to protect more hosts, copy
-snapshots offsite, gate cloud uploads on metered internet, or monitor backups in Home Assistant, read on.
+Your daily backup is now running and verified. Before relying on any backup system, it helps to know how to look inside
+your snapshots and pull a file back when something goes wrong. Next, walk through browsing and restoring files with
+`restic-fleet exec`. Once you are comfortable getting data back, you can stop there if one daily backup covers what you
+need, or keep reading to protect more hosts, copy snapshots offsite, and add monitoring.
+
+## Reviewing Snapshots and Restoring Files with exec
+
+A backup only helps if you can find your files and get them back when you need them. Normally, running `restic` by hand
+means remembering where your repository lives, loading the right password without exposing it to other programs, and
+keeping helper functions available for dynamic configs. `restic-fleet exec` handles all of that for you: it loads an
+environment file safely inside the same isolated scope used by scheduled jobs, keeps `MQTT_PASSWORD` unexported, and
+then runs any regular `restic` command you place after `--`.
+
+You can pick the repository in three ways depending on what is easiest to type:
+
+- Pass a short environment name such as `primary` to load `.env.restic.primary` from your default configuration
+  folder.
+- Add `--config-dir /srv/app/restic` before the name when your files live in a different folder, such as on a server.
+- Pass the full file path directly, such as `~/.config/restic-fleet/.env.restic.primary`, from any working directory.
+
+Keep in mind that `restic-fleet exec` hands your command to the shell as your current user, without taking
+`restic-fleet`'s local lock file or wrapping `REPO_RESTIC_CMD`. For read-only commands, add `--no-lock` so you can
+browse your backups even while a scheduled backup job is running in the background. For the technical details on why
+`exec` replaces direct `source`, see [How Config and Env Files Are Sourced](#how-config-and-env-files-are-sourced).
+For every upstream recovery flag, see Restic's
+[Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide.
+
+If you are not sure which `restic` subcommand fits the moment, start here:
+
+| When you want to                                   | Subcommand                        |
+| :------------------------------------------------- | :-------------------------------- |
+| See which backup points exist and when they ran    | `restic snapshots`                |
+| Peek inside a folder in one backup point           | `restic ls`                       |
+| Hunt across history when you forgot the exact date | `restic find`                     |
+| Check what changed between two backup points       | `restic diff`                     |
+| Browse backups like a normal read-only disk folder | `restic mount`                    |
+| Pull out one file or zip up one small folder fast  | `restic dump`                     |
+| Restore a folder or full snapshot into a directory | `restic restore`                  |
+| Preview cleanup rules or clear a stale lock        | `restic forget` / `restic unlock` |
+
+### List and Filter Snapshots
+
+Every restore starts by finding the right snapshot ID, which is the short label `restic` assigns to each saved backup
+point. Start by listing what is in the repository. If several hosts or backup sets share the same repository, filter
+with `--host` and `--tag` so you only see the job you care about, and add `--latest 5` to keep the list short:
+
+```bash
+# List every snapshot using a short environment name from your default config folder.
+restic-fleet exec primary -- restic snapshots --no-lock
+
+# Narrow the list to one host and tag, showing only the five newest snapshots in a compact view.
+restic-fleet exec primary -- restic snapshots --no-lock --host myhost --tag home --latest 5 --compact
+
+# Point at a different config folder, such as a server layout under /srv/app/restic.
+restic-fleet exec --config-dir /srv/app/restic primary -- restic snapshots --no-lock
+
+# Or pass the environment file path directly from anywhere on the machine.
+restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots --no-lock
+```
+
+### Search Files and Compare Snapshots
+
+Once you can see your snapshots, you can look inside them without downloading or extracting everything. Use
+`restic ls` when you already know which folder to inspect, `restic find` when you remember a file name but not when
+you deleted or moved it, and `restic diff` when you want to see which files were added, changed, or removed between
+two runs.
+
+The keyword `latest` always means the newest matching snapshot. If more than one backup job writes to the same
+repository, pair `latest` with `--host` and `--tag` so `restic` picks the newest snapshot from the job you meant, not
+just whichever host backed up most recently:
+
+```bash
+# List top-level entries in the newest snapshot with file sizes and permissions.
+restic-fleet exec primary -- restic ls --no-lock --long latest
+
+# Filter "latest" to one host and tag before listing a specific folder inside it.
+restic-fleet exec primary -- restic ls --no-lock --host myhost --tag home latest /home/alice/Documents
+
+# Search every snapshot in history for files ending in .pdf.
+restic-fleet exec primary -- restic find --no-lock --long "*.pdf"
+
+# Limit a search to one snapshot ID once you know which backup point to check.
+restic-fleet exec primary -- restic find --no-lock --snapshot abc12345 "notes.md"
+
+# Compare two snapshots, including permission and timestamp changes.
+restic-fleet exec primary -- restic diff --no-lock --metadata abc12345 def67890
+```
+
+### Browse a Repository Read-Only with Mount
+
+When you are not sure which version of a file you want, browsing in a regular file manager or with normal `ls` and
+`cp` commands is often the calmest option. `restic mount` exposes your snapshots as a read-only folder organized by
+date, host, tag, and snapshot ID. Nothing inside the mount point can be modified or deleted by accident.
+
+`restic mount` requires `FUSE` support on `Linux` or `macOS` and stays active in your terminal while you browse. Leave
+that terminal open, explore or copy files from your file manager or a second terminal, and then press `Ctrl+C` or run
+the matching unmount command below when you are done:
+
+```bash
+# Create an empty folder to serve as the temporary mount point.
+mkdir -p /tmp/restic-mount
+
+# Mount every snapshot read-only; this command stays running until you stop it.
+restic-fleet exec primary -- restic mount --no-lock /tmp/restic-mount
+
+# When finished, unmount from a second terminal on Linux.
+fusermount -u /tmp/restic-mount
+
+# Or unmount from a second terminal on macOS.
+umount /tmp/restic-mount
+```
+
+### Extract a Single File or Folder with Dump
+
+If you only need one file or a small folder, `restic dump` is faster and simpler than setting up `FUSE` or running a
+full restore. It writes a single file straight to `stdout`, or packages a folder as a `tar` or `zip` archive, so
+redirecting `>` saves the recovered content directly to whatever local path you choose. Adding a colon between the
+snapshot ID and the folder path keeps the archive root clean at that folder instead of recreating every parent folder:
+
+```bash
+# Save one file from the newest snapshot directly to /tmp/notes.md.
+restic-fleet exec primary -- restic dump --no-lock latest /home/alice/Documents/notes.md > /tmp/notes.md
+
+# Export one folder as a zip archive rooted directly inside Documents.
+restic-fleet exec primary -- restic dump --no-lock --archive zip latest:/home/alice/Documents > /tmp/documents.zip
+```
+
+### Preview and Restore Files
+
+When you need to bring back a whole directory tree, a filtered set of files, or an entire snapshot with original
+permissions and timestamps preserved, use `restic restore`. Restoring into a temporary scratch folder such as
+`/tmp/restore-test` lets you inspect the recovered files side by side with your live files before deciding what to
+replace.
+
+> [!WARNING]
+> Live `restic restore` writes files immediately and overwrites matching files at the target path by default. Always
+> preview with `--dry-run` first and restore into a scratch folder such as `/tmp/restore-test` before moving recovered
+> files back into place.
+
+```bash
+# Preview what would be extracted into /tmp/restore-test without writing any files.
+restic-fleet exec primary -- restic restore latest --target /tmp/restore-test --dry-run
+
+# Restore the full newest snapshot into a scratch folder and verify the extracted file data.
+restic-fleet exec primary -- restic restore latest --target /tmp/restore-test --verify
+
+# Restore only .conf files from one specific snapshot ID.
+restic-fleet exec primary -- restic restore abc12345 --target /tmp/restore-test --include "*.conf"
+
+# Restore one subfolder directly using snapshotID:subfolder syntax.
+restic-fleet exec primary -- restic restore abc12345:/home/alice/Documents --target /tmp/restore-test
+```
+
+### Preview Retention and Check Repository Health
+
+For day-to-day checks and cleanup, stick with the managed `restic-fleet stats`, `restic-fleet check`, and
+`restic-fleet prune` commands so locking, notifications, and `MQTT` reporting behave normally. Reach for
+`restic-fleet exec` when you want to test an ad-hoc cleanup rule safely, inspect raw `restic` output, confirm which
+repository URL an environment file resolves to, or clear a stale lock left behind after a crashed run.
+
+When you only want to check the configured repository address, use `printenv RESTIC_REPOSITORY` rather than plain
+`env`, so passwords and API tokens are never printed to your terminal. For background on retention rules and lock
+maintenance, see Restic's [Removing backup snapshots](https://restic.readthedocs.io/en/stable/060_forget.html) and
+[Working with repositories](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) guides.
+
+> [!WARNING]
+> Always run `restic forget` with `--dry-run` first so you can review every snapshot marked for removal before
+> running it for real. Never run `restic unlock` when another host might still be backing up or pruning, because it
+> has no `--dry-run` flag; an `exit 11` lock error usually means another host is still active.
+
+```bash
+# Test a retention rule without removing any snapshots.
+restic-fleet exec primary -- restic forget --dry-run --group-by host --host myhost --tag home --keep-last 10
+
+# Inspect raw repository statistics without taking a lock.
+restic-fleet exec primary -- restic stats --no-lock
+
+# Print only the resolved repository URL without revealing passwords or tokens.
+restic-fleet exec primary -- printenv RESTIC_REPOSITORY
+
+# Remove stale locks only after confirming no other host is running a backup or prune.
+restic-fleet exec primary -- restic unlock
+```
+
+With daily backups running and a tested way to inspect and recover files, you already have a complete setup for one
+machine. When you are ready to protect more hosts, keep a second offsite copy, pause cloud uploads on metered
+internet, or monitor backups in Home Assistant, continue to [Growing Your Setup](#growing-your-setup).
 
 ## Growing Your Setup
 
-Every feature below is optional and builds directly on the same files you just created. Turn on only the pieces that
-make sense for your network.
+Every feature below is optional and builds on the same files from [Quick Start](#quick-start). Turn on only the
+pieces that make sense for your network.
 
 ### Add a Second Destination or Copy Between Repositories
 
@@ -770,8 +956,9 @@ restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots
 For `.env.*` files that rely on `restic-fleet::*` helpers or top-level `local`, start with
 `# shellcheck shell=bash disable=SC2034,SC2168` and add a `declare -F` guard like
 [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring). See
-[How Config and Env Files Are Sourced](#how-config-and-env-files-are-sourced) for why direct `source` fails and how
-function-scoped loading cleans up top-level `local` variables automatically.
+[How Config and Env Files Are Sourced](#how-config-and-env-files-are-sourced) for why direct `source` fails and
+[Reviewing Snapshots and Restoring Files with exec](#reviewing-snapshots-and-restoring-files-with-exec) above for
+snapshot listing, mounting, extraction, and recovery examples.
 
 ### Exit Codes
 
@@ -920,6 +1107,10 @@ if ! declare -F restic-fleet::common::secret_tool_lookup >/dev/null 2>&1; then
     return 1
 fi
 ```
+
+For everyday examples of listing snapshots, mounting a repository read-only, and restoring files with
+`restic-fleet exec`, see
+[Reviewing Snapshots and Restoring Files with exec](#reviewing-snapshots-and-restoring-files-with-exec).
 
 ## Reference Guides
 
