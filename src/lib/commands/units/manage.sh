@@ -12,7 +12,8 @@
 #   Subcommands: render, install, uninstall, enable, disable, status, check.
 #   Options:     --config <path> (optional when default exists), --workdir <dir>,
 #                --prefix <dir>, --destdir <dir> (may be empty), --output-dir <dir> (render),
-#                -h | --help. Both "--opt val" and "--opt=val" forms work.
+#                --output <human|json>, -q | --quiet, -v | --verbose, -h | --help.
+#                Both "--opt val" and "--opt=val" forms work.
 #
 # Sourcing and idempotency:
 #   Executable (0755) that can also be sourced safely by `restic-fleet units`,
@@ -83,6 +84,7 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
     _BIN_DIR="${_BIN_DIR:-/usr/local/bin}"
     _DESTDIR="${_DESTDIR:-}"
     _OUTPUT_DIR="${_OUTPUT_DIR:-}"
+    _OUTPUT_MODE="${_OUTPUT_MODE:-human}"
     _BACKEND_MODULE="${_BACKEND_MODULE:-}"
     _TARGET_UNIT_DIR="${_TARGET_UNIT_DIR:-}"
     _EFFECTIVE_MANIFEST="${_EFFECTIVE_MANIFEST:-}"
@@ -1071,8 +1073,73 @@ Options:
   --prefix <dir>       Install prefix for restic-fleet binary (default: /usr/local)
   --destdir <dir>      Optional staging root; skips live systemctl/launchctl/restorecon
   --output-dir <dir>   Target directory for the render subcommand
+  --output <mode>      Output format: human (default) or json
+  -q, --quiet          Suppress informational output and human summaries (keep errors and JSON)
+  -v, --verbose        Print timestamped progress lines to stderr
   -h, --help           Show this help message
 EOF
+    }
+
+    # Validate --output mode ('human' or 'json') and assign _OUTPUT_MODE.
+    _units::parse_output_mode() {
+        local _arg_count="$1"
+        local _value="${2:-}"
+        if [[ "${_arg_count}" -lt 2 ]]; then
+            restic-fleet::common::err "--output requires a value (human or json)."
+            return 1
+        fi
+        case "${_value}" in
+            human | json) _OUTPUT_MODE="${_value}" ;;
+            *)
+                restic-fleet::common::err "Invalid --output mode (expected human or json): ${_value}"
+                return 1
+                ;;
+        esac
+    }
+
+    # Encode $1 as a JSON string literal using POSIX awk (zero jq dependency).
+    _units::json_escape() {
+        _RAW_JSON="${1:-}" LC_ALL=C awk 'BEGIN {
+            for (i = 1; i < 32; i++) {
+                ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+            }
+            ctrl["\b"] = "\\b"
+            ctrl["\f"] = "\\f"
+            ctrl["\n"] = "\\n"
+            ctrl["\r"] = "\\r"
+            ctrl["\t"] = "\\t"
+            s = ENVIRON["_RAW_JSON"]
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\"") out = out "\\\""
+                else if (c in ctrl) out = out ctrl[c]
+                else out = out c
+            }
+            printf "\"%s\"", out
+        }'
+    }
+
+    # Emit a JSON string array from positional arguments.
+    _units::json_array() {
+        local _out="[" _sep="" _item _esc
+        for _item in "$@"; do
+            _esc="$(_units::json_escape "${_item}")"
+            _out="${_out}${_sep}${_esc}"
+            _sep=","
+        done
+        printf '%s]' "${_out}"
+    }
+
+    # Run a backend live command, suppressing stdout in quiet or JSON mode.
+    _units::run_live_cmd() {
+        if [[ "${_OUTPUT_MODE}" == "json" || "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+            "$@" >/dev/null
+        else
+            "$@"
+        fi
     }
 
     # Parse CLI flags, set up temporary scratch space, load and validate the
@@ -1097,6 +1164,35 @@ EOF
     # Parse and normalize subcommand and option flags (--opt val or --opt=val),
     # validate required arguments, resolve _WORKDIR, and derive _BIN_DIR from _PREFIX.
     _units::parse_cli() {
+        _OUTPUT_MODE="human"
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --output=*)
+                    set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                    ;;
+            esac
+            case "$1" in
+                -q | --quiet)
+                    RESTIC_FLEET_QUIET=1
+                    RESTIC_FLEET_VERBOSE=0
+                    export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                    shift
+                    ;;
+                -v | --verbose)
+                    RESTIC_FLEET_VERBOSE=1
+                    RESTIC_FLEET_QUIET=0
+                    export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                    shift
+                    ;;
+                --output)
+                    _units::parse_output_mode "$#" "${2:-}" || return 1
+                    shift 2
+                    ;;
+                *) break ;;
+            esac
+        done
+
         if [[ $# -eq 0 ]]; then
             restic-fleet::common::err "Missing subcommand. Run with --help for usage."
             return 1
@@ -1121,7 +1217,7 @@ EOF
             # Split --opt=val into two positional tokens so one case branch handles
             # both "--opt val" and "--opt=val".
             case "$1" in
-                --config=* | --workdir=* | --prefix=* | --destdir=* | --output-dir=*)
+                --config=* | --workdir=* | --prefix=* | --destdir=* | --output-dir=* | --output=*)
                     set -- "${1%%=*}" "${1#*=}" "${@:2}"
                     ;;
             esac
@@ -1129,6 +1225,22 @@ EOF
                 -h | --help)
                     _units::usage
                     exit 0
+                    ;;
+                -q | --quiet)
+                    RESTIC_FLEET_QUIET=1
+                    RESTIC_FLEET_VERBOSE=0
+                    export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                    shift
+                    ;;
+                -v | --verbose)
+                    RESTIC_FLEET_VERBOSE=1
+                    RESTIC_FLEET_QUIET=0
+                    export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                    shift
+                    ;;
+                --output)
+                    _units::parse_output_mode "$#" "${2:-}" || return 1
+                    shift 2
                     ;;
                 --config)
                     restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" "a non-empty file path" || return 1
@@ -1272,6 +1384,7 @@ EOF
     # (mode 0644) into _OUTPUT_DIR without writing a manifest or touching host state.
     _units::cmd_render() {
         local _stage="${_TMP_WORK}/stage"
+        restic-fleet::common::log_verbose --scope units "Rendering units (${SCHED_BACKEND})..."
         _units::render_all_to_stage "${_stage}" || return 1
         _units::backend_call validate_staged "${_stage}" || return 1
 
@@ -1281,7 +1394,20 @@ EOF
             _dst="${_OUTPUT_DIR%/}/${_rel}"
             mkdir -p "$(dirname "${_dst}")"
             install -m 0644 "${_stage}/${_rel}" "${_dst}"
+            restic-fleet::common::log_verbose --scope units "Rendered ${_dst}"
         done
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            printf '{"command":"render","ok":true,"backend":%s,"unit_dir":%s,"output_dir":%s,"rendered":%d,"files":%s}\n' \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_OUTPUT_DIR}")" \
+                "${#_RENDERED_FILES[@]}" \
+                "$(_units::json_array ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"})"
+        else
+            restic-fleet::common::info \
+                "OK: rendered ${#_RENDERED_FILES[@]} unit(s) to ${_OUTPUT_DIR} (${SCHED_BACKEND})."
+        fi
     }
 
     # Render, validate, and diff-install changed units (mode 0644), prune orphaned
@@ -1289,6 +1415,7 @@ EOF
     # update _EFFECTIVE_MANIFEST when changed, and run post_install_live if modified.
     _units::cmd_install() {
         local _stage="${_TMP_WORK}/stage"
+        restic-fleet::common::log_verbose --scope units "Rendering and validating units (${SCHED_BACKEND})..."
         _units::render_all_to_stage "${_stage}" || return 1
         _units::backend_call validate_staged "${_stage}" || return 1
 
@@ -1296,7 +1423,12 @@ EOF
 
         local -A _new_set=()
         local -a _installed_paths=()
+        local -a _installed_rels=()
+        local -a _removed_rels=()
         local _changed=0
+        local _unchanged=0
+        local _manifest_updated="false"
+        local _reloaded="false"
         local _rel _src _dst
 
         for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
@@ -1307,7 +1439,12 @@ EOF
                 mkdir -p "$(dirname "${_dst}")"
                 install -m 0644 "${_src}" "${_dst}"
                 _installed_paths+=("${_dst}")
+                _installed_rels+=("${_rel}")
                 _changed=1
+                restic-fleet::common::log_verbose --scope units "Installed ${_rel}"
+            else
+                _unchanged=$((_unchanged + 1))
+                restic-fleet::common::log_verbose --scope units "Unchanged ${_rel}"
             fi
         done
 
@@ -1324,10 +1461,12 @@ EOF
             for _old_rel in ${_old_rels[@]+"${_old_rels[@]}"}; do
                 if [[ -z "${_new_set[${_old_rel}]:-}" ]]; then
                     if [[ -z "${_DESTDIR}" ]]; then
-                        _units::backend_call disable_orphan_live "${_old_rel}"
+                        _units::run_live_cmd _units::backend_call disable_orphan_live "${_old_rel}"
                     fi
                     _units::remove_unit_rel "${_old_rel}" || return 1
+                    _removed_rels+=("${_old_rel}")
                     _changed=1
+                    restic-fleet::common::log_verbose --scope units "Removed orphan ${_old_rel}"
                 fi
             done
         fi
@@ -1338,10 +1477,52 @@ EOF
         mkdir -p "$(dirname "${_EFFECTIVE_MANIFEST}")"
         if [[ ! -f "${_EFFECTIVE_MANIFEST}" ]] || ! cmp -s "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"; then
             install -m 0644 "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"
+            _manifest_updated="true"
+            restic-fleet::common::log_verbose --scope units "Updated manifest ${_EFFECTIVE_MANIFEST}"
         fi
 
         if [[ -z "${_DESTDIR}" && "${_changed}" -eq 1 ]]; then
-            _units::backend_call post_install_live ${_installed_paths[@]+"${_installed_paths[@]}"}
+            restic-fleet::common::log_verbose --scope units "Reloading scheduler daemon..."
+            _units::run_live_cmd \
+                _units::backend_call post_install_live ${_installed_paths[@]+"${_installed_paths[@]}"} || return $?
+            _reloaded="true"
+        elif [[ -n "${_DESTDIR}" ]]; then
+            restic-fleet::common::log_verbose --scope units \
+                "Skipping live reload because --destdir is set (${_DESTDIR})."
+        else
+            restic-fleet::common::log_verbose --scope units "Skipping scheduler reload (no unit changes)."
+        fi
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            local _changed_bool="false"
+            if [[ "${_changed}" -eq 1 ]]; then
+                _changed_bool="true"
+            fi
+            printf '{"command":"install","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
+                "$(_units::json_escape "${_DESTDIR}")"
+            printf ',"changed":%s,"installed":%d,"removed":%d,"unchanged":%d' \
+                "${_changed_bool}" "${#_installed_rels[@]}" "${#_removed_rels[@]}" "${_unchanged}"
+            printf ',"manifest_updated":%s,"reloaded":%s,"installed_files":%s,"removed_files":%s}\n' \
+                "${_manifest_updated}" "${_reloaded}" \
+                "$(_units::json_array ${_installed_rels[@]+"${_installed_rels[@]}"})" \
+                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
+        else
+            local _staged_note=""
+            if [[ -n "${_DESTDIR}" ]]; then
+                _staged_note=" [staged: ${_DESTDIR}]"
+            fi
+            if [[ "${_changed}" -eq 0 ]]; then
+                restic-fleet::common::info \
+                    "OK: up to date (0 installed, 0 removed, ${_unchanged} unchanged)" \
+                    "in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+            else
+                restic-fleet::common::info \
+                    "OK: installed ${#_installed_rels[@]}, removed ${#_removed_rels[@]}, unchanged ${_unchanged}" \
+                    "unit(s) in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+            fi
         fi
     }
 
@@ -1349,11 +1530,63 @@ EOF
     # scheduler calls when _DESTDIR is non-empty.
     _units::run_live_action() {
         local _action="$1"
+        local _jobs="${#_JOB_TYPE[@]}"
         if [[ -n "${_DESTDIR}" ]]; then
-            restic-fleet::common::info "Skipping live ${_action} because --destdir is set (${_DESTDIR})."
+            if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+                printf '{"command":%s,"ok":true,"backend":%s,"unit_dir":%s,"destdir":%s' \
+                    "$(_units::json_escape "${_action}")" \
+                    "$(_units::json_escape "${SCHED_BACKEND}")" \
+                    "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                    "$(_units::json_escape "${_DESTDIR}")"
+                if [[ "${_action}" == "status" ]]; then
+                    printf ',"skipped":true,"reason":"destdir","jobs":%d,"output":""}\n' "${_jobs}"
+                else
+                    printf ',"skipped":true,"reason":"destdir","jobs":%d}\n' "${_jobs}"
+                fi
+            else
+                restic-fleet::common::info "Skipping live ${_action} because --destdir is set (${_DESTDIR})."
+            fi
             return 0
         fi
-        _units::backend_call "${_action}_live"
+
+        if [[ "${_action}" == "status" ]]; then
+            restic-fleet::common::log_verbose --scope units \
+                "Querying status for ${_jobs} job(s) (${SCHED_BACKEND})..."
+            if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+                local _status_out="" _status_rc=0 _status_ok="true"
+                _status_out="$(_units::backend_call status_live)" || _status_rc=$?
+                if [[ "${_status_rc}" -ne 0 ]]; then
+                    _status_ok="false"
+                fi
+                printf '{"command":"status","ok":%s,"backend":%s,"unit_dir":%s' \
+                    "${_status_ok}" \
+                    "$(_units::json_escape "${SCHED_BACKEND}")" \
+                    "$(_units::json_escape "${_TARGET_UNIT_DIR}")"
+                printf ',"skipped":false,"jobs":%d,"exit_code":%d,"output":%s}\n' \
+                    "${_jobs}" "${_status_rc}" "$(_units::json_escape "${_status_out}")"
+                return "${_status_rc}"
+            fi
+            _units::run_live_cmd _units::backend_call status_live
+            return $?
+        fi
+
+        local _verb="enabled" _gerund="Enabling"
+        if [[ "${_action}" == "disable" ]]; then
+            _verb="disabled"
+            _gerund="Disabling"
+        fi
+        restic-fleet::common::log_verbose --scope units \
+            "${_gerund} ${_jobs} job(s) (${SCHED_BACKEND})..."
+        _units::run_live_cmd _units::backend_call "${_action}_live" || return $?
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            printf '{"command":%s,"ok":true,"backend":%s,"unit_dir":%s,"skipped":false,"jobs":%d}\n' \
+                "$(_units::json_escape "${_action}")" \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "${_jobs}"
+        else
+            restic-fleet::common::info "OK: ${_verb} ${_jobs} job(s) (${SCHED_BACKEND})."
+        fi
     }
 
     # Stop, disable, and delete all managed units (combining _EFFECTIVE_MANIFEST
@@ -1361,7 +1594,10 @@ EOF
     # when _DESTDIR is non-empty.
     _units::cmd_uninstall() {
         local -a _to_remove=()
+        local -a _removed_rels=()
         local -A _seen_rm=()
+        local _manifest_removed="false"
+        local _reloaded="false"
 
         if [[ -f "${_EFFECTIVE_MANIFEST}" && -r "${_EFFECTIVE_MANIFEST}" ]]; then
             local _line
@@ -1391,18 +1627,52 @@ EOF
         fi
 
         if [[ -z "${_DESTDIR}" ]]; then
-            _units::backend_call uninstall_live ${_to_remove[@]+"${_to_remove[@]}"}
+            restic-fleet::common::log_verbose --scope units \
+                "Disabling managed units (${SCHED_BACKEND})..."
+            _units::run_live_cmd _units::backend_call uninstall_live ${_to_remove[@]+"${_to_remove[@]}"}
+        else
+            restic-fleet::common::log_verbose --scope units \
+                "Skipping live uninstall because --destdir is set (${_DESTDIR})."
         fi
 
-        local _r
+        local _r _path
         for _r in ${_to_remove[@]+"${_to_remove[@]}"}; do
-            _units::remove_unit_rel "${_r}"
+            _path="${_TARGET_UNIT_DIR%/}/${_r}"
+            if [[ -e "${_path}" || -L "${_path}" ]]; then
+                _removed_rels+=("${_r}")
+                restic-fleet::common::log_verbose --scope units "Removed ${_r}"
+            fi
+            _units::remove_unit_rel "${_r}" || return 1
         done
 
+        if [[ -e "${_EFFECTIVE_MANIFEST}" || -L "${_EFFECTIVE_MANIFEST}" ]]; then
+            _manifest_removed="true"
+            restic-fleet::common::log_verbose --scope units "Removed manifest ${_EFFECTIVE_MANIFEST}"
+        fi
         rm -f -- "${_EFFECTIVE_MANIFEST}"
 
         if [[ -z "${_DESTDIR}" ]]; then
-            _units::backend_call post_uninstall_live
+            restic-fleet::common::log_verbose --scope units "Reloading scheduler daemon..."
+            _units::run_live_cmd _units::backend_call post_uninstall_live || return $?
+            _reloaded="true"
+        fi
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            printf '{"command":"uninstall","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
+                "$(_units::json_escape "${_DESTDIR}")"
+            printf ',"removed":%d,"manifest_removed":%s,"reloaded":%s,"removed_files":%s}\n' \
+                "${#_removed_rels[@]}" "${_manifest_removed}" "${_reloaded}" \
+                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
+        else
+            local _staged_note=""
+            if [[ -n "${_DESTDIR}" ]]; then
+                _staged_note=" [staged: ${_DESTDIR}]"
+            fi
+            restic-fleet::common::info \
+                "OK: removed ${#_removed_rels[@]} unit(s) from ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
         fi
     }
 
@@ -1411,8 +1681,12 @@ EOF
     # reporting all discrepancies before returning 1.
     _units::cmd_check() {
         local _failures=0
+        local -a _check_errors=()
+        local _msg=""
         local _check_bin_dir
         _check_bin_dir="$(_units_dsl::prepend_destdir "${_BIN_DIR}")"
+
+        restic-fleet::common::log_verbose --scope units "Checking binaries and units (${SCHED_BACKEND})..."
 
         local _need_fleet=0
         local _i _type
@@ -1427,7 +1701,9 @@ EOF
         done
 
         if [[ "${_need_fleet}" -eq 1 && ! -x "${_check_bin_dir}/restic-fleet" ]]; then
-            restic-fleet::common::err "Required agent binary missing or not executable: ${_check_bin_dir}/restic-fleet"
+            _msg="Required agent binary missing or not executable: ${_check_bin_dir}/restic-fleet"
+            restic-fleet::common::err "${_msg}"
+            _check_errors+=("${_msg}")
             _failures=$((_failures + 1))
         fi
 
@@ -1444,16 +1720,22 @@ EOF
             _expected_set["${_rel}"]=1
             _dst="${_TARGET_UNIT_DIR%/}/${_rel}"
             if [[ ! -f "${_dst}" ]]; then
-                restic-fleet::common::err "Missing installed unit: ${_dst}"
+                _msg="Missing installed unit: ${_dst}"
+                restic-fleet::common::err "${_msg}"
+                _check_errors+=("${_msg}")
                 _failures=$((_failures + 1))
             elif ! cmp -s "${_stage}/${_rel}" "${_dst}"; then
-                restic-fleet::common::err "Installed unit drifted from configuration: ${_dst}"
+                _msg="Installed unit drifted from configuration: ${_dst}"
+                restic-fleet::common::err "${_msg}"
+                _check_errors+=("${_msg}")
                 _failures=$((_failures + 1))
             fi
         done
 
         if [[ ! -f "${_EFFECTIVE_MANIFEST}" || ! -r "${_EFFECTIVE_MANIFEST}" ]]; then
-            restic-fleet::common::err "Missing manifest file: ${_EFFECTIVE_MANIFEST}"
+            _msg="Missing manifest file: ${_EFFECTIVE_MANIFEST}"
+            restic-fleet::common::err "${_msg}"
+            _check_errors+=("${_msg}")
             _failures=$((_failures + 1))
         else
             local -A _actual_set=()
@@ -1463,22 +1745,46 @@ EOF
                 [[ -n "${_line}" ]] || continue
                 _actual_set["${_line}"]=1
                 if [[ -z "${_expected_set[${_line}]:-}" ]]; then
-                    restic-fleet::common::err "Orphaned unit listed in manifest: ${_line}"
+                    _msg="Orphaned unit listed in manifest: ${_line}"
+                    restic-fleet::common::err "${_msg}"
+                    _check_errors+=("${_msg}")
                     _failures=$((_failures + 1))
                 fi
             done <"${_EFFECTIVE_MANIFEST}"
 
             for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
                 if [[ -z "${_actual_set[${_rel}]:-}" ]]; then
-                    restic-fleet::common::err "Expected unit missing from manifest: ${_rel}"
+                    _msg="Expected unit missing from manifest: ${_rel}"
+                    restic-fleet::common::err "${_msg}"
+                    _check_errors+=("${_msg}")
                     _failures=$((_failures + 1))
                 fi
             done
 
             if ! cmp -s "${_expected_manifest}" "${_EFFECTIVE_MANIFEST}"; then
-                restic-fleet::common::err "Manifest file differs from expected unit set: ${_EFFECTIVE_MANIFEST}"
+                _msg="Manifest file differs from expected unit set: ${_EFFECTIVE_MANIFEST}"
+                restic-fleet::common::err "${_msg}"
+                _check_errors+=("${_msg}")
                 _failures=$((_failures + 1))
             fi
+        fi
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            local _ok="true"
+            if [[ "${_failures}" -ne 0 ]]; then
+                _ok="false"
+            fi
+            printf '{"command":"check","ok":%s,"backend":%s,"unit_dir":%s,"manifest":%s,"unit_count":%d,"errors":%s}\n' \
+                "${_ok}" \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
+                "${#_RENDERED_FILES[@]}" \
+                "$(_units::json_array ${_check_errors[@]+"${_check_errors[@]}"})"
+            if [[ "${_failures}" -ne 0 ]]; then
+                return 1
+            fi
+            return 0
         fi
 
         if [[ "${_failures}" -ne 0 ]]; then

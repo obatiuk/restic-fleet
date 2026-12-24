@@ -6,9 +6,10 @@
 # Copy to ~/.config/restic-fleet/.conf.backup.home and pair with an `.env.restic.<env>` file
 # using `--instance home-<env>`.
 
-# Run `forget --prune` right after each backup on dedicated single-machine desktop repositories;
-# switch to "forget" when multiple hosts share the target repository.
-BACKUP_PRUNE_MODE="forget-prune"
+# Automatic retention is disabled by default ("none") so backups never delete snapshots unexpectedly.
+# Opt in to "forget" on shared repositories (paired with weekly `restic-fleet prune` on one host),
+# or "forget-prune" only on dedicated single-machine repositories.
+BACKUP_PRUNE_MODE="none"
 
 # Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"

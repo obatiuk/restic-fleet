@@ -6,10 +6,11 @@
 # Copy to ~/.config/restic-fleet/.conf.backup.home (matching SCHED_CONFIG_DIR in .conf.restic-fleet)
 # and pair with an `.env.restic.<env>` file using `--instance home-<env>`.
 
-# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# Automatic retention is disabled by default ("none") so backups never delete snapshots unexpectedly.
+# Opt in to "forget" to mark expired snapshots daily while leaving space reclamation (`prune`)
 # to a weekly `restic-fleet prune` schedule when multiple machines share a repository.
-# Switch to "forget-prune" for dedicated single-machine repositories.
-BACKUP_PRUNE_MODE="forget"
+# Use "forget-prune" only on dedicated single-machine repositories.
+BACKUP_PRUNE_MODE="none"
 
 # Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"

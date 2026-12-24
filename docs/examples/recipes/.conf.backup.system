@@ -53,8 +53,8 @@
 #     RESTIC_COMMAND. Built-in restic-fleet::backup::* helpers replace envsubst
 #     and sourcing /etc/os-release.
 
-# Defaults to "forget" (set "forget-prune" only on single-host repositories,
-# or "none" to defer retention to a separate prune job).
+# Defaults to "none" (retention is opt-in: set "forget" to mark expired
+# snapshots, or "forget-prune" only on single-host repositories).
 # BACKUP_PRUNE_MODE="forget"
 
 # 1. Detect the host OS name and version tags without sourcing host files.

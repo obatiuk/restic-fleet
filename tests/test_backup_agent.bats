@@ -149,6 +149,7 @@ _run_in_new_pgroup() {
     assert_output --partial "  --backup-conf-name <name>"
     assert_output --partial -- "--with-stats"
     assert_output --partial -- "--prune-mode"
+    assert_output --partial "default: none"
     refute_output --partial "choose one"
     refute_output --partial -- "--env <"
     refute_output --partial -- "--conf <"
@@ -250,7 +251,8 @@ EOF
 @test "backup-agent: Verify --retry-lock defaults to 30m and honors override across backup and forget" {
     run --separate-stderr _run_backup \
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
-        --conf-file "${CASE_CFG}/.conf.backup.srv"
+        --conf-file "${CASE_CFG}/.conf.backup.srv" \
+        --prune-mode forget
     assert_success
 
     run cat "${MOCK_LOG}"
@@ -333,7 +335,7 @@ EOF
 }
 
 @test "backup-agent: Verify BACKUP_PRUNE_MODE values, CLI --prune-mode overrides, and invalid mode rejections" {
-    # Put --prune inside BACKUP_ARGS_FORGET to prove default 'forget' strips it and 'forget-prune' avoids duplication
+    # Put --prune inside BACKUP_ARGS_FORGET to prove default 'none' skips forget, 'forget' strips it, and 'forget-prune' avoids duplication
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
 BACKUP_ARGS_BACKUP=(--host myhost --tag srv /srv/app)
 BACKUP_ARGS_COMPARE=(--host myhost --tag srv)
@@ -341,11 +343,48 @@ BACKUP_ARGS_FORGET=(--prune --keep-last 10 --keep-daily 7 --prune=true)
 BACKUP_ARGS_STATS=(--host myhost --tag srv)
 EOF
 
-    # Default mode: forget (strips --prune)
+    # Default mode: none (skips forget and prune even when BACKUP_ARGS_FORGET contains --prune)
     run --separate-stderr _run_backup \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra"
     assert_success
+    assert_output --partial "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(forget|"
+    refute_output --partial "RESTIC(prune|"
+
+    # Empty BACKUP_PRUNE_MODE also defaults to none (never runs forget or prune)
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        BACKUP_PRUNE_MODE="" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    assert_output --partial "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(forget|"
+    refute_output --partial "RESTIC(prune|"
+
+    # Omitted BACKUP_PRUNE_MODE under --dry-run also skips forget and prune
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --dry-run
+    assert_success
+    assert_output --partial "Skipping forget/prune (BACKUP_PRUNE_MODE=none)."
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(forget|"
+    refute_output --partial "RESTIC(prune|"
+
+    # Config mode: forget (strips --prune and --prune=true)
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        BACKUP_PRUNE_MODE="forget" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    assert_output --partial "Skipping prune (BACKUP_PRUNE_MODE=forget)."
     local _forget_line
     _forget_line="$(grep '^RESTIC(forget|' "${MOCK_LOG}" || true)"
     run printf '%s\n' "${_forget_line}"
@@ -454,7 +493,8 @@ EOF
         REPO_NOTIFY_BACKENDS="notify-send" \
         MOCK_RESTIC_EXIT_FORGET=7 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 7
 
     assert_equal "$(mock_mqtt_count)" "3"
@@ -489,7 +529,8 @@ EOF
         REPO_MQTT_ENABLED="true" \
         MOCK_RESTIC_EXIT_FORGET=11 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 11
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
@@ -514,7 +555,8 @@ EOF
         REPO_MQTT_ENABLED="true" \
         MOCK_RESTIC_EXIT_FORGET=2 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 2
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
@@ -743,6 +785,7 @@ EOF
     mock_install_wrapper "fake-sudo"
 
     cat >>"${CASE_CFG}/.conf.backup.srv" <<'EOF'
+BACKUP_PRUNE_MODE="forget"
 REPO_RESTIC_CMD="fake-sudo --preserve-env=RESTIC_REPOSITORY restic"
 EOF
 
@@ -1058,7 +1101,8 @@ EOF
         REPO_NOTIFY_CMD="${_notify_hook}" \
         MOCK_RESTIC_EXIT_FORGET=143 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 143
     refute_output --partial "ERROR:"
     refute_stderr --partial "ERROR:"
@@ -1215,16 +1259,14 @@ EOF
 BACKUP_PRUNE_MODE="invalid-from-ignored-host-file"
 EOF
 
-    # 1. Omitted BACKUP_PRUNE_MODE defaults to forget (even with stray .env.restic-fleet present)
+    # 1. Omitted BACKUP_PRUNE_MODE defaults to none (even with stray .env.restic-fleet present)
     run --separate-stderr _run_backup \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra"
     assert_success
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(forget|"
     local _forget_line
-    _forget_line="$(grep '^RESTIC(forget|' "${MOCK_LOG}" || true)"
-    run printf '%s\n' "${_forget_line}"
-    assert_output --partial "[forget][--keep-last][10]"
-    refute_output --partial "[--prune]"
 
     # 2. BACKUP_PRUNE_MODE=forget-prune in .conf.backup.* runs forget --prune
     mock_reset_logs
@@ -1269,6 +1311,7 @@ EOF
 @test "backup-agent: Regression: restic-fleet backup passes a target path with spaces as one restic argument" {
     # 1. Hand-written array configuration with spaces across backup, compare, prune, and snapshot stats
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
+BACKUP_PRUNE_MODE="forget"
 BACKUP_ARGS_BACKUP=(
     --host myhost
     --tag "srv,my set"
@@ -1394,6 +1437,7 @@ EOF
     local _tmp_artifact="${CASE_DIR}/partial-temp.dss"
     local _verify_marker="${CASE_DIR}/partial-verified.ok"
     cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF
+BACKUP_PRUNE_MODE="forget"
 printf 'temp\n' >"${_tmp_artifact}"
 restic-fleet::config::register_temp_file "${_tmp_artifact}"
 EOF
@@ -1537,7 +1581,8 @@ EOF
         REPO_NOTIFY_CMD="${_notify_hook}" \
         MOCK_RESTIC_EXIT_FORGET=3 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 3
     assert_stderr --partial "ERROR: Restic forget failed (exit 3)."
     assert_equal "$(mock_mqtt_count)" "3"
@@ -1561,7 +1606,8 @@ EOF
         MOCK_RESTIC_EXIT_BACKUP=3 \
         MOCK_RESTIC_EXIT_FORGET=3 \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 3
     assert_stderr --partial "ERROR: Restic forget failed (exit 3)."
     assert_equal "$(mock_mqtt_count)" "3"
@@ -1700,7 +1746,8 @@ EOF
         MOCK_RESTIC_EXIT_BACKUP=3 \
         MOCK_RESTIC_STDOUT_BACKUP_FILE="${_partial_out}" \
         --config-dir "${CASE_CFG}" \
-        --instance "srv-primary-infra"
+        --instance "srv-primary-infra" \
+        --prune-mode forget
     assert_failure 3
     assert_equal "$(mock_mqtt_count)" "4"
     assert_equal "$(mock_mqtt_payload 4)" '{"state":"Partial"}'
@@ -1956,6 +2003,7 @@ EOF
         --prune-mode forget \
         -n
     assert_success
+    assert_output --partial "Skipping prune (BACKUP_PRUNE_MODE=forget)."
     local _forget_line
     _forget_line="$(grep '^RESTIC(forget|' "${MOCK_LOG}" || true)"
     run printf '%s\n' "${_forget_line}"
@@ -2023,4 +2071,118 @@ EOF
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC("
     refute_output --partial "NOTIFY_SEND:"
+}
+
+@test "backup-agent: Verify restic-fleet backup displays formatted progress when RESTIC_PROGRESS_FPS is positive" {
+    local _progress_out="${CASE_DIR}/progress-backup.jsonl"
+    cat >"${_progress_out}" <<'EOF'
+not-json
+{"message_type":"status","percent_done":0,"total_files":500,"total_bytes":3892}
+{"message_type":"status","percent_done":0.5226,"total_files":500,"files_done":258,"total_bytes":3892,"bytes_done":2034,"seconds_elapsed":65,"seconds_remaining":55,"current_files":["/srv/secret/file"]}
+{"message_type":"status","percent_done":1,"total_files":500,"files_done":500,"total_bytes":1073741824,"bytes_done":1073741824,"seconds_elapsed":3665}
+{"message_type":"summary","files_new":12,"files_changed":3,"files_unmodified":485,"dirs_new":1,"dirs_changed":0,"dirs_unmodified":5,"total_files_processed":500,"backup_start":"2026-12-23T22:00:00Z","backup_end":"2026-12-23T23:01:05Z"}
+EOF
+
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_progress_out}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    refute_output --partial "Progress:"
+    refute_output --partial '"message_type"'
+    assert_stderr --partial "Progress: 0% | 0/500 files | 0 B / 3.8 KiB"
+    assert_stderr --partial "Progress: 52.26% | 258/500 files | 1.99 KiB / 3.8 KiB | elapsed 1m05s | ETA 55s"
+    assert_stderr --partial "Progress: 100% | 500/500 files | 1 GiB / 1 GiB | elapsed 1h01m05s"
+    refute_stderr --partial "/srv/secret/file"
+
+    assert_equal "$(mock_mqtt_count)" "4"
+    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Idle"}'
+    assert_equal "$(jq -r '.files_new' <<<"$(mock_mqtt_payload 3)")" "12"
+}
+
+@test "backup-agent: Verify restic-fleet backup suppresses progress when zero, invalid, or quiet" {
+    local _progress_out="${CASE_DIR}/progress-suppressed.jsonl"
+    cat >"${_progress_out}" <<'EOF'
+{"message_type":"status","percent_done":0.5,"total_files":10,"files_done":5,"total_bytes":2048,"bytes_done":1024}
+{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":9,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":1,"total_files_processed":10}
+EOF
+
+    local _fps
+    for _fps in "0" "0.0" "-1" "invalid"; do
+        mock_reset_logs
+        run --separate-stderr _run_backup \
+            RESTIC_PROGRESS_FPS="${_fps}" \
+            MOCK_RESTIC_STDOUT_BACKUP_FILE="${_progress_out}" \
+            --config-dir "${CASE_CFG}" \
+            --instance "srv-primary-infra"
+        assert_success
+        refute_stderr
+    done
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_progress_out}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        -q
+    assert_success
+    refute_stderr
+
+    # Exit codes survive the progress pipeline (partial exit 3, lock contention exit 11, failure exit 17, SIGTERM 143)
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_EXIT_BACKUP=3 \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_progress_out}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 3
+    assert_stderr --partial "Progress: 50% | 5/10 files | 1 KiB / 2 KiB"
+    assert_equal "$(mock_mqtt_payload 4)" '{"state":"Partial"}'
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_EXIT_BACKUP=11 \
+        MOCK_RESTIC_STDOUT_BACKUP='repo already locked' \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 11
+    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
+    run cat "${MOCK_LOG}"
+    refute_output --partial "RESTIC(unlock|"
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_EXIT_BACKUP=17 \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_progress_out}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 17
+    assert_stderr --partial "Progress: 50% | 5/10 files | 1 KiB / 2 KiB"
+    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
+    run cat "${MOCK_LOG}"
+    assert_output --partial "RESTIC(unlock|"
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_EXIT_BACKUP=143 \
+        MOCK_RESTIC_STDOUT_BACKUP='{"message_type":"status","percent_done":0.4,"total_files":10,"files_done":4}' \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 143
+    assert_stderr --partial "Progress: 40% | 4/10 files"
+    refute_stderr --partial "ERROR:"
+    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Idle"}'
+    run cat "${MOCK_LOG}"
+    assert_output --partial "RESTIC(unlock|"
 }

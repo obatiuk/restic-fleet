@@ -96,6 +96,7 @@ Store upstream `restic` / `rclone` credentials and all `25` per-repository `REPO
 | `RESTIC_PASSWORD_FILE`          | empty                                                           | File containing the repository password (mapped to `RESTIC_FROM_PASSWORD_FILE` via `--from-env-file`)   |
 | `RESTIC_PASSWORD_COMMAND`       | empty                                                           | Command printing the repository password (mapped to `RESTIC_FROM_PASSWORD_COMMAND` on copy source)      |
 | `RESTIC_KEY_HINT`               | empty                                                           | Preferred repository key ID (mapped to `RESTIC_FROM_KEY_HINT` via `--from-env-file`)                    |
+| `RESTIC_PROGRESS_FPS`           | empty (suppressed)                                              | Positive FPS prints live `backup` progress to `stderr` (for example `0.016666` for 1/min; `-q` hides)   |
 | `RCLONE_CONFIG`                 | empty                                                           | Optional `rclone` config path; standard backend vars (`AWS_*`, `B2_*`, `RESTIC_REST_*`) also export     |
 | `REPO_RESTIC_CMD`               | `restic`                                                        | Executable or multi-word wrapper command (such as `sudo ... restic`), split on whitespace into an array |
 | `REPO_RETRY_LOCK`               | `30m`                                                           | Duration passed to `restic --retry-lock` by `backup`, `check`, `prune`, and `copy`                      |
@@ -205,7 +206,7 @@ immediately with an array-syntax example):
 | `BACKUP_ARGS_COMPARE`   | `(--host <host> --tag <conf>)`   | `Bash` indexed array passed to `restic --no-lock snapshots --json` for the guarded `< 2` snapshot diff      |
 | `BACKUP_ARGS_FORGET`    | empty `()`                       | `Bash` indexed array of retention flags passed to `restic forget` (`--prune` tokens are stripped)           |
 | `BACKUP_ARGS_STATS`     | `"${BACKUP_ARGS_COMPARE[@]}"`    | `Bash` indexed array passed to `restic --no-lock stats latest --json`                                       |
-| `BACKUP_PRUNE_MODE`     | `forget`                         | Post-backup retention step: `forget`, `forget-prune`, or `none` (overridable via CLI `--prune-mode`)        |
+| `BACKUP_PRUNE_MODE`     | `none`                           | Post-backup retention step: `none`, `forget`, or `forget-prune` (overridable via CLI `--prune-mode`)        |
 | `BACKUP_EXTRA_TAGS`     | empty                            | Comma-separated extra tags appended to `BACKUP_ARGS_BACKUP` only by `build_standard_args`                   |
 | `BACKUP_TAG_OS_NAME`    | auto-detected (`detect_os_tags`) | OS name tag (`macos`, `dsm`, or lowercased `/etc/os-release` `ID`)                                          |
 | `BACKUP_TAG_OS_VERSION` | auto-detected (`detect_os_tags`) | OS version tag formatted as `<os_name>:<version>`                                                           |
@@ -267,7 +268,8 @@ Example `.conf.backup.srv` using built-in `restic-fleet::backup::*` helpers:
 
 ```bash
 # shellcheck shell=bash disable=SC2034
-BACKUP_PRUNE_MODE="forget"
+# Automatic retention defaults to "none"; set "forget" or "forget-prune" to opt in.
+BACKUP_PRUNE_MODE="none"
 _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
 
 restic-fleet::backup::detect_os_tags
@@ -284,7 +286,8 @@ unset _exclude_file
 Example hand-written `.conf.backup.home` without helper calls (preserving paths containing spaces):
 
 ```bash
-BACKUP_PRUNE_MODE="forget-prune"
+# Automatic retention defaults to "none"; set "forget" or "forget-prune" to opt in.
+BACKUP_PRUNE_MODE="none"
 BACKUP_ARGS_BACKUP=(
     --exclude-caches
     --host myhost
@@ -429,9 +432,10 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
   `restic-fleet backup` disarms unlock, logs a warning, completes snapshot diff, `forget`/`prune` retention,
   `REPO_POST_VERIFY_CMD`, snapshot stats, and optional `--with-stats`, publishes `Backup State` `Partial`, sends a
   `warn` notification, and exits `3`. An exit code `3` from any follow-up step reports `Failure` and `err`.
-- **Retention modes (`BACKUP_PRUNE_MODE`)**: `forget` marks expired snapshots fast without pruning (pair with a weekly
-  `restic-fleet prune` job on one host when sharing a repository across machines), `forget-prune` runs
-  `restic forget --prune` inline (suited for single-host repositories), and `none` skips retention.
+- **Retention modes (`BACKUP_PRUNE_MODE`)**: `none` (default when unset) skips retention so pruning stays opt-in,
+  `forget` marks expired snapshots fast without pruning (pair with a weekly `restic-fleet prune` job on one host when
+  sharing a repository across machines), and `forget-prune` runs `restic forget --prune` inline (suited for single-host
+  repositories).
 
 | Exit Code      | Meaning & Lifecycle Behavior                                                                                            |
 | :------------- | :---------------------------------------------------------------------------------------------------------------------- |

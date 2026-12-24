@@ -3512,7 +3512,7 @@ Options:
   --instance <conf>-<env>     Combined backup config and repository name resolved inside --config-dir
   --backup-conf-name <name>   Override backup configuration name derived from --conf-file or --instance
   --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
-                              (overrides BACKUP_PRUNE_MODE; default: forget)
+                              (overrides BACKUP_PRUNE_MODE; default: none)
   --with-stats                Run repository stats refresh after backup, retention, and verification succeed
   -n, --dry-run               Preview backup and retention without writing, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
@@ -3576,6 +3576,106 @@ _backup::run_dry_step() {
     return "${_exit_code}"
 }
 
+# Return 0 when live backup progress output should be emitted to stderr.
+# Enabled when RESTIC_PROGRESS_FPS is a positive number and quiet mode is off.
+_backup::progress_enabled() {
+    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" || -z "${RESTIC_PROGRESS_FPS:-}" ]]; then
+        return 1
+    fi
+    _RF_PROGRESS_FPS="${RESTIC_PROGRESS_FPS}" LC_ALL=C awk '
+        BEGIN {
+            v = ENVIRON["_RF_PROGRESS_FPS"]
+            exit !(v ~ /^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/ && (v + 0) > 0)
+        }'
+}
+
+# Stream restic backup --json, writing formatted status lines to stderr live
+# while passing only summary JSON objects to stdout for constant-memory capture.
+_backup::run_with_progress() {
+    local _retry_lock="$1"
+    local _rf_line=""
+    # shellcheck disable=SC2016
+    local _jq_filter='
+        def fmt_bytes_short:
+            if . < 1024 then "\(. | floor) B"
+            else
+                ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] as $u
+                | {v: ., i: 0}
+                | until(.v < 1024 or .i >= 5; {v: (.v / 1024), i: (.i + 1)})
+                | $u[.i] as $unit
+                | ((.v * 100 | round) | tostring) as $c
+                | (
+                    if ($c | length) == 1 then "0.0" + $c
+                    elif ($c | length) == 2 then "0." + $c
+                    else $c[0:-2] + "." + $c[-2:]
+                    end
+                )
+                | sub("0+$"; "")
+                | sub("\\.$"; "")
+                | "\(.) \($unit)"
+            end;
+        def fmt_num:
+            (if . < 0 then "-" else "" end) as $sign
+            | ((if . < 0 then -. else . end) * 100 | round | tostring) as $c
+            | (
+                if ($c | length) == 1 then "0.0" + $c
+                elif ($c | length) == 2 then "0." + $c
+                else $c[0:-2] + "." + $c[-2:]
+                end
+            )
+            | sub("0+$"; "")
+            | sub("\\.$"; "")
+            | if . == "0" then "0" else $sign + . end;
+        def fmt_dur:
+            floor as $s
+            | ($s / 3600 | floor) as $h
+            | (($s % 3600) / 60 | floor) as $m
+            | ($s % 60) as $sec
+            | (if $sec < 10 then "0" else "" end) as $ps
+            | (if $m < 10 then "0" else "" end) as $pm
+            | if $h > 0 then "\($h)h\($pm)\($m)m\($ps)\($sec)s"
+              elif $m > 0 then "\($m)m\($ps)\($sec)s"
+              else "\($sec)s"
+              end;
+        def fmt_pct:
+            (if (.percent_done | type) == "number" then (.percent_done * 100) else 0 end) | fmt_num;
+        def fmt_status:
+            [
+                "Progress: " + fmt_pct + "%",
+                (if (.total_files | type) == "number" then
+                    "\(if (.files_done | type) == "number" then .files_done else 0 end)/\(.total_files) files"
+                 else empty end),
+                (if (.total_bytes | type) == "number" then
+                    ((if (.bytes_done | type) == "number" then .bytes_done else 0 end) | fmt_bytes_short)
+                        + " / " + (.total_bytes | fmt_bytes_short)
+                 else empty end),
+                (if (.seconds_elapsed | type) == "number" then
+                    "elapsed " + (.seconds_elapsed | fmt_dur)
+                 else empty end),
+                (if (.seconds_remaining | type) == "number" then
+                    "ETA " + (.seconds_remaining | fmt_dur)
+                 else empty end)
+            ] | join(" | ");
+        fromjson?
+        | select(type == "object")
+        | if .message_type == "summary" then "S:" + tojson
+          elif .message_type == "status" then "P:" + fmt_status
+          else empty end
+    '
+
+    (
+        set -o pipefail
+        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
+            jq --unbuffered -rR "${_jq_filter}" |
+            while IFS= read -r _rf_line; do
+                case "${_rf_line}" in
+                    S:*) printf '%s\n' "${_rf_line#S:}" ;;
+                    P:*) printf '%s\n' "${_rf_line#P:}" >&2 ;;
+                esac
+            done
+    )
+}
+
 # Exit callback invoked by lock::on_exit inside the backup locked subshell.
 # shellcheck disable=SC2329
 _backup::on_exit() {
@@ -3634,6 +3734,7 @@ _backup::run() {
                     _backup::log_step_nonzero "Restic forget dry-run" "${_forget_exit}"
                     return "${_forget_exit}"
                 fi
+                restic-fleet::common::info "Skipping prune (BACKUP_PRUNE_MODE=forget)."
                 ;;
             forget-prune)
                 restic-fleet::common::info \
@@ -3670,10 +3771,14 @@ _backup::run() {
 
     # Stream-filter JSON stdout in constant memory so failed runs never publish partial telemetry.
     restic-fleet::common::log_verbose --scope restic "Running restic backup for ${_RF_JOB_LABEL}..."
-    _backup_summary_json="$(
-        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
-            jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
-    )" || _backup_exit=$?
+    if _backup::progress_enabled; then
+        _backup_summary_json="$(_backup::run_with_progress "${_retry_lock}")" || _backup_exit=$?
+    else
+        _backup_summary_json="$(
+            "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
+                jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
+        )" || _backup_exit=$?
+    fi
     if [[ "${_backup_exit}" -eq 3 ]]; then
         _lock::disarm_unlock
         _backup_partial=1
@@ -3736,6 +3841,7 @@ _backup::run() {
             restic-fleet::common::log_verbose --scope restic "Running retention (forget)..."
             _backup::run_locked_step "Restic forget" "${_retry_lock}" \
                 forget ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || return $?
+            restic-fleet::common::info "Skipping prune (BACKUP_PRUNE_MODE=forget)."
             ;;
         forget-prune)
             restic-fleet::common::log_verbose --scope restic "Running retention (forget --prune)..."
@@ -3865,7 +3971,7 @@ _backup::cmd() {
     _common::check_prereqs --lock --jq || exit 1
     _common::rotate_logs || exit 1
 
-    BACKUP_PRUNE_MODE="${_RF_CLI_PRUNE_MODE:-${BACKUP_PRUNE_MODE:-forget}}"
+    BACKUP_PRUNE_MODE="${_RF_CLI_PRUNE_MODE:-${BACKUP_PRUNE_MODE:-none}}"
     _backup::validate_prune_mode "${BACKUP_PRUNE_MODE}" || exit 1
 
     restic-fleet::common::require_array BACKUP_ARGS_BACKUP || exit 1

@@ -48,7 +48,8 @@ SCHED_STATS_ENABLED="true"
 # --- 3. Scheduled jobs ---
 
 # Daily backups of `.conf.backup.srv` to both local NAS and cloud repositories.
-# Default forget-only retention keeps daily runs fast; weekly `prune` jobs below reclaim disk space.
+# Retention defaults to "none"; set BACKUP_PRUNE_MODE="forget" in `.conf.backup.srv` so daily runs
+# only mark expired snapshots while weekly `prune` jobs below reclaim disk space.
 restic-fleet::job::backup \
     --schedule daily \
     --instance srv-primary-infra \

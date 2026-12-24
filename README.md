@@ -56,6 +56,7 @@ Read straight through from top to bottom for a first-time setup, or jump directl
 - [Examples](#examples)
 - [Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites)
 - [Command, Exit Code, and Makefile Reference](#command-exit-code-and-makefile-reference)
+- [How Config and Env Files Are Sourced](#how-config-and-env-files-are-sourced)
 - [Reference Guides](#reference-guides)
 - [Related Repositories](#related-repositories)
 - [External Projects and Tools](#external-projects-and-tools)
@@ -260,9 +261,9 @@ Next, create `~/.config/restic-fleet/.conf.backup.home`, following
 
 ```bash
 # shellcheck shell=bash disable=SC2034,SC2168
-# Delete expired snapshots and reclaim disk space right after each backup on a single-host repository.
-# Switch to "forget" once multiple hosts share this repository so daily runs only mark old snapshots.
-BACKUP_PRUNE_MODE="forget-prune"
+# Automatic retention is disabled by default so backups never delete snapshots unexpectedly.
+# Opt in to "forget" on shared repositories, or "forget-prune" only on dedicated single-host repositories.
+BACKUP_PRUNE_MODE="none"
 
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
@@ -278,17 +279,17 @@ Those three built-in `restic-fleet::backup::*` calls do the repetitive work for 
 tag snapshots with your operating system, print a sorted `[+]` and `[-]` preview of which top-level folders are
 included or skipped as shown in [4. Run your first backup by hand](#4-run-your-first-backup-by-hand), and fill in the
 `BACKUP_ARGS_*` `Bash` indexed arrays. Because `restic-fleet` sources `.conf.backup.*` and `.env.*` files inside a
-function scope with zero named local variables, top-level `local` variables stay private, cannot shadow loader state,
-and are freed automatically on every return path without wrapper functions or manual `unset` lists. Adding `SC2168` to
-the line-1 `# shellcheck shell=bash disable=SC2034,SC2168` directive silences standalone `shellcheck` errors on
-top-level `local` when linting configs directly. Using indexed arrays keeps paths containing spaces intact and sets up
-standard daily, weekly, monthly, and yearly snapshot retention automatically.
+function scope with zero named local variables, top-level `local` variables stay private and are freed automatically
+without wrapper functions or manual `unset` lists; see
+[How Function-Scoped Sourcing Avoids Manual Cleanup](#how-function-scoped-sourcing-avoids-manual-cleanup).
+Adding `SC2168` to line 1 silences standalone `shellcheck` errors on top-level `local` when linting configs directly.
+Using indexed arrays keeps paths containing spaces intact and sets up standard daily, weekly, monthly, and yearly
+snapshot retention automatically.
 
 Never run `source` directly in an interactive shell on `.env.*` files that declare top-level `local` variables or call
-`restic-fleet::*` helpers, because interactive shells run outside a function scope and lack preloaded helpers. Run
-ad-hoc commands through `restic-fleet exec <env|path> -- <command> [args...]` instead, and optionally add the
-`declare -F` guard shown in [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring)
-so accidental sourcing prints the exact `restic-fleet exec` command rather than a raw `Bash` error.
+`restic-fleet::*` helpers. Use `restic-fleet exec <env|path> -- <command> [args...]` instead; see
+[Why You Cannot source Env Files Directly](#why-you-cannot-source-env-files-directly) for the full breakdown and
+guard example.
 
 If you ever want complete manual control, skip those helper calls and assign `BACKUP_ARGS_BACKUP`,
 `BACKUP_ARGS_COMPARE`, `BACKUP_ARGS_FORGET`, and `BACKUP_ARGS_STATS` directly; both styles are shown in the
@@ -303,7 +304,8 @@ Once the preview looks right, run the live backup:
 
 > [!WARNING]
 > Run `--dry-run` first to confirm backup scope, connectivity, and retention preview before running a live backup.
-> Live `restic-fleet backup` applies `forget` or `forget --prune` immediately with no deletion cap.
+> Automatic retention defaults to `none`, and once `BACKUP_PRUNE_MODE` is set to `forget` or `forget-prune`, live
+> `restic-fleet backup` applies it immediately with no deletion cap.
 
 ```bash
 # Step 1: Preview first without changing the repository, sending alerts, or publishing MQTT.
@@ -321,7 +323,8 @@ restic-fleet backup \
 The block below is simulated example output with placeholder paths and values; your real output will differ based on
 your folders and `restic` version. The `[+]` and `[-]` preview lists top-level entries as included or skipped, with
 excluded lines dimmed on interactive terminals and prefixed with `<7>` under `journald`. On the first run, snapshot
-comparison is skipped until at least two snapshots exist, and `restic forget --prune` output follows:
+comparison is skipped until at least two snapshots exist, and `forget` and `prune` stay skipped unless you opt in via
+`BACKUP_PRUNE_MODE`:
 
 ```text
 Top-level backup scope for '/home/alice':
@@ -764,10 +767,11 @@ restic-fleet exec primary -- restic snapshots
 restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots --no-lock
 ```
 
-For `.env.*` files that rely on `restic-fleet::*` helpers or top-level `local`, start with `# shellcheck shell=bash
-disable=SC2034,SC2168` and add a `declare -F` guard like
-[`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring) so accidental interactive
-sourcing fails clearly with the `restic-fleet exec` command to run instead.
+For `.env.*` files that rely on `restic-fleet::*` helpers or top-level `local`, start with
+`# shellcheck shell=bash disable=SC2034,SC2168` and add a `declare -F` guard like
+[`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring). See
+[How Config and Env Files Are Sourced](#how-config-and-env-files-are-sourced) for why direct `source` fails and how
+function-scoped loading cleans up top-level `local` variables automatically.
 
 ### Exit Codes
 
@@ -807,6 +811,115 @@ the core runtime as self-contained and lists optional extensions and the `units`
 failing when unused; it exits `1` only when required tools are missing or `--config` points to a configuration that
 enables a missing extension. When `units` runs, it loads `commands/units/manage.sh` in the same process so it can reuse
 loaded core helpers directly.
+
+## How Config and Env Files Are Sourced
+
+Configuration files in `restic-fleet` are executable `Bash` fragments rather than static `KEY=VALUE` text. That lets
+you fetch secrets from a desktop keyring, query a router API, or build `BACKUP_ARGS_*` arrays dynamically without extra
+scripts. At the same time, sourcing shell files carelessly leaks temporary credentials, breaks error paths, and fails
+when users try `source` in a terminal. The two topics below explain how `restic-fleet` avoids manual cleanup internally
+and why ad-hoc commands should always go through `restic-fleet exec`.
+
+### How Function-Scoped Sourcing Avoids Manual Cleanup
+
+You do not need to wrap `.env.restic.<env>` or `.conf.backup.<conf>` files in a helper function or call a wrapper such
+as `::run` inside your config. Internally, both `restic-fleet::common::source_env_file` and `_config::source_conf_file`
+in `src/bin/restic-fleet` delegate to `_common::source_file`, a one-line function that declares zero named `local`
+variables of its own and runs `source "$1"`.
+
+That single design choice solves three shell scripting problems at once:
+
+- **Automatic cleanup on every exit path:** Every top-level `local` variable in your config belongs to the
+  `_common::source_file` call frame. When the file finishes normally or exits early with `return 1`, `Bash` discards
+  that frame and frees temporary tokens, plaintext passwords, and scratch arrays automatically.
+- **No shadowing of loader state:** Because `_common::source_file` declares zero named locals, even common variable
+  names such as `local file` or `local _file` inside your config cannot overwrite variables inside the loader functions
+  that called it.
+- **Clean separation between scratch values and output settings:** Variables assigned without `local` stay visible to
+  `restic-fleet` after sourcing. For `.conf.backup.*`, `set -a` remains off so shell-only values like
+  `BACKUP_ARGS_BACKUP` never export to child processes. For `.env.restic.*` and `REPO_MQTT_ENV_FILE`, `set -a` exports
+  `RESTIC_*` and `REPO_*` for `restic`, while `MQTT_PASSWORD` is immediately un-exported with `export -n`.
+
+Compare a manual cleanup pattern with plain top-level `local` declarations:
+
+```bash
+# Before: manual wrapper function or repeated cleanup before every early return.
+_setup_router_backup() {
+    local _password=""
+    restic-fleet::common::secret_tool_lookup _password device router type password || return 1
+    BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
+}
+_setup_router_backup || {
+    unset -f _setup_router_backup
+    return 1
+}
+unset -f _setup_router_backup
+```
+
+```bash
+# After: plain top-level local variables inside a restic-fleet-sourced config file.
+# shellcheck shell=bash disable=SC2034,SC2168
+local _password=""
+restic-fleet::common::secret_tool_lookup _password device router type password || return 1
+BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
+```
+
+For a full runnable example using top-level `local` variables across multiple keyring lookups and HTTP calls, see
+[`docs/examples/recipes/.conf.backup.openwrt-luci`](docs/examples/recipes/.conf.backup.openwrt-luci) and
+[`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring).
+
+Keep three rules in mind when writing top-level `local` variables:
+
+- Never mark settings that `restic-fleet` reads after sourcing, such as `RESTIC_REPOSITORY`, `REPO_*`, or
+  `BACKUP_ARGS_*`, as `local`, because they disappear as soon as `_common::source_file` returns.
+- Remember that `Bash` uses dynamic scoping, so a `local` declared in a config remains readable by helper functions
+  called from that config until the file returns.
+- Keep `# shellcheck shell=bash disable=SC2034,SC2168` on line 1 when linting config files standalone so
+  [`ShellCheck`](https://www.shellcheck.net/) accepts top-level `local` outside a function body.
+
+### Why You Cannot `source` Env Files Directly
+
+Do not run `source ~/.config/restic-fleet/.env.restic.primary` directly in an interactive terminal or a standalone
+script. Even when you only want to run `restic snapshots` by hand, sourcing an environment file directly bypasses the
+runtime contract that `restic-fleet` provides:
+
+- **Top-level `local` fails outside a function:** Interactive shells execute at file top level, not inside
+  `_common::source_file`, so `Bash` aborts immediately with `local: can only be used in a function`.
+- **Preloaded helpers are missing:** Functions such as `restic-fleet::common::require_cmd`,
+  `restic-fleet::common::secret_tool_lookup`, and `restic-fleet::config::derive_env_name` exist only when
+  `restic-fleet` loads the file, so direct sourcing fails with `command not found`.
+- **Safety checks and secret isolation are skipped:** Even on a plain-variable file with zero `local` declarations or
+  helper calls, direct `source` skips `git-crypt` ciphertext detection, file-permission checks, and `export -n` on
+  `MQTT_PASSWORD`. Wrapping `source` in `set -a` and `set +a` leaks every sourced variable to later commands in your
+  terminal session, because `set +a` does not un-export variables that were already exported.
+
+Always run ad-hoc commands through `restic-fleet exec`, which resolves either an environment name or an explicit file
+path, enforces decryption and permission checks, preloads `restic-fleet::*` helpers, sources the file inside
+`_common::source_file`, and keeps `MQTT_PASSWORD` un-exported:
+
+```bash
+# Wrong: fails on top-level local or preloaded helpers, and skips safety checks.
+source ~/.config/restic-fleet/.env.restic.primary
+restic snapshots
+
+# Right: load by environment name inside your default config directory.
+restic-fleet exec primary -- restic snapshots
+
+# Right: load by explicit file path from any directory.
+restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots --no-lock
+```
+
+To fail fast with a clear message if someone accidentally runs `source` on a dynamic `.env.restic.*` file, place this
+`declare -F` guard near the top of the file, right after the line-1 `shellcheck` comment, as used in
+[`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring):
+
+```bash
+if ! declare -F restic-fleet::common::secret_tool_lookup >/dev/null 2>&1; then
+    printf 'ERROR: Run via restic-fleet (for example: restic-fleet exec %s -- restic snapshots).\n' \
+        "${BASH_SOURCE[0]}" >&2
+    return 1
+fi
+```
 
 ## Reference Guides
 

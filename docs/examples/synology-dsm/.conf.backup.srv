@@ -6,9 +6,10 @@
 # Copy to /srv/app/restic/.conf.backup.srv and pair with an `.env.restic.<env>` file
 # using `--instance srv-<env>`.
 
-# Mark expired snapshots daily with `forget` only, leaving space reclamation (`prune`)
+# Automatic retention is disabled by default ("none") so backups never delete snapshots unexpectedly.
+# Opt in to "forget" to mark expired snapshots daily while leaving space reclamation (`prune`)
 # to a weekly `restic-fleet prune` schedule when multiple machines share a repository.
-BACKUP_PRUNE_MODE="forget"
+BACKUP_PRUNE_MODE="none"
 
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
 

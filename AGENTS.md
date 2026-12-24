@@ -19,6 +19,8 @@ Before finishing any change or committing, run these read-only checks from the r
 - **Opt-In Integrations Only**: `MQTT` / `Home Assistant` discovery, desktop notifications, `Synology` notifications,
   session inhibition, network online checks, and post-upload verification hooks must stay disabled or generic by
   default and activate solely through user configuration.
+- **Opt-In Retention Only**: `BACKUP_PRUNE_MODE` defaults to `none` across runtime, shipped examples, and Quick Start
+  docs; `restic-fleet backup` must never run `forget` or `prune` unless explicitly opted in.
 - **Cross-Platform Portability**: Support `Linux` (`systemd` system and `--user`), `Synology DSM 7` (`systemd 219`) and
   `DSM 6` (`Bash 4.1+` agents via Task Scheduler, native OS paths ahead of `/opt/bin`), and `macOS` (`launchd` with
   `Bash 4.1+` re-exec). Avoid `envsubst` and GNU-only `sed`/`awk` extensions; render `__TOKEN__` templates through

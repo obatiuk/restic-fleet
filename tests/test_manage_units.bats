@@ -3984,3 +3984,252 @@ EOF
     run cat "${_out}/cli/restic-backup@.service"
     assert_output --partial "--config-dir ${_cli_cfg}"
 }
+
+@test "manage-units: Verify summaries, -q/-v precedence, and JSON output for render, install, check, and uninstall" {
+    local _prefix="${CASE_DIR}/prefix"
+    local _unit_dir="${CASE_DIR}/units"
+    local _out="${CASE_DIR}/rendered"
+    mkdir -p "${_prefix}/bin"
+    write_exec "${_prefix}/bin/restic-fleet" <<EOF
+#!${BASH}
+exit 0
+EOF
+
+    cat >"${CASE_DIR}/fleet.conf" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="/home/alice/.config/restic"
+SCHED_UNIT_DIR="${_unit_dir}"
+restic-fleet::job::backup --schedule daily --instance home-primary --calendar daily
+EOF
+
+    # Help advertises -q, -v, and --output
+    run --separate-stderr _run_manage --help
+    assert_success
+    assert_output --partial "-q, --quiet"
+    assert_output --partial "-v, --verbose"
+    assert_output --partial "--output <mode>"
+
+    # Invalid --output modes fail cleanly
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}" --output
+    assert_failure
+    assert_stderr --partial "--output requires a value (human or json)."
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}" --output xml
+    assert_failure
+    assert_stderr --partial "Invalid --output mode (expected human or json): xml"
+
+    # render: human summary, -q, -v, last-flag-wins, and JSON
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}"
+    assert_success
+    assert_output "OK: rendered 3 unit(s) to ${_out} (systemd-user)."
+    refute_stderr
+
+    run --separate-stderr _run_manage -q render --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}"
+    assert_success
+    refute_output
+    refute_stderr
+
+    run --separate-stderr _run_manage render -q -v --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}"
+    assert_success
+    assert_output "OK: rendered 3 unit(s) to ${_out} (systemd-user)."
+    assert_stderr --partial "[units]"
+
+    run --separate-stderr _run_manage render -v -q --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}"
+    assert_success
+    refute_output
+    refute_stderr
+
+    run --separate-stderr _run_manage render -v --output json --config "${CASE_DIR}/fleet.conf" --output-dir "${_out}"
+    assert_success
+    assert_stderr --partial "[units]"
+    jq -e --arg out "${_out}" '
+        .command == "render"
+        and .ok == true
+        and .backend == "systemd-user"
+        and .output_dir == $out
+        and .rendered == 3
+        and (.files | length) == 3
+    ' <<<"${output}" >/dev/null
+
+    # install: first install, second no-op, orphan prune, DESTDIR, -q, and JSON
+    run --separate-stderr _run_manage install -v --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    assert_output "OK: installed 3, removed 0, unchanged 0 unit(s) in ${_unit_dir} (systemd-user)."
+    assert_stderr --partial "[units]"
+    assert_stderr --partial "Reloading scheduler daemon"
+
+    run --separate-stderr _run_manage install -v --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    assert_output "OK: up to date (0 installed, 0 removed, 3 unchanged) in ${_unit_dir} (systemd-user)."
+    assert_stderr --partial "[units]"
+    assert_stderr --partial "no unit changes"
+
+    run --separate-stderr _run_manage install -q --output=json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    refute_stderr
+    jq -e '
+        .command == "install"
+        and .ok == true
+        and .backend == "systemd-user"
+        and .changed == false
+        and .installed == 0
+        and .removed == 0
+        and .unchanged == 3
+        and .manifest_updated == false
+        and .reloaded == false
+    ' <<<"${output}" >/dev/null
+
+    # Add a custom job, install JSON, then remove it to test orphan removal counts
+    cat >>"${CASE_DIR}/fleet.conf" <<'EOF'
+restic-fleet::job::custom --name extra-hook --calendar weekly --command '/bin/true'
+EOF
+    run --separate-stderr _run_manage install --output=json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    jq -e '.installed == 2 and .removed == 0 and .unchanged == 3 and .reloaded == true' <<<"${output}" >/dev/null
+
+    cat >"${CASE_DIR}/fleet.conf" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="/home/alice/.config/restic"
+SCHED_UNIT_DIR="${_unit_dir}"
+restic-fleet::job::backup --schedule daily --instance home-primary --calendar daily
+EOF
+    run --separate-stderr _run_manage install --output=json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    jq -e '
+        .command == "install"
+        and .changed == true
+        and .installed == 0
+        and .removed == 2
+        and .unchanged == 3
+        and .manifest_updated == true
+        and .reloaded == true
+        and (.removed_files | length) == 2
+    ' <<<"${output}" >/dev/null
+
+    local _stage="${CASE_DIR}/stage"
+    run --separate-stderr _run_manage install \
+        --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}" --destdir "${_stage}"
+    assert_success
+    assert_output --partial "[staged: ${_stage}]"
+
+    # check: human, -q, JSON pass, and JSON failure
+    run --separate-stderr _run_manage check --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    assert_output "OK: 3 unit(s) and required binaries verified (systemd-user)."
+
+    run --separate-stderr _run_manage check -q --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    refute_output
+
+    run --separate-stderr _run_manage --output=json check --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    jq -e '.command == "check" and .ok == true and .unit_count == 3 and (.errors | length) == 0' \
+        <<<"${output}" >/dev/null
+
+    rm -f "${_unit_dir}/restic-stats@.service"
+    run --separate-stderr _run_manage check --output json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_failure
+    assert_stderr --partial "Missing installed unit"
+    jq -e '.command == "check" and .ok == false and (.errors | length) == 1' <<<"${output}" >/dev/null
+
+    # uninstall: removes remaining 2 files + manifest, repeat reports 0 removed
+    run --separate-stderr _run_manage uninstall --output json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    jq -e '
+        .command == "uninstall"
+        and .ok == true
+        and .removed == 2
+        and .manifest_removed == true
+        and .reloaded == true
+        and (.removed_files | length) == 2
+    ' <<<"${output}" >/dev/null
+
+    run --separate-stderr _run_manage uninstall --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    assert_output "OK: removed 0 unit(s) from ${_unit_dir} (systemd-user)."
+
+    run --separate-stderr _run_manage uninstall -q --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    refute_output
+}
+
+@test "manage-units: Verify summaries, -q/-v, JSON escaping, and stdout isolation for enable, disable, and status" {
+    local _unit_dir="${CASE_DIR}/units"
+    local _stage="${CASE_DIR}/stage"
+    cat >"${CASE_DIR}/fleet.conf" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="/home/alice/.config/restic"
+SCHED_UNIT_DIR="${_unit_dir}"
+restic-fleet::job::backup --schedule daily --instance home-primary --calendar daily
+EOF
+
+    # enable / disable: human summary, -q silences stray systemctl stdout, JSON stays clean
+    run --separate-stderr _run_manage enable --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    assert_output "OK: enabled 1 job(s) (systemd-user)."
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="noisy enable output" \
+        enable -q --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    refute_output
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="noisy enable output" \
+        enable --output json -v --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    assert_stderr --partial "[units]"
+    jq -e '.command == "enable" and .ok == true and .skipped == false and .jobs == 1' <<<"${output}" >/dev/null
+
+    run --separate-stderr _run_manage disable --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    assert_output "OK: disabled 1 job(s) (systemd-user)."
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="noisy disable output" \
+        disable --output=json --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    jq -e '.command == "disable" and .ok == true and .skipped == false and .jobs == 1' <<<"${output}" >/dev/null
+
+    # status: native human output, -q silences, JSON escapes special chars and propagates exit code
+    local _raw_status=$'NEXT "LEFT"\tUNIT\\PATH\nline2'
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="${_raw_status}" \
+        status --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    assert_output --partial 'NEXT "LEFT"'
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="${_raw_status}" \
+        status -q --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    refute_output
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="${_raw_status}" \
+        status --output json --config "${CASE_DIR}/fleet.conf"
+    assert_success
+    jq -e --arg exp "${_raw_status}" '
+        .command == "status"
+        and .ok == true
+        and .skipped == false
+        and .jobs == 1
+        and .exit_code == 0
+        and .output == $exp
+    ' <<<"${output}" >/dev/null
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="inactive" MOCK_SYSTEMCTL_EXIT=3 \
+        status --output json --config "${CASE_DIR}/fleet.conf"
+    assert_equal "${status}" 3
+    jq -e '.command == "status" and .ok == false and .exit_code == 3 and .output == "inactive"' \
+        <<<"${output}" >/dev/null
+
+    # DESTDIR staging reports skipped=true in JSON and preserves human skip notice
+    run --separate-stderr _run_manage enable --config "${CASE_DIR}/fleet.conf" --destdir "${_stage}"
+    assert_success
+    assert_output "Skipping live enable because --destdir is set (${_stage})."
+
+    run --separate-stderr _run_manage status --output json --config "${CASE_DIR}/fleet.conf" --destdir "${_stage}"
+    assert_success
+    jq -e --arg d "${_stage}" '
+        .command == "status"
+        and .ok == true
+        and .skipped == true
+        and .reason == "destdir"
+        and .destdir == $d
+        and .output == ""
+    ' <<<"${output}" >/dev/null
+}
