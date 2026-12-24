@@ -1456,16 +1456,17 @@ EOF
     _exp+="|from=rest:https://backup.example.com:8000/alice/primary):[--retry-lock][30m][copy]"
     assert_output --partial "${_exp}"
 
-    # 3. Bare-shell source fails clearly until restic-fleet is loaded
+    # 3. Bare-shell source fails clearly pointing to restic-fleet exec
     run --separate-stderr env -u USER -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME -u RESTIC_CACHE_DIR \
         -u RESTIC_FLEET_ENV_NAME -u REPO_LOCK_FILE \
         PATH="${MOCK_BIN}:${PATH}" \
         HOME="${_keyring_home}" \
         bash -c 'set -euo pipefail; source "$1"' _ "${_keyring_cfg}/.env.restic.primary"
     assert_failure 1
-    assert_stderr --partial "Load restic-fleet first"
+    assert_stderr --partial "Run via restic-fleet"
+    assert_stderr --partial "restic-fleet exec ${_keyring_cfg}/.env.restic.primary"
 
-    # 4. Interactive re-sourcing primary -> cloud -> s3.prod after sourcing restic-fleet
+    # 4. Loader re-sourcing primary -> cloud -> s3.prod isolates top-level local variables
     run --separate-stderr env -u USER -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME -u RESTIC_CACHE_DIR \
         -u RESTIC_FLEET_ENV_NAME -u REPO_LOCK_FILE \
         PATH="${MOCK_BIN}:${PATH}" \
@@ -1473,13 +1474,13 @@ EOF
         bash -c '
             set -euo pipefail
             source "$1"
-            source "$2"
+            restic-fleet::common::source_env_file "$2"
             printf "1:%s|%s|%s|%s\n" \
                 "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" \
                 "${REPO_LOCK_FILE:-<empty>}" "${RESTIC_CACHE_DIR-<unset>}"
-            source "$3"
+            restic-fleet::common::source_env_file "$3"
             printf "2:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
-            source "$4"
+            restic-fleet::common::source_env_file "$4"
             printf "3:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
             for _v in _env_file_name _derived_env_name _lock_dir _cache_user _lookup_base _secrets_loaded; do
                 if [[ -n "${!_v+x}" ]]; then
@@ -1487,7 +1488,7 @@ EOF
                     exit 1
                 fi
             done
-            for _f in _load_and_export_secret _cleanup_env; do
+            for _f in _load_and_export_secret _cleanup_env _load_keyring_env; do
                 if declare -F "${_f}" >/dev/null 2>&1; then
                     printf "LEAKED_FN=%s\n" "${_f}" >&2
                     exit 1

@@ -1,6 +1,8 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Live PostgreSQL backup for a containerized instance under Podman or Docker (explicit database list).
 # Execution mode: Unattended as the container owner (no sudo).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 # Run rootless podman via systemd-user (with lingering enabled), or root / systemd-system for
 # rootful podman or docker (the docker group grants root-equivalent access).
 #
@@ -22,30 +24,23 @@
 
 # Edit these container defaults directly here if your container or maintenance database differs.
 # `_pg_admin_db` is the maintenance database used for `pg_dumpall`; override `POSTGRES_DB` if different.
-_container_runtime="${CONTAINER_RUNTIME:-podman}"
-_pg_container="${POSTGRES_CONTAINER:-postgres}"
-_pg_user="${POSTGRES_USER:-postgres}"
-_pg_admin_db="${POSTGRES_DB:-postgres}"
+local _container_runtime="${CONTAINER_RUNTIME:-podman}"
+local _pg_container="${POSTGRES_CONTAINER:-postgres}"
+local _pg_user="${POSTGRES_USER:-postgres}"
+local _pg_admin_db="${POSTGRES_DB:-postgres}"
 
-restic-fleet::common::require_cmd "${_container_runtime}" || {
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
-    return 1
-}
+restic-fleet::common::require_cmd "${_container_runtime}" || return 1
 
 # --- 2. Stage globals and explicit database dumps ---
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
-restic-fleet::backup::create_stage_dir "postgres-podman-${_pg_container}" || {
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
-    return 1
-}
+restic-fleet::backup::create_stage_dir "postgres-podman-${_pg_container}" || return 1
 
 # Dump cluster roles and tablespaces once before dumping individual databases.
 if ! "${_container_runtime}" exec "${_pg_container}" \
     pg_dumpall -U "${_pg_user}" -l "${_pg_admin_db}" --globals-only \
     >"${BACKUP_STAGE_DIR}/globals.sql"; then
     printf 'ERROR: Failed to dump PostgreSQL globals from container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
     return 1
 fi
 
@@ -55,7 +50,6 @@ if ! "${_container_runtime}" exec "${_pg_container}" \
     pg_dump -U "${_pg_user}" --format=plain --no-owner --clean --if-exists -- appdb \
     >"${BACKUP_STAGE_DIR}/appdb.sql"; then
     printf 'ERROR: Failed to dump PostgreSQL database "appdb" from container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
     return 1
 fi
 
@@ -63,17 +57,14 @@ if ! "${_container_runtime}" exec "${_pg_container}" \
     pg_dump -U "${_pg_user}" --format=plain --no-owner --clean --if-exists -- analytics \
     >"${BACKUP_STAGE_DIR}/analytics.sql"; then
     printf 'ERROR: Failed to dump PostgreSQL database "analytics" from container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
     return 1
 fi
 
-unset _container_runtime _pg_container _pg_user _pg_admin_db
-
 # --- 3. Build standard Restic arguments ---
 
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 # Passing `-` tells preview that no exclude file is used.
-restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 restic-fleet::backup::build_standard_args \
     --conf-name postgres-podman \
-    "${BACKUP_STAGE_DIR}"
+    "${BACKUP_STAGE_DIR}" || return 1

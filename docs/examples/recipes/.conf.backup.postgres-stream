@@ -1,7 +1,9 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Live PostgreSQL cluster backup streamed straight into Restic with zero local staging disk.
 # Execution mode: Manual interactive run (regular user with sudo) or root-enabled service
 #   (systemd-system / systemd-219).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 #
 # Privilege and sudo notes:
 #   `sudo -u postgres` is kept for local Unix socket peer authentication.
@@ -25,12 +27,10 @@
 #   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres-stream and schedule `--instance postgres-stream-<env>`.
 
 # Plain uncompressed SQL lets Restic deduplicate unchanged blocks across snapshots.
-_host_name="$(restic-fleet::common::host_name)"
-restic-fleet::backup::detect_os_tags
-restic-fleet::backup::build_standard_args --conf-name postgres-stream || {
-    unset _host_name
-    return 1
-}
+local _host_name
+_host_name="$(restic-fleet::common::host_name)" || return 1
+restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::build_standard_args --conf-name postgres-stream || return 1
 
 BACKUP_ARGS_BACKUP+=(
     --stdin-filename "postgres-${_host_name}-all.sql"
@@ -38,5 +38,3 @@ BACKUP_ARGS_BACKUP+=(
     --
     sudo -u postgres pg_dumpall --clean --if-exists
 )
-
-unset _host_name

@@ -1,6 +1,8 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Manual privileged backup specification for /root, /opt, and /etc.
 # Execution mode: Manual interactive run (regular user; not unattended without NOPASSWD or a root service).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 #
 # Purpose and usage:
 #   Run as your regular user (not via `sudo restic-fleet`):
@@ -40,8 +42,9 @@
 #     sharing the same .env.restic.<env> stay unprivileged.
 #   - Keeping the allowlist, folders, and exclude files self-contained makes
 #     manual runs from a fresh shell reproducible with no reliance on
-#     pre-exported caller variables. Unsetting temporary _... helpers at the
-#     end prevents leaking state back into restic-fleet.
+#     pre-exported caller variables. `restic-fleet` sources this file inside a
+#     function scope, so top-level `local` `_...` variables are freed on every
+#     return path without leaking into the caller.
 #   - `check`, `prune`, `copy`, and `stats` do not load .conf.backup.* files;
 #     if they also need elevated access (or must touch a root-owned cache),
 #     configure REPO_RESTIC_CMD in .env.restic.<env> or set a dedicated cache
@@ -55,7 +58,7 @@
 # BACKUP_PRUNE_MODE="forget"
 
 # 1. Detect the host OS name and version tags without sourcing host files.
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 
 # 2. Preview included and excluded top-level entries for each target directory.
 #    For /root, pass --home /root so $HOME patterns (and unset XDG_*_HOME
@@ -66,21 +69,18 @@ restic-fleet::backup::preview --sudo /etc "${RESTIC_FLEET_CONFIG_DIR}/lst.exclud
 
 # 3. Build standard backup, compare, forget, and stats argument arrays using
 #    repeatable --exclude-file flags (appended in order using --iexclude-file).
-_backup_folders=(/root /opt /etc)
+local -a _backup_folders=(/root /opt /etc)
 restic-fleet::backup::build_standard_args \
     --conf-name system \
     --exclude-file "${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.root" \
     --exclude-file "${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.opt" \
     --exclude-file "${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.etc" \
-    "${_backup_folders[@]}" || {
-    unset _backup_folders
-    return 1
-}
+    "${_backup_folders[@]}" || return 1
 
 # 4. Preserve only the repository, backend, and cache variables needed by
 #    `restic` under `sudo` (no spaces or quotes). Add extra keys such as
 #    RESTIC_PASSWORD_FILE, RESTIC_PASSWORD_COMMAND, AWS_*, or B2_* if used.
-_preserve_env="RESTIC_REPOSITORY,RESTIC_PASSWORD"
+local _preserve_env="RESTIC_REPOSITORY,RESTIC_PASSWORD"
 _preserve_env+=",RESTIC_REST_USERNAME,RESTIC_REST_PASSWORD"
 _preserve_env+=",RESTIC_CACHE_DIR,RESTIC_PROGRESS_FPS"
 _preserve_env+=",RCLONE_MULTI_THREAD_STREAMS,RCLONE_CONFIG"
@@ -89,5 +89,3 @@ _preserve_env+=",RCLONE_IGNORE_INODE,RCLONE_TPSLIMIT"
 # No `export` is needed: restic-fleet reads REPO_RESTIC_CMD in-process after
 # sourcing this file.
 REPO_RESTIC_CMD="sudo --preserve-env=${_preserve_env} restic"
-
-unset _backup_folders _preserve_env

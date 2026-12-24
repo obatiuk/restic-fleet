@@ -512,6 +512,13 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # Returns:
     #   0 on success; 1 if assert_decrypted or check_file_perms fails; otherwise
     #   the sourced file's exit code.
+    # Source a file in a dedicated scope with zero named locals so top-level
+    # local declarations inside the file cannot shadow loader variables.
+    _common::source_file() {
+        # shellcheck disable=SC1090
+        source "$1"
+    }
+
     restic-fleet::common::source_env_file() {
         local file="$1"
         local err_msg="${2:-}"
@@ -527,8 +534,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         esac
         export -n MQTT_PASSWORD
         set -a
-        # shellcheck disable=SC1090
-        source "${file}" || exit_code=$?
+        _common::source_file "${file}" || exit_code=$?
         if [[ "${had_allexport}" -eq 0 ]]; then
             set +a
         fi
@@ -2739,8 +2745,7 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
         [[ "${_file}" == */* ]] || _file="./${_file}"
         restic-fleet::common::assert_decrypted "${_file}" || return 1
         restic-fleet::common::check_file_perms "${_file}" code || return 1
-        # shellcheck disable=SC1090
-        source "${_file}"
+        _common::source_file "${_file}"
     }
 
     # Layer repository env and mode-specific config files, then parse REPO_RESTIC_CMD.
@@ -3469,6 +3474,7 @@ Commands:
   check    Run a locked Restic repository integrity check
   copy     Replicate snapshots from a source repository into a target repository
   doctor   Run read-only environment, library, tool, and manifest diagnostics
+  exec     Source an env file with restic-fleet helpers and run a command
   prune    Run a locked Restic repository prune with optional verification/stats
   stats    Collect buffered raw-data repository statistics and next-run telemetry
   units    Manage cross-platform systemd and launchd scheduler units
@@ -5475,6 +5481,198 @@ _doctor::cmd() {
 }
 
 ###############################################################################
+# Subcommand: exec
+###############################################################################
+
+# Print usage text for restic-fleet exec.
+_exec::usage() {
+    cat <<'EOF'
+Usage: restic-fleet exec --env-file <path> [options] -- <command> [args...]
+       restic-fleet exec --env <name|path> [options] -- <command> [args...]
+       restic-fleet exec <env|path> [options] -- <command> [args...]
+
+Source an environment file with restic-fleet helpers loaded and run a command
+with those exported variables while keeping MQTT_PASSWORD in-process only.
+Supports top-level `local` variables inside sourced env files.
+
+Options:
+  --env-file <path>     Explicit path to an environment file
+  --env <name|path>     Environment name (.env.restic.<name>) or file path
+  --config-dir <dir>    Directory holding .env.restic.<name> for bare env names
+                        (defaults to RESTIC_FLEET_CONFIG_DIR,
+                        XDG/HOME/.config/restic-fleet, or /etc/restic-fleet)
+  -q, --quiet           Suppress informational output and warnings (keep errors)
+  -v, --verbose         Print timestamped progress lines to stderr
+  -h, --help            Show this help message and exit
+
+Arguments after '--' are passed verbatim to <command>.
+EOF
+}
+
+# Source a validated env file with restic-fleet helpers and execute a command.
+_exec::cmd() {
+    local _config_dir_opt=""
+    local _env_file_opt=""
+    local _env_opt=""
+    local _env_pos=""
+    local _env_pos_set=0
+    local _saw_sep=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --)
+                shift
+                _saw_sep=1
+                break
+                ;;
+            --config-dir=* | --env-file=* | --env=*)
+                set -- "${1%%=*}" "${1#*=}" "${@:2}"
+                ;;
+        esac
+        case "$1" in
+            -q | --quiet)
+                RESTIC_FLEET_QUIET=1
+                RESTIC_FLEET_VERBOSE=0
+                export RESTIC_FLEET_QUIET RESTIC_FLEET_VERBOSE
+                shift
+                ;;
+            -v | --verbose)
+                RESTIC_FLEET_VERBOSE=1
+                RESTIC_FLEET_QUIET=0
+                export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
+                shift
+                ;;
+            -h | --help)
+                _exec::usage
+                exit 0
+                ;;
+            --config-dir)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _config_dir_opt="$2"
+                shift 2
+                ;;
+            --env-file)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _env_file_opt="$2"
+                shift 2
+                ;;
+            --env)
+                restic-fleet::common::require_opt_value "$1" "$#" "${2:-}" || exit 1
+                _env_opt="$2"
+                shift 2
+                ;;
+            -*)
+                restic-fleet::common::err "Unknown option: $1"
+                exit 1
+                ;;
+            *)
+                if [[ "${_env_pos_set}" -eq 1 ]]; then
+                    restic-fleet::common::err \
+                        "Unexpected argument: $1 (use '-- <command> [args...]' to separate the command)."
+                    exit 1
+                fi
+                _env_pos="$1"
+                _env_pos_set=1
+                shift
+                ;;
+        esac
+    done
+
+    if [[ "${_saw_sep}" -eq 0 || $# -eq 0 ]]; then
+        restic-fleet::common::err \
+            "exec requires '-- <command> [args...]' (for example: restic-fleet exec primary -- restic snapshots)."
+        exit 1
+    fi
+
+    local _sources=0
+    [[ -n "${_env_file_opt}" ]] && _sources=$((_sources + 1))
+    [[ -n "${_env_opt}" ]] && _sources=$((_sources + 1))
+    [[ "${_env_pos_set}" -eq 1 ]] && _sources=$((_sources + 1))
+    if [[ "${_sources}" -gt 1 ]]; then
+        restic-fleet::common::err "Cannot combine --env-file, --env, or a positional env argument."
+        exit 1
+    fi
+    if [[ "${_sources}" -eq 0 ]]; then
+        restic-fleet::common::err "exec requires --env-file, --env, or an env name/path."
+        exit 1
+    fi
+
+    local _env_file=""
+    local _cfg_dir=""
+    local _target=""
+    if [[ -n "${_env_file_opt}" ]]; then
+        if [[ -n "${_config_dir_opt}" ]]; then
+            restic-fleet::common::err "exec does not allow combining --config-dir with --env-file."
+            exit 1
+        fi
+        _env_file="${_env_file_opt}"
+    else
+        if [[ -n "${_env_opt}" ]]; then
+            _target="${_env_opt}"
+        else
+            _target="${_env_pos}"
+        fi
+        if [[ -z "${_target}" ]]; then
+            restic-fleet::common::err "exec requires a non-empty env name or file path."
+            exit 1
+        fi
+        if [[ "${_target}" == */* ]]; then
+            if [[ -n "${_config_dir_opt}" ]]; then
+                restic-fleet::common::err "exec does not allow combining --config-dir with an env file path."
+                exit 1
+            fi
+            _env_file="${_target}"
+        elif [[ -n "${_config_dir_opt}" ]]; then
+            _config::validate_safe_name "env" "${_target}" || exit 1
+            _cfg_dir="$(restic-fleet::common::strip_slashes "${_config_dir_opt}")"
+            if [[ ! -d "${_cfg_dir}" ]]; then
+                restic-fleet::common::err "Config directory does not exist: ${_cfg_dir}"
+                exit 1
+            fi
+            _env_file="${_cfg_dir}/.env.restic.${_target}"
+        elif [[ -f "${_target}" ]]; then
+            _env_file="${_target}"
+        else
+            _config::validate_safe_name "env" "${_target}" || exit 1
+            _cfg_dir="${RESTIC_FLEET_CONFIG_DIR:-}"
+            if [[ -z "${_cfg_dir}" ]]; then
+                _cfg_dir="$(restic-fleet::common::default_config_dir 2>/dev/null || true)"
+            fi
+            if [[ -z "${_cfg_dir}" ]]; then
+                restic-fleet::common::err \
+                    "exec requires --config-dir or an env file path (no default config directory found)."
+                exit 1
+            fi
+            _cfg_dir="$(restic-fleet::common::strip_slashes "${_cfg_dir}")"
+            _env_file="${_cfg_dir}/.env.restic.${_target}"
+        fi
+    fi
+
+    if ! command -v "$1" >/dev/null 2>&1; then
+        restic-fleet::common::err "Command not found: $1"
+        exit 127
+    fi
+
+    _config::require_file "${_env_file}" \
+        "exec requires --env-file, --env, or an env name/path." \
+        "Environment file not found" || exit 1
+
+    RESTIC_FLEET_ENV_FILE="${_env_file}"
+    RESTIC_FLEET_ENV_NAME="$(_config::derive_env_name "${_env_file}")" || exit 1
+    export RESTIC_FLEET_ENV_NAME
+    RESTIC_FLEET_CONFIG_DIR="$(restic-fleet::common::strip_slashes "$(dirname -- "${_env_file}")")"
+
+    _config::install_temp_cleanup_trap
+    restic-fleet::common::log_verbose --scope core "Sourcing environment file: ${_env_file}"
+    restic-fleet::common::source_env_file "${_env_file}" || exit $?
+
+    local _rc=0
+    restic-fleet::common::log_verbose --scope core "Executing command: $1"
+    "$@" || _rc=$?
+    exit "${_rc}"
+}
+
+###############################################################################
 # Subcommand: units
 ###############################################################################
 
@@ -5554,6 +5752,7 @@ main() {
                 check) _check::usage ;;
                 copy) _copy::usage ;;
                 doctor) _doctor::usage ;;
+                exec) _exec::usage ;;
                 prune) _prune::usage ;;
                 stats) _stats::usage ;;
                 units) _cli::cmd_units --help ;;
@@ -5568,6 +5767,7 @@ main() {
         check) _check::cmd "$@" ;;
         copy) _copy::cmd "$@" ;;
         doctor) _doctor::cmd "$@" ;;
+        exec) _exec::cmd "$@" ;;
         prune) _prune::cmd "$@" ;;
         stats) _stats::cmd "$@" ;;
         units) _cli::cmd_units "$@" ;;

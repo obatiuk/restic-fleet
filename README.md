@@ -259,26 +259,36 @@ Next, create `~/.config/restic-fleet/.conf.backup.home`, following
 [`docs/examples/fedora-desktop/.conf.backup.home`](docs/examples/fedora-desktop/.conf.backup.home):
 
 ```bash
+# shellcheck shell=bash disable=SC2034,SC2168
 # Delete expired snapshots and reclaim disk space right after each backup on a single-host repository.
 # Switch to "forget" once multiple hosts share this repository so daily runs only mark old snapshots.
 BACKUP_PRUNE_MODE="forget-prune"
-_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
-restic-fleet::backup::detect_os_tags
-restic-fleet::backup::preview "${HOME}" "${_exclude_file}"
+local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
+
+restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::preview "${HOME}" "${_exclude_file}" || return 1
 restic-fleet::backup::build_standard_args \
     --conf-name home \
     --exclude-file "${_exclude_file}" \
-    "${HOME}"
-
-unset _exclude_file
+    "${HOME}" || return 1
 ```
 
 Those three built-in `restic-fleet::backup::*` calls do the repetitive work for you with no extra `source` line: they
 tag snapshots with your operating system, print a sorted `[+]` and `[-]` preview of which top-level folders are
 included or skipped as shown in [4. Run your first backup by hand](#4-run-your-first-backup-by-hand), and fill in the
-`BACKUP_ARGS_*` `Bash` indexed arrays. Using indexed arrays keeps paths containing spaces intact and sets up standard
-daily, weekly, monthly, and yearly snapshot retention automatically.
+`BACKUP_ARGS_*` `Bash` indexed arrays. Because `restic-fleet` sources `.conf.backup.*` and `.env.*` files inside a
+function scope with zero named local variables, top-level `local` variables stay private, cannot shadow loader state,
+and are freed automatically on every return path without wrapper functions or manual `unset` lists. Adding `SC2168` to
+the line-1 `# shellcheck shell=bash disable=SC2034,SC2168` directive silences standalone `shellcheck` errors on
+top-level `local` when linting configs directly. Using indexed arrays keeps paths containing spaces intact and sets up
+standard daily, weekly, monthly, and yearly snapshot retention automatically.
+
+Never run `source` directly in an interactive shell on `.env.*` files that declare top-level `local` variables or call
+`restic-fleet::*` helpers, because interactive shells run outside a function scope and lack preloaded helpers. Run
+ad-hoc commands through `restic-fleet exec <env|path> -- <command> [args...]` instead, and optionally add the
+`declare -F` guard shown in [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring)
+so accidental sourcing prints the exact `restic-fleet exec` command rather than a raw `Bash` error.
 
 If you ever want complete manual control, skip those helper calls and assign `BACKUP_ARGS_BACKUP`,
 `BACKUP_ARGS_COMPARE`, `BACKUP_ARGS_FORGET`, and `BACKUP_ARGS_STATS` directly; both styles are shown in the
@@ -290,6 +300,10 @@ Before turning on a timer, preview the backup and retention rules with `--dry-ru
 and confirm everything connects cleanly without writing data, triggering hooks, sending alerts, or publishing `MQTT`
 updates. Note that `forget --dry-run` only previews against existing snapshots because no new snapshot is created.
 Once the preview looks right, run the live backup:
+
+> [!WARNING]
+> Run `--dry-run` first to confirm backup scope, connectivity, and retention preview before running a live backup.
+> Live `restic-fleet backup` applies `forget` or `forget --prune` immediately with no deletion cap.
 
 ```bash
 # Step 1: Preview first without changing the repository, sending alerts, or publishing MQTT.
@@ -351,6 +365,11 @@ restic-fleet::job::check \
 
 Now render and validate the native scheduler files into a temporary directory first without touching live services,
 then install them, enable them, and show when they will run next:
+
+> [!WARNING]
+> `restic-fleet units install` and `enable` have no `--dry-run` flag and change live scheduler files and timers
+> immediately. Run `restic-fleet units render --output-dir <dir>` first, and verify every scheduled backup or prune
+> job with `--dry-run` before enabling timers.
 
 ```bash
 # Step 1: Preview rendered unit files without changing host services.
@@ -437,6 +456,11 @@ There are two easy ways to keep a second offsite copy:
   with `restic-fleet::job::copy`. Because `--from` reads the exact same `.env.restic.primary` file you already use,
   there is no duplicate source configuration to maintain.
 
+> [!WARNING]
+> Test new backup configurations with `restic-fleet backup --dry-run` before scheduling them. `restic-fleet copy`
+> has no `--dry-run` flag because upstream `restic copy` does not support it, so verify your `--tag` and `--host`
+> filters before enabling a copy job.
+
 ```bash
 restic-fleet::job::backup \
     --schedule daily \
@@ -462,6 +486,11 @@ Staggering start windows across hosts keeps remote storage calm; see
 
 If you manage several machines from an infrastructure [Git](https://git-scm.com/) repository, add `restic-fleet` as a
 read-only submodule so every host runs the exact same pinned version:
+
+> [!WARNING]
+> `restic-fleet units install` and `enable` have no `--dry-run` flag and modify live scheduler state immediately.
+> Preview unit files with `restic-fleet units render --output-dir <dir>` and test backups and prunes with `--dry-run`
+> before enabling timers on shared repositories.
 
 ```bash
 make -C vendor/restic-fleet install PREFIX=/usr/local
@@ -591,8 +620,9 @@ terminal; on headless servers, use `chmod 600` files or `git-crypt` instead.
 
 - [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring) - Reads repository URLs and
   passwords via [`secret-tool`](https://gitlab.gnome.org/GNOME/libsecret), deriving the lookup name automatically from
-  the `.env.restic.<env>` filename suffix using preloaded `restic-fleet::*` helpers. For interactive shell use, run
-  `source "$(command -v restic-fleet)"` first.
+  the `.env.restic.<env>` filename suffix using preloaded `restic-fleet::*` helpers. For ad-hoc interactive commands,
+  run them through `restic-fleet exec`, for example `restic-fleet exec primary -- restic snapshots` or by passing the
+  env file path directly.
 
 #### Live Host PostgreSQL Backups
 
@@ -716,11 +746,28 @@ Synology DSM 6 Task Scheduler entries:
 | `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`                                               |
 | `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`, `-n`/`--dry-run`                                                                |
 | `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                                            |
+| `restic-fleet exec`   | Sources an env file with helpers loaded and runs a command         | `--env-file`, `--env <name\|path>`, `--config-dir`, `-- <cmd> [args...]`                                      |
 | `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                                             |
 | `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`                          |
 
-To browse snapshots or restore files interactively, source `.env.restic.<env>` and follow Restic's
-[Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide.
+To browse snapshots or restore files interactively, run commands through `restic-fleet exec` with an env name or file
+path instead of running `source` directly in your shell, and follow Restic's
+[Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide. `restic-fleet exec` keeps
+`MQTT_PASSWORD` unexported, loads `restic-fleet::*` helpers automatically, enforces permission and `git-crypt` checks,
+and sources the file inside a function scope so top-level `local` variables work without leaking:
+
+```bash
+# Resolve an environment name inside your config directory.
+restic-fleet exec primary -- restic snapshots
+
+# Or pass an explicit file path directly.
+restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots --no-lock
+```
+
+For `.env.*` files that rely on `restic-fleet::*` helpers or top-level `local`, start with `# shellcheck shell=bash
+disable=SC2034,SC2168` and add a `declare -F` guard like
+[`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring) so accidental interactive
+sourcing fails clearly with the `restic-fleet exec` command to run instead.
 
 ### Exit Codes
 

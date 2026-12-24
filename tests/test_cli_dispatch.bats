@@ -17,6 +17,7 @@ setup() {
         assert_output --partial "  check"
         assert_output --partial "  copy"
         assert_output --partial "  doctor"
+        assert_output --partial "  exec"
         assert_output --partial "  prune"
         assert_output --partial "  stats"
         assert_output --partial "  units"
@@ -26,6 +27,11 @@ setup() {
     run --separate-stderr "${FLEET_BIN}" help backup
     assert_success
     assert_output --partial "Usage: restic-fleet backup"
+    refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" help exec
+    assert_success
+    assert_output --partial "Usage: restic-fleet exec"
     refute_stderr
 }
 
@@ -324,4 +330,164 @@ EOF
     run --separate-stderr "${FLEET_BIN}" -q
     assert_failure 1
     assert_stderr --partial "ERROR: Missing command."
+}
+
+@test "cli-dispatch: Verify restic-fleet exec resolves env name or path, keeps MQTT_PASSWORD unexported, cleans temp files, and preserves exit code" {
+    local _home="${BATS_TEST_TMPDIR}/exec-home"
+    local _cfg="${_home}/.config/restic-fleet"
+    local _other_cfg="${BATS_TEST_TMPDIR}/exec-other"
+    local _tmp_marker="${BATS_TEST_TMPDIR}/exec-temp-marker"
+    mkdir -p "${_cfg}" "${_other_cfg}"
+
+    cat >"${_cfg}/.env.restic.primary" <<EOF
+local -a _parts=("alice" "primary")
+local _secret_local="should-not-persist"
+RESTIC_REPOSITORY="sftp:\${_parts[0]}@backup.example.com:/srv/\${_parts[1]}"
+RESTIC_PASSWORD="synthetic-password"
+MQTT_PASSWORD="synthetic-broker-password"
+printf 'temp\n' >"${_tmp_marker}"
+restic-fleet::config::register_temp_file "${_tmp_marker}"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.primary"
+
+    cat >"${_other_cfg}/.env.restic.primary" <<'EOF'
+RESTIC_REPOSITORY="sftp:alice@other.example.com:/srv/primary"
+RESTIC_PASSWORD="other-password"
+EOF
+    chmod 0600 "${_other_cfg}/.env.restic.primary"
+
+    # 1. Default config dir + bare env name; -- passes flags verbatim; temp file removed on exit
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${_home}" \
+        "${FLEET_BIN}" exec primary -- "${BASH}" -c \
+        'printf "repo=%s\npwd=%s\nmqtt=%s\nenv_name=%s\narg1=%s\narg2=%s\n" \
+            "${RESTIC_REPOSITORY:-}" "${RESTIC_PASSWORD:-}" "${MQTT_PASSWORD:-UNSET}" \
+            "${RESTIC_FLEET_ENV_NAME:-}" "$1" "$2"' \
+        _ --help --no-lock
+    assert_success
+    assert_line "repo=sftp:alice@backup.example.com:/srv/primary"
+    assert_line "pwd=synthetic-password"
+    assert_line "mqtt=UNSET"
+    assert_line "env_name=primary"
+    assert_line "arg1=--help"
+    assert_line "arg2=--no-lock"
+    refute_stderr
+    assert [ ! -e "${_tmp_marker}" ]
+
+    # 2. Explicit --config-dir with --env name overrides default config dir
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${_home}" \
+        "${FLEET_BIN}" exec --config-dir "${_other_cfg}" --env primary -- \
+        "${BASH}" -c 'printf "%s\n" "${RESTIC_REPOSITORY}"'
+    assert_success
+    assert_output "sftp:alice@other.example.com:/srv/primary"
+    refute_stderr
+
+    # 3. Direct positional path, --env <path>, and --env-file <path> all work without HOME config dir
+    local _form
+    for _form in "pos" "env" "env-file"; do
+        case "${_form}" in
+            pos)
+                run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${BATS_TEST_TMPDIR}" \
+                    "${FLEET_BIN}" exec "${_other_cfg}/.env.restic.primary" -- \
+                    "${BASH}" -c 'printf "%s\n" "${RESTIC_REPOSITORY}"'
+                ;;
+            env)
+                run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${BATS_TEST_TMPDIR}" \
+                    "${FLEET_BIN}" exec --env "${_other_cfg}/.env.restic.primary" -- \
+                    "${BASH}" -c 'printf "%s\n" "${RESTIC_REPOSITORY}"'
+                ;;
+            env-file)
+                run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${BATS_TEST_TMPDIR}" \
+                    "${FLEET_BIN}" exec --env-file "${_other_cfg}/.env.restic.primary" -- \
+                    "${BASH}" -c 'printf "%s\n" "${RESTIC_REPOSITORY}"'
+                ;;
+        esac
+        assert_success
+        assert_output "sftp:alice@other.example.com:/srv/primary"
+        refute_stderr
+    done
+
+    # 4. Bare existing filename in CWD resolves directly as a path
+    run --separate-stderr "${BASH}" -c '
+        cd "$1"
+        exec env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="$2" \
+            "$3" exec .env.restic.primary -- "$4" -c "printf \"%s\n\" \"\${RESTIC_REPOSITORY}\""
+    ' _ "${_other_cfg}" "${BATS_TEST_TMPDIR}" "${FLEET_BIN}" "${BASH}"
+    assert_success
+    assert_output "sftp:alice@other.example.com:/srv/primary"
+    refute_stderr
+
+    # 5. Child command exit code is preserved verbatim
+    run --separate-stderr "${FLEET_BIN}" exec "${_other_cfg}/.env.restic.primary" -- \
+        "${BASH}" -c 'exit 42'
+    assert_failure 42
+    refute_stderr
+
+    # 6. Verbose mode logs scope without printing secret values
+    run --separate-stderr "${FLEET_BIN}" exec -v "${_other_cfg}/.env.restic.primary" -- true
+    assert_success
+    assert_stderr --partial "[core]"
+    refute_stderr --partial "other-password"
+}
+
+@test "cli-dispatch: Verify restic-fleet exec rejects invalid flags, missing files, unsafe perms, and missing commands" {
+    local _cfg="${BATS_TEST_TMPDIR}/exec-errors"
+    local _empty_home="${BATS_TEST_TMPDIR}/exec-empty-home"
+    mkdir -p "${_cfg}" "${_empty_home}"
+
+    cat >"${_cfg}/.env.restic.good" <<'EOF'
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/good"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.good"
+
+    cat >"${_cfg}/.env.restic.world" <<'EOF'
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/world"
+EOF
+    chmod 0666 "${_cfg}/.env.restic.world"
+
+    run --separate-stderr "${FLEET_BIN}" exec -- true
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.good" true
+    assert_failure 1
+    assert_stderr --partial "-- <command>"
+
+    run --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.good" --
+    assert_failure 1
+    assert_stderr --partial "-- <command>"
+
+    run --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.missing" -- true
+    assert_failure 1
+    assert_stderr --partial "Environment file not found"
+
+    run --separate-stderr "${FLEET_BIN}" exec --env-file "${_cfg}/.env.restic.good" --config-dir "${_cfg}" -- true
+    assert_failure 1
+    assert_stderr --partial "--config-dir"
+
+    run --separate-stderr "${FLEET_BIN}" exec --env-file "${_cfg}/.env.restic.good" --env good -- true
+    assert_failure 1
+    assert_stderr --partial "Cannot combine"
+
+    run --separate-stderr "${FLEET_BIN}" exec --config-dir "${_cfg}" "${_cfg}/.env.restic.good" -- true
+    assert_failure 1
+    assert_stderr --partial "--config-dir"
+
+    run --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.world" -- true
+    assert_failure 1
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr env -u RESTIC_FLEET_CONFIG_DIR -u XDG_CONFIG_HOME HOME="${_empty_home}" \
+        "${FLEET_BIN}" exec good -- true
+    assert_failure 1
+    assert_stderr --partial "--config-dir"
+
+    # Missing command fails before sourcing env file
+    local _side_effect="${BATS_TEST_TMPDIR}/exec-should-not-run"
+    cat >"${_cfg}/.env.restic.sideeffect" <<EOF
+printf 'ran\n' >"${_side_effect}"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.sideeffect"
+    run -127 --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.sideeffect" -- nonexistent_restic_fleet_cmd_xyz
+    assert_stderr --partial "Command not found: nonexistent_restic_fleet_cmd_xyz"
+    assert [ ! -e "${_side_effect}" ]
 }

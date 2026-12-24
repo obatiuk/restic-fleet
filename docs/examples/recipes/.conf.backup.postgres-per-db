@@ -2,6 +2,8 @@
 # Live PostgreSQL per-database backup staged in a private folder (works on any Restic version).
 # Execution mode: Manual interactive run (regular user with sudo) or root-enabled service
 #   (systemd-system / systemd-219).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (add `SC2168` to line 1 for standalone shellcheck if you use top-level `local`).
 #
 # Privilege and sudo notes:
 #   `sudo -u postgres` is kept for local Unix socket peer authentication.

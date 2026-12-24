@@ -1,6 +1,8 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Backup specification for $HOME on a Fedora desktop.
 # Execution mode: Unattended (systemd-user, regular user; no sudo).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 # Copy to ~/.config/restic-fleet/.conf.backup.home and pair with an `.env.restic.<env>` file
 # using `--instance home-<env>`.
 
@@ -9,19 +11,17 @@
 BACKUP_PRUNE_MODE="forget-prune"
 
 # Path to the exclude list sitting next to this config file inside RESTIC_FLEET_CONFIG_DIR.
-_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
+local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
 # 1. Detect the host OS (for example `fedora` and `fedora:42`) for automatic snapshot tagging.
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 
 # 2. Print a readable `[+]` included / `[-]` excluded preview of top-level folders in $HOME.
-restic-fleet::backup::preview "${HOME}" "${_exclude_file}"
+restic-fleet::backup::preview "${HOME}" "${_exclude_file}" || return 1
 
 # 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `home`
 #    with default retention (10 last, 7 daily, 4 weekly, 12 monthly, 5 yearly, keeping `keep`).
 restic-fleet::backup::build_standard_args \
     --conf-name home \
     --exclude-file "${_exclude_file}" \
-    "${HOME}"
-
-unset _exclude_file
+    "${HOME}" || return 1

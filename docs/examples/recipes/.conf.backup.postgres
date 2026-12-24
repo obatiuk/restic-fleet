@@ -1,7 +1,9 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Live PostgreSQL full-cluster backup staged in a private folder (works on any Restic version).
 # Execution mode: Manual interactive run (regular user with sudo) or root-enabled service
 #   (systemd-system / systemd-219).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 #
 # Privilege and sudo notes:
 #   `sudo -u postgres` is kept for local Unix socket peer authentication.
@@ -24,11 +26,9 @@
 #   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres and schedule it with `--instance postgres-<env>`.
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
-_host_name="$(restic-fleet::common::host_name)"
-restic-fleet::backup::create_stage_dir postgres || {
-    unset _host_name
-    return 1
-}
+local _host_name
+_host_name="$(restic-fleet::common::host_name)" || return 1
+restic-fleet::backup::create_stage_dir postgres || return 1
 
 # Dump the entire PostgreSQL cluster as plain SQL so Restic can deduplicate across snapshots.
 # `--clean --if-exists` includes DROP statements for cleaner restores.
@@ -38,19 +38,16 @@ if ! {
     sudo -u postgres pg_dumpall --clean --if-exists
 } >"${BACKUP_STAGE_DIR}/postgres-${_host_name}-all.sql"; then
     printf 'ERROR: Failed to dump PostgreSQL cluster with pg_dumpall.\n' >&2
-    unset _host_name
     return 1
 fi
 
 # Tag snapshots with this host's operating system name and version.
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 
 # Print a summary of the staged SQL file before uploading (`-` means no exclude file).
-restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 
 # Populate standard backup, compare, prune, and snapshot-stats argument arrays for `postgres`.
 restic-fleet::backup::build_standard_args \
     --conf-name postgres \
-    "${BACKUP_STAGE_DIR}"
-
-unset _host_name
+    "${BACKUP_STAGE_DIR}" || return 1

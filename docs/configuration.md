@@ -153,11 +153,14 @@ REPO_RESTIC_CMD="sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD,RESTIC_CA
 ```
 
 > [!TIP]
-> If you also run `source ~/.config/restic-fleet/.env.restic.primary` interactively for manual `restic snapshots` or
-> `restic restore` commands, plain-variable `.env.restic.<env>` files work standalone when you provide a default path
-> fallback such as `"${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/rclone.conf"`. Helper-based recipes (such as
-> `docs/examples/recipes/.env.restic.keyring`) require `source "$(command -v restic-fleet)"` first when sourced
-> interactively.
+> For interactive `restic snapshots` or `restic restore` commands, prefer `restic-fleet exec` over manually running
+> `source` in your shell: pass an env name (for example `restic-fleet exec primary -- restic snapshots`) or a direct
+> file path (for example `restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots`).
+> `restic-fleet exec` preloads `restic-fleet::*` helpers, isolates top-level `local` variables, enforces decryption
+> and permission checks, and keeps `MQTT_PASSWORD` unexported. If you still `source` a plain-variable file directly,
+> provide a default path fallback such as `"${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/rclone.conf"`; files using
+> top-level `local` or `restic-fleet::*` helpers (such as `docs/examples/recipes/.env.restic.keyring`) must run
+> through `restic-fleet`.
 
 ## 2. Shared `MQTT` Environment (`.env.mqtt.<env>` / `REPO_MQTT_ENV_FILE`)
 

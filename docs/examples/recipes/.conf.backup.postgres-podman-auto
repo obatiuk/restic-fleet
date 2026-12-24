@@ -1,6 +1,8 @@
-# shellcheck shell=bash disable=SC2034
+# shellcheck shell=bash disable=SC2034,SC2168
 # Live PostgreSQL backup for a containerized instance with dynamic non-template database discovery.
 # Execution mode: Unattended as the container owner (no sudo).
+# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
+# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
 # Run rootless podman via systemd-user (with lingering enabled), or root / systemd-system for
 # rootful podman or docker (the docker group grants root-equivalent access).
 #
@@ -20,56 +22,48 @@
 
 # --- 1. Container settings ---
 
-_container_runtime="${CONTAINER_RUNTIME:-podman}"
-_pg_container="${POSTGRES_CONTAINER:-postgres}"
-_pg_user="${POSTGRES_USER:-postgres}"
-_pg_admin_db="${POSTGRES_DB:-postgres}"
+local _container_runtime="${CONTAINER_RUNTIME:-podman}"
+local _pg_container="${POSTGRES_CONTAINER:-postgres}"
+local _pg_user="${POSTGRES_USER:-postgres}"
+local _pg_admin_db="${POSTGRES_DB:-postgres}"
 
-restic-fleet::common::require_cmd "${_container_runtime}" || {
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
-    return 1
-}
+restic-fleet::common::require_cmd "${_container_runtime}" || return 1
 
 # --- 2. Stage globals and discover databases ---
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
-restic-fleet::backup::create_stage_dir "postgres-podman-auto-${_pg_container}" || {
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
-    return 1
-}
+restic-fleet::backup::create_stage_dir "postgres-podman-auto-${_pg_container}" || return 1
 
 # Dump cluster roles and tablespaces once before dumping individual databases.
 if ! "${_container_runtime}" exec "${_pg_container}" \
     pg_dumpall -U "${_pg_user}" -l "${_pg_admin_db}" --globals-only \
     >"${BACKUP_STAGE_DIR}/globals.sql"; then
     printf 'ERROR: Failed to dump PostgreSQL globals from container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db
     return 1
 fi
 
 # Query PostgreSQL for all non-template databases (`-A` unaligned, `-t` tuples only, `-c` SQL query).
 # Capture via command substitution so non-zero `psql` exits fail closed.
-_sql="SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;"
-_db_list=""
+local _sql="SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;"
+local _db_list=""
 if ! _db_list="$(
     "${_container_runtime}" exec "${_pg_container}" \
         psql -U "${_pg_user}" -d "${_pg_admin_db}" -A -t -c "${_sql}"
 )"; then
     printf 'ERROR: Failed to list PostgreSQL databases from container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db _sql _db_list
     return 1
 fi
 
 if [[ -z "${_db_list}" ]]; then
     printf 'ERROR: No PostgreSQL databases found to back up in container "%s".\n' "${_pg_container}" >&2
-    unset _container_runtime _pg_container _pg_user _pg_admin_db _sql _db_list
     return 1
 fi
 
-mapfile -t _pg_databases <<<"${_db_list}"
+local -a _pg_databases=()
+mapfile -t _pg_databases <<<"${_db_list}" || return 1
 
 # Dump each discovered database to its own plain SQL file.
-_db=""
+local _db=""
 for _db in "${_pg_databases[@]}"; do
     [[ -n "${_db}" ]] || continue
     if ! "${_container_runtime}" exec "${_pg_container}" \
@@ -77,18 +71,15 @@ for _db in "${_pg_databases[@]}"; do
         >"${BACKUP_STAGE_DIR}/${_db}.sql"; then
         printf 'ERROR: Failed to dump PostgreSQL database "%s" from container "%s".\n' \
             "${_db}" "${_pg_container}" >&2
-        unset _container_runtime _pg_container _pg_user _pg_admin_db _sql _db_list _pg_databases _db
         return 1
     fi
 done
 
-unset _container_runtime _pg_container _pg_user _pg_admin_db _sql _db_list _pg_databases _db
-
 # --- 3. Build standard Restic arguments ---
 
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 # Passing `-` tells preview that no exclude file is used.
-restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 restic-fleet::backup::build_standard_args \
     --conf-name postgres-podman-auto \
-    "${BACKUP_STAGE_DIR}"
+    "${BACKUP_STAGE_DIR}" || return 1

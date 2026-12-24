@@ -2251,3 +2251,88 @@ EOF
     assert_success
     assert_output "${_cli_cfg}"
 }
+
+@test "common-config: Verify top-level local variables in env and conf files do not shadow loader locals or leak" {
+    local _cfg="${BATS_TEST_TMPDIR}/local-isolation"
+    mkdir -p "${_cfg}"
+
+    cat >"${_cfg}/.env.restic.ok" <<'EOF'
+local file="shadow-file"
+local err_msg="shadow-err"
+local had_allexport=9
+local exit_code=99
+local -a _arr=(alpha beta)
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/${_arr[0]}"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.ok"
+
+    cat >"${_cfg}/.env.restic.fail" <<'EOF'
+local file="shadow-file"
+local err_msg="shadow-err"
+local exit_code=0
+return 7
+EOF
+    chmod 0600 "${_cfg}/.env.restic.fail"
+
+    cat >"${_cfg}/.conf.backup.ok" <<'EOF'
+local _file="shadow-conf"
+local _tmp="scoped-value"
+BACKUP_PRUNE_MODE="forget"
+CAPTURED_TMP="${_tmp}"
+EOF
+    chmod 0644 "${_cfg}/.conf.backup.ok"
+
+    cat >"${_cfg}/.conf.backup.fail" <<'EOF'
+local _file="shadow-conf"
+return 5
+EOF
+    chmod 0644 "${_cfg}/.conf.backup.fail"
+
+    # 1. source_env_file returns 0 even when env declares local exit_code=99, and drops all locals
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        restic-fleet::common::source_env_file "$2" "outer error"
+        printf "repo=%s\n" "${RESTIC_REPOSITORY}"
+        for _v in file err_msg had_allexport exit_code _arr; do
+            if [[ -n "${!_v+x}" ]]; then
+                printf "LEAKED=%s\n" "${_v}" >&2
+                exit 1
+            fi
+        done
+    ' _ "${CONFIG_LIB}" "${_cfg}/.env.restic.ok"
+    assert_success
+    assert_output "repo=sftp:alice@backup.example.com:/srv/alpha"
+    refute_stderr
+
+    # 2. source_env_file preserves non-zero return and outer err_msg even when env declares local err_msg
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        restic-fleet::common::source_env_file "$2" "outer error"
+    ' _ "${CONFIG_LIB}" "${_cfg}/.env.restic.fail"
+    assert_failure 7
+    assert_stderr --partial "outer error"
+    refute_stderr --partial "shadow-err"
+
+    # 3. _config::source_conf_file exposes globals and drops top-level locals
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        _config::source_conf_file "$2"
+        printf "mode=%s tmp=%s\n" "${BACKUP_PRUNE_MODE}" "${CAPTURED_TMP}"
+        for _v in _file _tmp; do
+            if [[ -n "${!_v+x}" ]]; then
+                printf "LEAKED=%s\n" "${_v}" >&2
+                exit 1
+            fi
+        done
+    ' _ "${CONFIG_LIB}" "${_cfg}/.conf.backup.ok"
+    assert_success
+    assert_output "mode=forget tmp=scoped-value"
+    refute_stderr
+
+    # 4. _config::source_conf_file preserves non-zero return code
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        _config::source_conf_file "$2"
+    ' _ "${CONFIG_LIB}" "${_cfg}/.conf.backup.fail"
+    assert_failure 5
+}
