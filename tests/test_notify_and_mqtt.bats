@@ -1138,3 +1138,44 @@ EOF
     assert_success
     assert_stderr --partial "Notification command failed (exit 13)."
 }
+
+@test "notify-mqtt: Verify verbose publish logs [mqtt] topic, retain flag, state or byte length without leaking payload" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/verbose-pub-bin"
+    local _log="${BATS_TEST_TMPDIR}/verbose-pub.log"
+    local _stdin="${BATS_TEST_TMPDIR}/verbose-pub.stdin"
+    _make_mqtt_mocks "${_mock_bin}" "${_log}" "${_stdin}"
+
+    # 1. Retained arbitrary payload logs byte length only (never payload text)
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        PATH="${_mock_bin}:${PATH}" \
+        RESTIC_FLEET_VERBOSE="1" \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::mqtt::publish -r "homeassistant/device/test/stats" "sensitive-body"
+            restic-fleet::mqtt::publish -r "homeassistant/device/test/state" '\''{"state":"Running"}'\''
+            restic-fleet::mqtt::publish "homeassistant/device/test/clear" ""
+        ' _ "${MQTT_LIB}"
+    assert_success
+    refute_output
+    assert_stderr --partial "[mqtt] published homeassistant/device/test/stats (retained, 14B)"
+    assert_stderr --partial "[mqtt] published homeassistant/device/test/state (retained, Running)"
+    assert_stderr --partial "[mqtt] published homeassistant/device/test/clear (not retained, empty)"
+    refute_stderr --partial "sensitive-body"
+
+    # 2. Quiet mode suppresses verbose publish logs
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        PATH="${_mock_bin}:${PATH}" \
+        RESTIC_FLEET_VERBOSE="1" \
+        RESTIC_FLEET_QUIET="1" \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            restic-fleet::mqtt::publish -r "homeassistant/device/test/state" '\''{"state":"Idle"}'\''
+        ' _ "${MQTT_LIB}"
+    assert_success
+    refute_output
+    refute_stderr
+}

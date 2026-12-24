@@ -1062,3 +1062,34 @@ EOF
     refute_output
     assert_stderr --partial "Connecting...............   30s [online]"
 }
+
+@test "hooks: Verify verbose mode emits [hooks] scope and ok durations without leaking MQTT payload" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/verbose-hooks-bin"
+    local _log="${BATS_TEST_TMPDIR}/verbose-hooks.log"
+    _make_hook_mocks "${_mock_bin}" "${_log}"
+
+    _run_hook restic-fleet::hooks::run_preflight \
+        PATH="${_mock_bin}:${PATH}" \
+        RESTIC_FLEET_VERBOSE="1" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        REPO_PREFLIGHT_MQTT="true" \
+        MQTT_PREFLIGHT_TOPIC="status/uplink" \
+        MQTT_PREFLIGHT_CMD="cat >/dev/null" \
+        MOCK_MQTT_PAYLOAD="secret-payload-value" \
+        REPO_PREFLIGHT_CMD="true"
+    assert_success
+    assert_stderr --partial "[hooks] Checking network connectivity (nm-online -q)..."
+    assert_stderr --partial "[hooks] nm-online ok ("
+    assert_stderr --partial "[hooks] Checking MQTT pre-flight topic..."
+    assert_stderr --partial "[hooks] MQTT pre-flight ok ("
+    assert_stderr --partial "[hooks] Running custom pre-flight command..."
+    assert_stderr --partial "[hooks] custom pre-flight command ok ("
+    refute_stderr --partial "secret-payload-value"
+
+    _run_hook restic-fleet::hooks::run_post_verify \
+        RESTIC_FLEET_VERBOSE="1" \
+        REPO_POST_VERIFY_CMD="true"
+    assert_success
+    assert_stderr --partial "[hooks] Running post-upload verification command..."
+    assert_stderr --partial "[hooks] post-upload verification command ok ("
+}

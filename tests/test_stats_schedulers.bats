@@ -1466,3 +1466,41 @@ EOF
     assert_failure 2
     assert_stderr --partial "ERROR:"
 }
+
+@test "stats-schedulers: Verify verbose stats emits flat [scope] tags for core, hooks, mqtt, scheduler, and restic" {
+    _setup_stats_case
+    local _nm_bin="${CASE_DIR}/nm-scope-bin"
+    mkdir -p "${_nm_bin}"
+    write_exec "${_nm_bin}/nm-online" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    ln -sf "${MOCK_BIN}/systemctl" "${_nm_bin}/systemctl" 2>/dev/null || true
+    cat >>"${CASE_CFG}/.env.restic.primary-infra" <<'EOF'
+REPO_MQTT_ENABLED="true"
+MQTT_HOST="broker.example.com"
+REPO_PREFLIGHT_NM_ONLINE="true"
+EOF
+
+    run --separate-stderr _run_stats \
+        PATH="${_nm_bin}:${MOCK_BIN}:${PATH}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --backup-conf-name srv \
+        --output=json \
+        -v
+    assert_success
+    assert_stderr --partial "[core] extensions loaded: hooks, mqtt"
+    assert_stderr --partial "[core] extension loaded: scheduler"
+    assert_stderr --partial "[hooks] Checking network connectivity (nm-online -q)..."
+    assert_stderr --partial "[hooks] nm-online ok ("
+    assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/config (retained,"
+    assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/stats_state (retained, Running)"
+    assert_stderr --partial "[scheduler] Querying scheduler next run for srv-primary-infra..."
+    assert_stderr --partial "[scheduler] queried next run for srv-primary-infra:"
+    assert_stderr --partial "[restic] Running restic stats (raw-data)"
+    assert_stderr --partial "[restic] restic stats ok ("
+    assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/stats (retained,"
+    assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/stats_state (retained, Idle)"
+    assert_stderr --partial "[core] Finished stats"
+    assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
+}

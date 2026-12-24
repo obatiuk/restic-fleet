@@ -111,13 +111,20 @@ _hooks::preflight_nm_online() {
         read -r -d '' -a _nm_args <<<"${REPO_PREFLIGHT_NM_ONLINE_ARGS}" || true
     fi
 
+    local _nm_args_desc=""
+    if [[ "${#_nm_args[@]}" -gt 0 ]]; then
+        _nm_args_desc=" ${_nm_args[*]}"
+    fi
+
     local _rc=0
-    restic-fleet::common::log_verbose "Checking network connectivity (nm-online)..."
+    local _t0="${SECONDS}"
+    restic-fleet::common::log_verbose --scope hooks "Checking network connectivity (nm-online${_nm_args_desc})..."
     nm-online ${_nm_args[@]+"${_nm_args[@]}"} >&2 || _rc=$?
     if [[ "${_rc}" -ne 0 ]]; then
         restic-fleet::common::err "Pre-flight nm-online check failed (exit ${_rc})."
         return "${_rc}"
     fi
+    restic-fleet::common::log_verbose --scope hooks "nm-online ok ($((SECONDS - _t0))s)"
 }
 
 # Run the opt-in retained MQTT topic pre-flight gate via a shell check command.
@@ -164,7 +171,8 @@ _hooks::preflight_mqtt() {
 
     restic-fleet::mqtt::resolve_args || return 1
 
-    restic-fleet::common::log_verbose "Checking MQTT pre-flight topic..."
+    local _t0="${SECONDS}"
+    restic-fleet::common::log_verbose --scope hooks "Checking MQTT pre-flight topic..."
     local _topic="${MQTT_PREFLIGHT_TOPIC:-}"
     local _check_cmd="${MQTT_PREFLIGHT_CMD:-}"
 
@@ -219,6 +227,7 @@ _hooks::preflight_mqtt() {
         restic-fleet::common::err "Pre-flight MQTT check failed for topic '${_topic}' (exit ${_cmd_rc})."
         return "${_cmd_rc}"
     fi
+    restic-fleet::common::log_verbose --scope hooks "MQTT pre-flight ok ($((SECONDS - _t0))s)"
 }
 
 # Run an optional shell command via "${BASH:-bash} -c" in a secret-scoped subshell.
@@ -255,7 +264,11 @@ _hooks::preflight_cmd() {
         return 1
     fi
     if [[ -n "${REPO_PREFLIGHT_CMD:-}" ]]; then
-        restic-fleet::common::log_verbose "Running custom pre-flight command..."
+        local _t0="${SECONDS}"
+        restic-fleet::common::log_verbose --scope hooks "Running custom pre-flight command..."
+        _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}" || return $?
+        restic-fleet::common::log_verbose --scope hooks "custom pre-flight command ok ($((SECONDS - _t0))s)"
+        return 0
     fi
     _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}"
 }
@@ -286,6 +299,13 @@ restic-fleet::hooks::run_post_verify() {
     if [[ -n "${1+x}" ]]; then
         restic-fleet::common::err "Unexpected argument for restic-fleet::hooks::run_post_verify: ${1:-}"
         return 1
+    fi
+    if [[ -n "${REPO_POST_VERIFY_CMD:-}" ]]; then
+        local _t0="${SECONDS}"
+        restic-fleet::common::log_verbose --scope hooks "Running post-upload verification command..."
+        _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}" || return $?
+        restic-fleet::common::log_verbose --scope hooks "post-upload verification command ok ($((SECONDS - _t0))s)"
+        return 0
     fi
     _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}"
 }

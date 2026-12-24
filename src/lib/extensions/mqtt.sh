@@ -385,6 +385,20 @@ restic-fleet::mqtt::run_client() {
     return "${_rc}"
 }
 
+# Format a safe publish detail label without exposing arbitrary payload contents.
+_mqtt::format_publish_detail() {
+    local _payload="${1-}"
+    local LC_ALL=C
+
+    if [[ -z "${_payload}" ]]; then
+        printf 'empty'
+    elif [[ "${_payload}" =~ ^\{\"state\":\"(Running|Idle|Partial|Failure|Skipped)\"\}$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%sB' "${#_payload}"
+    fi
+}
+
 # Publish one message to an MQTT topic via mosquitto_pub.
 # Returns 0 immediately when REPO_MQTT_ENABLED is not "true" (before parsing
 # options or checking PATH). Calls mqtt::init after validating arguments and
@@ -484,6 +498,15 @@ restic-fleet::mqtt::publish() {
     if [[ "${_rc}" -ne 0 ]]; then
         restic-fleet::common::err "Failed to publish MQTT message to topic '${_topic}' (exit ${_rc})."
         return "${_rc}"
+    fi
+    if [[ "${RESTIC_FLEET_VERBOSE:-0}" == "1" && "${RESTIC_FLEET_QUIET:-0}" != "1" ]]; then
+        local _retain_label="not retained"
+        if [[ "${_retain}" -eq 1 ]]; then
+            _retain_label="retained"
+        fi
+        local _detail=""
+        _detail="$(_mqtt::format_publish_detail "${_payload}")"
+        restic-fleet::common::log_verbose --scope mqtt "published ${_topic} (${_retain_label}, ${_detail})"
     fi
 }
 
