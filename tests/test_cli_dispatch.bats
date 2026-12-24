@@ -481,13 +481,28 @@ EOF
     assert_failure 1
     assert_stderr --partial "--config-dir"
 
-    # Missing command fails before sourcing env file
-    local _side_effect="${BATS_TEST_TMPDIR}/exec-should-not-run"
-    cat >"${_cfg}/.env.restic.sideeffect" <<EOF
-printf 'ran\n' >"${_side_effect}"
-EOF
-    chmod 0600 "${_cfg}/.env.restic.sideeffect"
-    run -127 --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.sideeffect" -- nonexistent_restic_fleet_cmd_xyz
+    # Missing command still exits 127 after sourcing env file
+    run -127 --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.good" -- nonexistent_restic_fleet_cmd_xyz
     assert_stderr --partial "Command not found: nonexistent_restic_fleet_cmd_xyz"
-    assert [ ! -e "${_side_effect}" ]
+}
+
+@test "cli-dispatch: Regression: restic-fleet exec honors PATH updated by env file before command lookup" {
+    local _cfg="${BATS_TEST_TMPDIR}/exec-path-cfg"
+    local _tool_bin="${BATS_TEST_TMPDIR}/exec-custom-bin"
+    mkdir -p "${_cfg}" "${_tool_bin}"
+
+    write_exec "${_tool_bin}/rf_custom_tool" <<'EOF'
+#!/usr/bin/env bash
+printf 'CUSTOM_TOOL_OK:%s\n' "${RESTIC_REPOSITORY:-}"
+EOF
+    cat >"${_cfg}/.env.restic.custompath" <<EOF
+PATH="${_tool_bin}:\${PATH}"
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/custom"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.custompath"
+
+    run --separate-stderr "${FLEET_BIN}" exec "${_cfg}/.env.restic.custompath" -- rf_custom_tool
+    assert_success
+    assert_output "CUSTOM_TOOL_OK:sftp:alice@backup.example.com:/srv/custom"
+    refute_stderr
 }

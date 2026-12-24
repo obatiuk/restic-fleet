@@ -988,7 +988,7 @@ EOF
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${_enc_src}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
     assert_equal "$(cat "${MOCK_LOG}")" ""
 
     # 6. Empty source RESTIC_REPOSITORY fails loudly even when target RESTIC_REPOSITORY is set
@@ -1120,14 +1120,14 @@ EOF
     run --separate-stderr _run_copy \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
         --from-env-file "${CASE_CFG}/.env.restic.primary-infra" \
-        --tag srv --tag=linux \
-        --host myhost --host=otherhost
+        --tag srv --tag=linux --tag=-dash-tag \
+        --host myhost --host=otherhost --host=-dash-host
     assert_success
     run cat "${MOCK_LOG}"
     local _exp="RESTIC(copy|repo=rclone:cloud:/restic/cloud-infra"
     _exp+="|from=sftp:alice@backup.example.com:/srv/restic/primary-infra):"
-    _exp+="[--retry-lock][30m][copy][--tag][srv][--tag][linux]"
-    _exp+="[--host][myhost][--host][otherhost][--verbose][--limit-upload][5000]"
+    _exp+="[--retry-lock][30m][copy][--tag=srv][--tag=linux][--tag=-dash-tag]"
+    _exp+="[--host=myhost][--host=otherhost][--host=-dash-host][--verbose][--limit-upload][5000]"
     assert_output --partial "${_exp}"
 
     # 2. REPO_RETRY_LOCK override
@@ -1648,6 +1648,71 @@ EOF
     assert_failure 1
     assert_stderr --partial "RESTIC_REPOSITORY is empty after loading source environment file"
     assert_equal "$(cat "${MOCK_LOG}")" ""
+}
+
+@test "check-prune: Verify --from-env-file loads once before target env in isolation without clobbering target vars" {
+    local _order_log="${CASE_DIR}/load-order.log"
+    local _src_seen="${CASE_DIR}/src-seen.txt"
+    local _dst_seen="${CASE_DIR}/dst-seen.txt"
+    local _env_dump="${CASE_DIR}/sec09-env.txt"
+
+    cat >"${CASE_CFG}/.env.restic.sec09-src" <<EOF
+printf 'source\n' >>"${_order_log}"
+printf 'SRC_MQTT=%s\n' "\${MQTT_PASSWORD:-<unset>}" >"${_src_seen}"
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/restic/sec09-src"
+RESTIC_PASSWORD="sec09-src-password"
+RESTIC_PASSWORD_FILE="/tmp/sec09-src.pass"
+RESTIC_PASSWORD_COMMAND="echo sec09-src"
+RESTIC_KEY_HINT="sec09-src-hint"
+MQTT_PASSWORD="source-evil-mqtt"
+MY_SHARED_VAR="source-evil-val"
+EXTRA_LEAKED_VAR="should-not-leak"
+EOF
+    chmod 0600 "${CASE_CFG}/.env.restic.sec09-src"
+
+    cat >"${CASE_CFG}/.env.restic.sec09-dst" <<EOF
+printf 'target\n' >>"${_order_log}"
+printf 'DST_FROM_REPO=%s\n' "\${RESTIC_FROM_REPOSITORY:-<unset>}" >"${_dst_seen}"
+RESTIC_REPOSITORY="rclone:cloud:/restic/sec09-dst"
+RESTIC_PASSWORD="sec09-dst-password"
+MY_SHARED_VAR="target-val"
+MQTT_PASSWORD="target-mqtt-pass"
+EOF
+    chmod 0600 "${CASE_CFG}/.env.restic.sec09-dst"
+
+    local _dump_cmd="printf 'SHARED=%s\nLEAKED=%s\nFROM_REPO=%s\nFROM_PASS=%s\n"
+    _dump_cmd+="FROM_PFILE=%s\nFROM_PCMD=%s\nFROM_KHINT=%s\n' "
+    _dump_cmd+="\"\${MY_SHARED_VAR:-<unset>}\" \"\${EXTRA_LEAKED_VAR:-<unset>}\" "
+    _dump_cmd+="\"\${RESTIC_FROM_REPOSITORY:-<unset>}\" \"\${RESTIC_FROM_PASSWORD:-<unset>}\" "
+    _dump_cmd+="\"\${RESTIC_FROM_PASSWORD_FILE:-<unset>}\" \"\${RESTIC_FROM_PASSWORD_COMMAND:-<unset>}\" "
+    _dump_cmd+="\"\${RESTIC_FROM_KEY_HINT:-<unset>}\" > '${_env_dump}'"
+
+    run --separate-stderr _run_copy \
+        MQTT_PASSWORD="caller-mqtt-secret" \
+        MOCK_RESTIC_ON_COPY_CMD="${_dump_cmd}" \
+        --env-file "${CASE_CFG}/.env.restic.sec09-dst" \
+        --from-env-file "${CASE_CFG}/.env.restic.sec09-src"
+    assert_success
+
+    run cat "${_order_log}"
+    assert_output - <<'EOF'
+source
+target
+EOF
+    run cat "${_src_seen}"
+    assert_output "SRC_MQTT=<unset>"
+    run cat "${_dst_seen}"
+    assert_output "DST_FROM_REPO=<unset>"
+    run cat "${_env_dump}"
+    assert_output - <<'EOF'
+SHARED=target-val
+LEAKED=<unset>
+FROM_REPO=sftp:alice@backup.example.com:/srv/restic/sec09-src
+FROM_PASS=sec09-src-password
+FROM_PFILE=/tmp/sec09-src.pass
+FROM_PCMD=echo sec09-src
+FROM_KHINT=sec09-src-hint
+EOF
 }
 
 @test "check-prune: Regression: restic-fleet check keeps REPO_ARGS_CHECK spaces intact and rejects strings" {

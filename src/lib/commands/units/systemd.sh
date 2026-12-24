@@ -105,6 +105,12 @@ _systemd::escape_env_value() {
     printf '%s' "${_val}"
 }
 
+# Strict variant escaping backslashes, double quotes, and every literal '%' as '%%'
+# so values that must remain literal never undergo systemd specifier expansion.
+_systemd::escape_env_value_strict() {
+    _systemd::escape_env_value "${1:-}" 1
+}
+
 # Return 0 if multiline unit snippet $1 has a line matching anchored ERE $2.
 _systemd::has_directive() {
     grep -qE "^[[:space:]]*$2" <<<"$1"
@@ -356,7 +362,8 @@ _systemd::build_exec_prefix() {
         _prefix="${SCHED_EXEC_WRAPPER} "
     fi
     if [[ "${_use_flock}" == "true" && -n "${SCHED_FLOCK_FILE}" ]]; then
-        _prefix="${_prefix}$(_systemd::format_arg "${SCHED_FLOCK_BIN}") $(_systemd::format_arg "${SCHED_FLOCK_FILE}") "
+        _prefix="${_prefix}$(_systemd::format_arg "${SCHED_FLOCK_BIN//%/%%}")"
+        _prefix+=" $(_systemd::format_arg "${SCHED_FLOCK_FILE//%/%%}") "
     fi
     printf '%s' "${_prefix}"
 }
@@ -885,13 +892,17 @@ restic-fleet::units::systemd::render() {
     _DECLARED_TARGETS_COLLECTED=0
     local _stage="$1"
     local _tmpl_dir="${_UNITS_DIR}/templates/systemd"
-    local _unit_extra_svc _unit_extra_tmr _svc_env _svc_wd="" _svc_timeout _svc_pre="" _svc_extra _install_sec
-    local _unit_after_line="" _exec_prefix_main _exec_prefix_stats _cfg_dir_arg _env_file_arg
+    local _unit_extra_svc _unit_extra_tmr _svc_env _svc_rt_dir="" _svc_wd="" _svc_timeout _svc_pre=""
+    local _svc_extra _install_sec
+    local _unit_after_line="" _exec_prefix_main _exec_prefix_stats _cfg_dir_arg _env_file_arg _bin_dir_esc
     local _i _type
 
     _unit_extra_svc="$(_systemd::build_service_unit_extra "${SYSTEMD_UNIT_EXTRA}")"
     _unit_extra_tmr="$(_systemd::build_unit_extra "${SYSTEMD_TIMER_UNIT_EXTRA}")"
     _svc_env="$(_systemd::build_service_env "template")"
+    if [[ "${SCHED_BACKEND}" == "systemd-system" ]]; then
+        _svc_rt_dir="RuntimeDirectory=restic-fleet"
+    fi
     if [[ -n "${SCHED_WORKING_DIR}" ]]; then
         _svc_wd="WorkingDirectory=${SCHED_WORKING_DIR}"
     fi
@@ -910,8 +921,9 @@ restic-fleet::units::systemd::render() {
 
     _exec_prefix_main="$(_systemd::build_exec_prefix "true")"
     _exec_prefix_stats="$(_systemd::build_exec_prefix "false")"
-    _cfg_dir_arg="$(_systemd::format_arg "${SCHED_CONFIG_DIR}")"
-    _env_file_arg="$(_systemd::format_arg "${SCHED_CONFIG_DIR}/.env.restic.%i")"
+    _bin_dir_esc="${_BIN_DIR//%/%%}"
+    _cfg_dir_arg="$(_systemd::format_arg "${SCHED_CONFIG_DIR//%/%%}")"
+    _env_file_arg="$(_systemd::format_arg "${SCHED_CONFIG_DIR//%/%%}/.env.restic.%i")"
 
     for _type in backup check prune copy; do
         local -a _idxs=()
@@ -950,12 +962,13 @@ restic-fleet::units::systemd::render() {
 
         TMPL_UNIT_AFTER="${_unit_after_line}" \
             TMPL_UNIT_EXTRA="${_unit_extra_svc}" \
+            TMPL_SERVICE_RUNTIME_DIR="${_svc_rt_dir}" \
             TMPL_SERVICE_WORKING_DIR="${_svc_wd}" \
             TMPL_SERVICE_ENVIRONMENT="${_svc_env}" \
             TMPL_SERVICE_TIMEOUT="${_svc_timeout}" \
             TMPL_SERVICE_EXEC_START_PRE="${_svc_pre}" \
             TMPL_EXEC_PREFIX="${_exec_prefix_main}" \
-            TMPL_BIN_DIR="${_BIN_DIR}" \
+            TMPL_BIN_DIR="${_bin_dir_esc}" \
             TMPL_CONFIG_DIR="${_cfg_dir_arg}" \
             TMPL_ENV_FILE="${_env_file_arg}" \
             TMPL_EXEC_EXTRA_ARGS="${_tmpl_extra_args}" \
@@ -978,7 +991,7 @@ restic-fleet::units::systemd::render() {
                 _dropin_body="$(
                     _units_dsl::append_line "${_dropin_body}" \
                         "Environment=\"RESTIC_FLEET_COPY_FROM_ENV_FILE=$(
-                            _systemd::escape_env_value "${SCHED_CONFIG_DIR}/.env.restic.${_JOB_FROM_ENV[_idx]}"
+                            _systemd::escape_env_value_strict "${SCHED_CONFIG_DIR}/.env.restic.${_JOB_FROM_ENV[_idx]}"
                         )\""
                 )"
             fi
@@ -1012,7 +1025,7 @@ restic-fleet::units::systemd::render() {
             if [[ "${_all_same_extra}" -eq 0 && -n "${_per_job_extra_str[_k]}" ]] ||
                 [[ "${_inst_prefix}" != "${_exec_prefix_main}" ]]; then
                 _dropin_body="$(_units_dsl::append_line "${_dropin_body}" "ExecStart=")"
-                local _exec_line="ExecStart=${_inst_prefix}${_BIN_DIR}/restic-fleet ${_type}"
+                local _exec_line="ExecStart=${_inst_prefix}${_bin_dir_esc}/restic-fleet ${_type}"
                 if [[ "${_type}" == "backup" ]]; then
                     _exec_line+=" --config-dir ${_cfg_dir_arg} --instance %i${_inst_extra}"
                 else
@@ -1044,11 +1057,12 @@ restic-fleet::units::systemd::render() {
             fi
             TMPL_UNIT_AFTER="${_stats_after}" \
                 TMPL_UNIT_EXTRA="${_unit_extra_svc}" \
+                TMPL_SERVICE_RUNTIME_DIR="${_svc_rt_dir}" \
                 TMPL_SERVICE_WORKING_DIR="${_svc_wd}" \
                 TMPL_SERVICE_ENVIRONMENT="${_svc_env}" \
                 TMPL_SERVICE_TIMEOUT="${_svc_timeout}" \
                 TMPL_EXEC_PREFIX="${_exec_prefix_stats}" \
-                TMPL_BIN_DIR="${_BIN_DIR}" \
+                TMPL_BIN_DIR="${_bin_dir_esc}" \
                 TMPL_CONFIG_DIR="${_cfg_dir_arg}" \
                 TMPL_SERVICE_EXTRA="${_svc_extra}" \
                 TMPL_STATS_WANTED_BY="${SYSTEMD_STATS_WANTED_BY}" \
@@ -1196,6 +1210,7 @@ restic-fleet::units::systemd::render() {
         TMPL_DESCRIPTION="${_cdesc}" \
             TMPL_UNIT_AFTER="${_unit_after_line}" \
             TMPL_UNIT_EXTRA="${_unit_extra_svc}" \
+            TMPL_SERVICE_RUNTIME_DIR="${_svc_rt_dir}" \
             TMPL_SERVICE_WORKING_DIR="${_cwd}" \
             TMPL_SERVICE_ENVIRONMENT="${_cenv}" \
             TMPL_SERVICE_TIMEOUT="${_ctimeout}" \

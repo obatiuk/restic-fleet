@@ -8,6 +8,7 @@
 #   check    Run a locked Restic repository integrity check
 #   copy     Replicate snapshots from a source repository into a target repository
 #   doctor   Run read-only environment, extension, tool, and manifest diagnostics
+#   exec     Run an arbitrary command with an environment file loaded
 #   prune    Run a locked Restic repository prune with optional verification/stats
 #   stats    Collect buffered raw-data repository statistics and next-run telemetry
 #   units    Delegate to the optional cross-platform systemd/launchd unit manager
@@ -496,21 +497,21 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         command -v "${bin}" 2>/dev/null
     }
 
-    # Verify plaintext and permissions, then source an env file with allexport (set -a).
-    # Prepends "./" to bare filenames so Bash source does not search PATH, rejects
-    # git-crypt ciphertext and world-writable files/directories (warning on
-    # group-writable or group/world-readable secrets) before evaluating any code,
-    # restores the caller's prior allexport state so set -a never leaks outward,
-    # and un-exports MQTT_PASSWORD so broker passwords stay in-process only.
+    # Verify plaintext and permissions, then source an env file with set +a so
+    # top-level local variables stay unexported even for child commands invoked
+    # inside the file. Afterward, export created or modified non-local scalar
+    # variables (except MQTT_PASSWORD and shell internals), and restore the
+    # caller's prior allexport state.
     # Arguments:
     #   $1  Path to the env file to source.
     #   $2  Optional error message logged only when sourcing exits non-zero.
     # Side effects:
-    #   Evaluates file contents in the current shell and exports assigned variables
-    #   (except MQTT_PASSWORD, which is kept in-process via export -n) so child
-    #   processes inherit repository settings without broker credentials.
+    #   Evaluates file contents in the current shell and exports assigned or
+    #   modified non-local variables (except MQTT_PASSWORD, kept in-process via
+    #   export -n) so child processes inherit repository settings without
+    #   broker credentials or private local values.
     # Returns:
-    #   0 on success; 1 if assert_decrypted or check_file_perms fails; otherwise
+    #   0 on success; 1 if assert_not_binary or check_file_perms fails; otherwise
     #   the sourced file's exit code.
     # Source a file in a dedicated scope with zero named locals so top-level
     # local declarations inside the file cannot shadow loader variables.
@@ -520,30 +521,69 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     }
 
     restic-fleet::common::source_env_file() {
-        local file="$1"
-        local err_msg="${2:-}"
-        local had_allexport=0
-        local exit_code=0
+        local _rf_se_file="$1"
+        local _rf_se_err_msg="${2:-}"
+        local _rf_se_had_allexport=0
+        local _rf_se_exit_code=0
+        local -A _rf_se_before=()
+        local _rf_se_name=""
+        local _rf_se_decl=""
+        local _rf_se_flags=""
+        local _rf_se_before_flags=""
 
-        [[ "${file}" == */* ]] || file="./${file}"
-        restic-fleet::common::assert_decrypted "${file}" || return 1
-        restic-fleet::common::check_file_perms "${file}" secret || return 1
+        [[ "${_rf_se_file}" == */* ]] || _rf_se_file="./${_rf_se_file}"
+        restic-fleet::common::assert_not_binary "${_rf_se_file}" || return 1
+        restic-fleet::common::check_file_perms "${_rf_se_file}" secret || return 1
+
+        while IFS= read -r _rf_se_name; do
+            _rf_se_decl="$(declare -p "${_rf_se_name}" 2>/dev/null)" || continue
+            _rf_se_before["${_rf_se_name}"]="${_rf_se_decl}"
+        done < <(compgen -v)
 
         case "$-" in
-            *a*) had_allexport=1 ;;
+            *a*) _rf_se_had_allexport=1 ;;
         esac
         export -n MQTT_PASSWORD
-        set -a
-        _common::source_file "${file}" || exit_code=$?
-        if [[ "${had_allexport}" -eq 0 ]]; then
-            set +a
+        set +a
+        _common::source_file "${_rf_se_file}" || _rf_se_exit_code=$?
+        if [[ "${_rf_se_had_allexport}" -eq 1 ]]; then
+            set -a
+        fi
+        if [[ "${_rf_se_exit_code}" -eq 0 ]]; then
+            while IFS= read -r _rf_se_name; do
+                case "${_rf_se_name}" in
+                    _rf_se_* | MQTT_PASSWORD | BASH* | FUNCNAME | LINENO | SECONDS | RANDOM | SRANDOM | \
+                        EPOCHSECONDS | EPOCHREALTIME | PIPESTATUS | UID | EUID | PPID | GROUPS | OSTYPE | \
+                        MACHTYPE | HOSTTYPE | DIRSTACK | OPTIND | OPTARG | REPLY | SHELLOPTS | \
+                        COMP_* | READLINE_* | HISTCMD | IFS | PWD | OLDPWD | _)
+                        continue
+                        ;;
+                esac
+                _rf_se_decl="$(declare -p "${_rf_se_name}" 2>/dev/null)" || continue
+                _rf_se_flags="${_rf_se_decl#declare }"
+                _rf_se_flags="${_rf_se_flags%% *}"
+                case "${_rf_se_flags}" in
+                    -*x* | -*a* | -*A* | -*r* | -*n*) continue ;;
+                esac
+                if [[ -n "${_rf_se_before[${_rf_se_name}]+x}" ]]; then
+                    _rf_se_before_flags="${_rf_se_before[${_rf_se_name}]#declare }"
+                    _rf_se_before_flags="${_rf_se_before_flags%% *}"
+                    case "${_rf_se_before_flags}" in
+                        -*x*) continue ;;
+                    esac
+                fi
+                if [[ -z "${_rf_se_before[${_rf_se_name}]+x}" ||
+                    "${_rf_se_before[${_rf_se_name}]}" != "${_rf_se_decl}" ]]; then
+                    export "${_rf_se_name?}"
+                fi
+            done < <(compgen -v)
         fi
         export -n MQTT_PASSWORD
 
-        if [[ "${exit_code}" -ne 0 && -n "${err_msg}" ]]; then
-            restic-fleet::common::err "${err_msg}"
+        if [[ "${_rf_se_exit_code}" -ne 0 && -n "${_rf_se_err_msg}" ]]; then
+            restic-fleet::common::err "${_rf_se_err_msg}"
         fi
-        return "${exit_code}"
+        return "${_rf_se_exit_code}"
     }
 
     # Return 0 when NetworkManager nm-online pre-flight gating is enabled.
@@ -569,69 +609,6 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
                 return 1
             fi
         done
-    }
-
-    # Look up a non-empty secret via `secret-tool lookup` and assign (or export) it.
-    # Avoids eval and namerefs (Bash 4.1+ compatible) and prefixes all locals with
-    # _rf_st_ (rejecting _rf_st_* target names) so caller variables cannot collide.
-    # Never prints secret values on success; logs stderr diagnostics and fails
-    # closed on missing secret-tool, lookup errors, empty values, or bad arguments.
-    # Arguments:
-    #   --export   Optional leading flag to export <var_name> after assignment.
-    #   <var_name> Valid Bash identifier (must not start with _rf_st_).
-    #   <attr> <value>... One or more attribute/value pairs passed to secret-tool.
-    # Side effects:
-    #   Assigns (and with --export, exports) <var_name> in the caller's shell.
-    # Returns:
-    #   0 on success; 1 on invalid args, missing secret-tool, lookup failure, or
-    #   empty output.
-    restic-fleet::common::secret_tool_lookup() {
-        local _rf_st_export=0
-        if [[ "${1:-}" == "--export" ]]; then
-            _rf_st_export=1
-            shift
-        fi
-
-        local _rf_st_var="${1:-}"
-        if [[ $# -lt 1 || ! "${_rf_st_var}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_rf_st_var}" == _rf_st_* ]]; then
-            restic-fleet::common::err \
-                "restic-fleet::common::secret_tool_lookup requires a valid target variable name: ${_rf_st_var}"
-            return 1
-        fi
-        shift
-
-        if [[ $# -lt 2 || $(($# % 2)) -ne 0 ]]; then
-            restic-fleet::common::err \
-                "restic-fleet::common::secret_tool_lookup requires one or more <attr> <value> pairs for ${_rf_st_var}."
-            return 1
-        fi
-
-        restic-fleet::common::require_cmd secret-tool || return 1
-
-        local _rf_st_out=""
-        local _rf_st_rc=0
-        if _rf_st_out="$(secret-tool lookup "$@" 2>&1)"; then
-            _rf_st_rc=0
-        else
-            _rf_st_rc=$?
-        fi
-
-        if [[ "${_rf_st_rc}" -ne 0 ]]; then
-            restic-fleet::common::err \
-                "secret-tool lookup failed for ${_rf_st_var} (exit ${_rf_st_rc}, args: $*): ${_rf_st_out:-<no output>}"
-            return 1
-        fi
-
-        if [[ -z "${_rf_st_out}" ]]; then
-            restic-fleet::common::err "secret-tool lookup returned an empty value for ${_rf_st_var} (args: $*)."
-            return 1
-        fi
-
-        printf -v "${_rf_st_var}" '%s' "${_rf_st_out}" || return 1
-        if [[ "${_rf_st_export}" -eq 1 ]]; then
-            # shellcheck disable=SC2163
-            export "${_rf_st_var}"
-        fi
     }
 
     # Verify required commands up front for the active script and enabled features.
@@ -701,18 +678,18 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         fi
     }
 
-    # Reject missing, unreadable, or git-crypt encrypted files.
-    # Reads the first 9 bytes with head and od (LC_ALL=C) and rejects the git-crypt
-    # magic header "\0GITCRYPT" (004749544352595054) before files are sourced.
+    # Reject missing, unreadable, or binary files (including locked git-crypt blobs).
+    # Scans the full file for NUL bytes using POSIX tr and wc (LC_ALL=C) before
+    # files are sourced as shell configuration.
     # Arguments:
     #   $1  File path to inspect.
     # Returns:
-    #   0 if the file exists, is readable, and does not start with the git-crypt magic.
-    #   1 if the path is empty, missing, unreadable, or appears encrypted.
-    restic-fleet::common::assert_decrypted() {
+    #   0 if the file exists, is readable, and contains no NUL bytes.
+    #   1 if the path is empty, missing, unreadable, or appears binary.
+    restic-fleet::common::assert_not_binary() {
         local _file="${1:-}"
         if [[ -z "${_file}" ]]; then
-            restic-fleet::common::err "restic-fleet::common::assert_decrypted requires a file path."
+            restic-fleet::common::err "restic-fleet::common::assert_not_binary requires a file path."
             return 1
         fi
         if [[ ! -f "${_file}" || ! -r "${_file}" ]]; then
@@ -724,13 +701,13 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             /* | ./* | ../*) ;;
             *) _read_file="./${_read_file}" ;;
         esac
-        local _hex=""
-        if ! _hex="$(head -c 9 "${_read_file}" | LC_ALL=C od -An -tx1 2>/dev/null | tr -d ' \t\n\r')"; then
-            restic-fleet::common::err "Failed to inspect file header: ${_file}"
+        local _nul_count=""
+        if ! _nul_count="$(LC_ALL=C tr -cd '\000' <"${_read_file}" | wc -c | tr -d ' \t\n\r')"; then
+            restic-fleet::common::err "Failed to inspect file contents: ${_file}"
             return 1
         fi
-        if [[ "${_hex}" == "004749544352595054" ]]; then
-            restic-fleet::common::err "File appears to be git-crypt encrypted (unlock the repository first): ${_file}"
+        if [[ "${_nul_count}" != "0" ]]; then
+            restic-fleet::common::err "File appears to be binary (cannot source as shell config): ${_file}"
             return 1
         fi
     }
@@ -777,6 +754,16 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             return 1
         fi
 
+        local _uid=""
+        if _uid="$(id -u 2>/dev/null)" && [[ "${_uid}" =~ ^[0-9]+$ ]]; then
+            :
+        elif [[ "${EUID:-}" =~ ^[0-9]+$ ]]; then
+            _uid="${EUID}"
+        else
+            restic-fleet::common::err "Failed to determine current numeric UID while checking: ${_file}"
+            return 1
+        fi
+
         local _display_dir="."
         if [[ "${_file}" == */* ]]; then
             _display_dir="${_file%/*}"
@@ -798,11 +785,84 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             *) _find_dir="./${_find_dir}" ;;
         esac
 
-        local _dir_hits="" _file_hits="" _hit=""
-        if ! _dir_hits="$(find -L "${_find_dir}" -prune \( -perm -0002 -o -perm -0020 \) -print 2>/dev/null)"; then
-            restic-fleet::common::err "Failed to inspect directory permissions for '${_display_dir}' (${_file})."
+        local _resolved_file="" _resolved_dir="." _resolved_link_dir=""
+        if ! _resolved_file="$(restic-fleet::common::resolve_path "${_find_file}" 2>/dev/null)" ||
+            [[ -z "${_resolved_file}" ]]; then
+            restic-fleet::common::err "Failed to resolve configuration file path: ${_file}"
             return 1
         fi
+        if [[ "${_resolved_file}" == */* ]]; then
+            _resolved_dir="${_resolved_file%/*}"
+            while [[ "${_resolved_dir}" != "/" && "${_resolved_dir}" == */ ]]; do
+                _resolved_dir="${_resolved_dir%/}"
+            done
+            [[ -n "${_resolved_dir}" ]] || _resolved_dir="/"
+        fi
+        _resolved_link_dir="$(restic-fleet::common::resolve_path "${_find_dir}" 2>/dev/null)" || _resolved_link_dir=""
+
+        local -a _check_dirs=("${_find_dir}")
+        local -a _check_dir_labels=("${_display_dir}")
+        if [[ "${_resolved_dir}" != "${_resolved_link_dir}" ]]; then
+            _check_dirs+=("${_resolved_dir}")
+            _check_dir_labels+=("${_resolved_dir}")
+        fi
+
+        local _owner_hits="" _idx=0 _chk_dir="" _chk_label=""
+        if ! _owner_hits="$(find "${_find_file}" -prune ! -user "${_uid}" ! -user 0 -print 2>/dev/null)"; then
+            restic-fleet::common::err "Failed to inspect file ownership for: ${_file}"
+            return 1
+        fi
+        if [[ -z "${_owner_hits}" ]]; then
+            if ! _owner_hits="$(find -L "${_find_file}" -prune ! -user "${_uid}" ! -user 0 -print 2>/dev/null)"; then
+                restic-fleet::common::err "Failed to inspect resolved file ownership for: ${_file}"
+                return 1
+            fi
+        fi
+        if [[ -n "${_owner_hits}" ]]; then
+            restic-fleet::common::err \
+                "Refusing to load configuration file (owner must be current user or root): ${_file}"
+            return 1
+        fi
+
+        for ((_idx = 0; _idx < ${#_check_dirs[@]}; _idx++)); do
+            _chk_dir="${_check_dirs[_idx]}"
+            _chk_label="${_check_dir_labels[_idx]}"
+            if ! _owner_hits="$(find -L "${_chk_dir}" -prune ! -user "${_uid}" ! -user 0 -print 2>/dev/null)"; then
+                restic-fleet::common::err \
+                    "Failed to inspect directory ownership for '${_chk_label}' (${_file})."
+                return 1
+            fi
+            if [[ -n "${_owner_hits}" ]]; then
+                restic-fleet::common::err \
+                    "Refusing to load configuration file from directory (owner must be current user or root)" \
+                    "'${_chk_label}': ${_file}"
+                return 1
+            fi
+        done
+
+        local _dir_hits="" _file_hits="" _hit=""
+        local -a _warn_dirs=()
+        for ((_idx = 0; _idx < ${#_check_dirs[@]}; _idx++)); do
+            _chk_dir="${_check_dirs[_idx]}"
+            _chk_label="${_check_dir_labels[_idx]}"
+            if ! _dir_hits="$(find -L "${_chk_dir}" -prune \( -perm -0002 -o -perm -0020 \) -print 2>/dev/null)"; then
+                restic-fleet::common::err "Failed to inspect directory permissions for '${_chk_label}' (${_file})."
+                return 1
+            fi
+            if [[ -n "${_dir_hits}" ]]; then
+                if ! _hit="$(find -L "${_chk_dir}" -prune -perm -0002 -print 2>/dev/null)"; then
+                    restic-fleet::common::err "Failed to inspect directory permissions for '${_chk_label}' (${_file})."
+                    return 1
+                fi
+                if [[ -n "${_hit}" ]]; then
+                    restic-fleet::common::err \
+                        "Refusing to load configuration file from world-writable directory '${_chk_label}':" \
+                        "${_file} (fix with: chmod o-w)"
+                    return 1
+                fi
+                _warn_dirs+=("${_chk_label}")
+            fi
+        done
 
         if [[ "${_kind}" == "secret" ]]; then
             if ! _file_hits="$(
@@ -821,7 +881,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             fi
         fi
 
-        if [[ -z "${_dir_hits}" && -z "${_file_hits}" ]]; then
+        if [[ "${#_warn_dirs[@]}" -eq 0 && -z "${_file_hits}" ]]; then
             return 0
         fi
 
@@ -837,20 +897,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             fi
         fi
 
-        if [[ -n "${_dir_hits}" ]]; then
-            if ! _hit="$(find -L "${_find_dir}" -prune -perm -0002 -print 2>/dev/null)"; then
-                restic-fleet::common::err "Failed to inspect directory permissions for '${_display_dir}' (${_file})."
-                return 1
-            fi
-            if [[ -n "${_hit}" ]]; then
-                restic-fleet::common::err \
-                    "Refusing to load configuration file from world-writable directory '${_display_dir}':" \
-                    "${_file} (fix with: chmod o-w)"
-                return 1
-            fi
+        for _chk_label in ${_warn_dirs[@]+"${_warn_dirs[@]}"}; do
             restic-fleet::common::warn \
-                "Configuration directory '${_display_dir}' is group-writable for ${_file} (recommended: chmod g-w)"
-        fi
+                "Configuration directory '${_chk_label}' is group-writable for ${_file} (recommended: chmod g-w)"
+        done
 
         if [[ -n "${_file_hits}" ]]; then
             if ! _hit="$(find -L "${_find_file}" -prune -perm -0020 -print 2>/dev/null)"; then
@@ -1191,12 +1241,33 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     #   $@   Arguments forwarded verbatim to $1.
     # Returns:
     #   1 if no command is supplied; otherwise the exact exit status of "$@".
+    # Close an inherited RESTIC_LOCK_FD copy inside a child subshell (without
+    # calling flock -u so the parent keeps holding the lock) and unset lock state.
+    _common::close_lock_fd_in_child() {
+        if [[ -n "${RESTIC_LOCK_FD:-}" && "${RESTIC_LOCK_FD}" =~ ^[0-9]+$ ]]; then
+            local _rf_parent_fd="${RESTIC_LOCK_FD}"
+            exec {_rf_parent_fd}>&- 2>/dev/null || true
+        fi
+        unset -v RESTIC_LOCK_FD _RESTIC_LOCK_OWNER_PID _RESTIC_UNLOCK_ARMED
+    }
+
+    # Invoke a command in a subshell with RESTIC_LOCK_FD closed and lock metadata unset.
+    # Preserves RESTIC_FROM_* so `restic copy` retains its isolated source credentials.
+    _common::run_restic() {
+        (
+            _common::close_lock_fd_in_child
+            "$@"
+        )
+    }
+
+    # Run a command in a subshell with lock FD closed and MQTT/RESTIC_FROM secrets unset.
     restic-fleet::common::run_with_scrubbed_env() {
         if [[ $# -eq 0 || -z "${1:-}" ]]; then
             restic-fleet::common::err "restic-fleet::common::run_with_scrubbed_env requires a command."
             return 1
         fi
         (
+            _common::close_lock_fd_in_child
             unset -v MQTT_PASSWORD \
                 RESTIC_FROM_PASSWORD \
                 RESTIC_FROM_PASSWORD_FILE \
@@ -2743,7 +2814,7 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
     _config::source_conf_file() {
         local _file="$1"
         [[ "${_file}" == */* ]] || _file="./${_file}"
-        restic-fleet::common::assert_decrypted "${_file}" || return 1
+        restic-fleet::common::assert_not_binary "${_file}" || return 1
         restic-fleet::common::check_file_perms "${_file}" code || return 1
         _common::source_file "${_file}"
     }
@@ -2761,6 +2832,18 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
             restic-fleet::common::err "RESTIC_FLEET_ENV_FILE is not set; call _config::parse_args first."
             return 1
         fi
+
+        local _rf_se_from_repo="" _rf_se_from_password="" _rf_se_from_password_file=""
+        local _rf_se_from_password_command="" _rf_se_from_key_hint=""
+        if [[ "${_mode}" == "copy" ]]; then
+            if [[ -z "${RESTIC_FLEET_FROM_ENV_FILE}" ]]; then
+                restic-fleet::common::err \
+                    "RESTIC_FLEET_FROM_ENV_FILE is not set; call _config::parse_args first."
+                return 1
+            fi
+            _copy::load_from_env_credentials --stash || return 1
+        fi
+
         restic-fleet::common::source_env_file "${RESTIC_FLEET_ENV_FILE}" || return 1
 
         if [[ "${_mode}" == "backup" ]]; then
@@ -2773,13 +2856,12 @@ if [[ -z "${_RESTIC_FLEET_CONFIG_LOADED:-}" ]]; then
         fi
 
         if [[ "${_mode}" == "copy" ]]; then
-            if [[ -z "${RESTIC_FLEET_FROM_ENV_FILE}" ]]; then
-                restic-fleet::common::err \
-                    "RESTIC_FLEET_FROM_ENV_FILE is not set; call _config::parse_args first."
-                return 1
-            fi
-            restic-fleet::common::assert_decrypted "${RESTIC_FLEET_FROM_ENV_FILE}" || return 1
-            restic-fleet::common::check_file_perms "${RESTIC_FLEET_FROM_ENV_FILE}" secret || return 1
+            _copy::apply_from_env \
+                "${_rf_se_from_repo}" \
+                "${_rf_se_from_password}" \
+                "${_rf_se_from_password_file}" \
+                "${_rf_se_from_password_command}" \
+                "${_rf_se_from_key_hint}"
         fi
 
         _common::parse_restic_command || return 1
@@ -2927,6 +3009,19 @@ if [[ -z "${_RESTIC_FLEET_LOCK_LOADED:-}" ]]; then
             return 0
         fi
 
+        local _systemd_rt_dir="${RUNTIME_DIRECTORY:-}"
+        _systemd_rt_dir="${_systemd_rt_dir%%:*}"
+        if [[ -n "${_systemd_rt_dir}" && -d "${_systemd_rt_dir}" && -w "${_systemd_rt_dir}" &&
+            -O "${_systemd_rt_dir}" ]] &&
+            restic-fleet::common::dir_not_world_writable "${_systemd_rt_dir}"; then
+            _systemd_rt_dir="$(restic-fleet::common::strip_slashes "${_systemd_rt_dir}")"
+            if [[ "${_systemd_rt_dir}" == "/" ]]; then
+                _systemd_rt_dir=""
+            fi
+            printf '%s/restic-fleet-%s.lock\n' "${_systemd_rt_dir}" "${_env_name}"
+            return 0
+        fi
+
         local _sys_dirs="${_RESTIC_LOCK_SYSTEM_DIRS-/run/lock:/run:/var/run}"
         if [[ -n "${_sys_dirs}" ]]; then
             local -a _sys_candidates=()
@@ -2952,7 +3047,9 @@ if [[ -z "${_RESTIC_FLEET_LOCK_LOADED:-}" ]]; then
             return 0
         fi
 
-        printf '/tmp/restic-fleet-%s.lock\n' "${_env_name}"
+        restic-fleet::common::err \
+            "No writable, non-world-writable lock directory found; set REPO_LOCK_FILE explicitly."
+        return 1
     }
 
     # Acquire an exclusive flock on a dynamically allocated file descriptor.
@@ -2982,7 +3079,7 @@ if [[ -z "${_RESTIC_FLEET_LOCK_LOADED:-}" ]]; then
         fi
 
         local _lock_file
-        _lock_file="$(_lock::resolve_file)"
+        _lock_file="$(_lock::resolve_file)" || return 1
 
         local _lock_dir="."
         if [[ "${_lock_file}" == */* ]]; then
@@ -3101,9 +3198,9 @@ if [[ -z "${_RESTIC_FLEET_LOCK_LOADED:-}" ]]; then
         fi
 
         if command -v timeout >/dev/null 2>&1; then
-            timeout "${_timeout}" "${RESTIC_CMD[@]}" unlock || true
+            _common::run_restic timeout "${_timeout}" "${RESTIC_CMD[@]}" unlock || true
         else
-            "${RESTIC_CMD[@]}" unlock || true
+            _common::run_restic "${RESTIC_CMD[@]}" unlock || true
         fi
     }
 
@@ -3553,9 +3650,9 @@ _backup::run_locked_step() {
 
     _lock::arm_unlock
     if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" >/dev/null || _exit_code=$?
+        _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" >/dev/null || _exit_code=$?
     else
-        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" || _exit_code=$?
+        _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" "$@" || _exit_code=$?
     fi
     if [[ "${_exit_code}" -ne 0 ]]; then
         _backup::log_step_nonzero "${_step_label}" "${_exit_code}"
@@ -3569,9 +3666,9 @@ _backup::run_dry_step() {
     local _exit_code=0
 
     if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-        "${RESTIC_CMD[@]}" --no-lock "$@" >/dev/null || _exit_code=$?
+        _common::run_restic "${RESTIC_CMD[@]}" --no-lock "$@" >/dev/null || _exit_code=$?
     else
-        "${RESTIC_CMD[@]}" --no-lock "$@" || _exit_code=$?
+        _common::run_restic "${RESTIC_CMD[@]}" --no-lock "$@" || _exit_code=$?
     fi
     return "${_exit_code}"
 }
@@ -3665,7 +3762,7 @@ _backup::run_with_progress() {
 
     (
         set -o pipefail
-        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
+        _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
             jq --unbuffered -rR "${_jq_filter}" |
             while IFS= read -r _rf_line; do
                 case "${_rf_line}" in
@@ -3701,15 +3798,16 @@ _backup::run() {
     local _retry_lock="${REPO_RETRY_LOCK:-30m}"
     local _backup_start_fallback="" _backup_end_fallback=""
     local _backup_summary_json=""
-    local _snapshots_stdout="" _snapshot_ids_raw=""
+    local _snap_out="" _snap_meta="" _snapshot_ids_raw=""
     local _stats_stdout="" _snapshot_stats_json="" _merged_stats_json=""
-    local _backup_exit=0 _backup_partial=0 _snapshots_exit=0 _diff_exit=0
+    local _backup_exit=0 _backup_partial=0 _snapshots_exit=0 _jq_exit=0 _diff_exit=0
     local _forget_exit=0 _stats_exit=0
     local -a _snapshot_ids=() _stats_cmd_args=()
 
     if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
         restic-fleet::common::info \
-            "Dry-run mode enabled: no repository changes, hooks, notifications, or MQTT messages will be sent."
+            "Dry-run mode enabled: no repository changes, post-verify hooks, notifications," \
+            "or MQTT messages will be sent."
         restic-fleet::common::log_verbose --scope restic "Running restic backup --dry-run for ${_RF_JOB_LABEL}..."
         _backup::run_dry_step backup --dry-run "${_RF_BACKUP_ARGS[@]}" || _backup_exit=$?
         if [[ "${_backup_exit}" -eq 3 ]]; then
@@ -3775,7 +3873,8 @@ _backup::run() {
         _backup_summary_json="$(_backup::run_with_progress "${_retry_lock}")" || _backup_exit=$?
     else
         _backup_summary_json="$(
-            "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
+            _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json \
+                "${_RF_BACKUP_ARGS[@]}" |
                 jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
         )" || _backup_exit=$?
     fi
@@ -3799,18 +3898,33 @@ _backup::run() {
     fi
 
     restic-fleet::common::log_verbose --scope restic "Checking recent snapshots for diff..."
-    _snapshots_stdout="$(
-        "${RESTIC_CMD[@]}" --no-lock snapshots --json ${_RF_COMPARE_ARGS[@]+"${_RF_COMPARE_ARGS[@]}"}
-    )" || _snapshots_exit=$?
+    _snap_out="$(
+        set +e
+        _common::run_restic "${RESTIC_CMD[@]}" --no-lock snapshots --json \
+            ${_RF_COMPARE_ARGS[@]+"${_RF_COMPARE_ARGS[@]}"} |
+            jq -r '(. // []) | sort_by(.time) | .[-2:][] | .id // .short_id // empty'
+        _rf_pipe_rc=("${PIPESTATUS[@]}")
+        printf '__RF_PIPE_RC__:%d:%d\n' "${_rf_pipe_rc[0]:-1}" "${_rf_pipe_rc[1]:-1}"
+    )"
+    if [[ "${_snap_out}" == *$'\n'* ]]; then
+        _snap_meta="${_snap_out##*$'\n'}"
+        _snapshot_ids_raw="${_snap_out%$'\n'*}"
+    else
+        _snap_meta="${_snap_out}"
+        _snapshot_ids_raw=""
+    fi
+    if [[ "${_snap_meta}" =~ ^__RF_PIPE_RC__:([0-9]+):([0-9]+)$ ]]; then
+        _snapshots_exit="${BASH_REMATCH[1]}"
+        _jq_exit="${BASH_REMATCH[2]}"
+    else
+        _snapshots_exit=1
+        _jq_exit=1
+    fi
     if [[ "${_snapshots_exit}" -ne 0 ]]; then
         _backup::log_step_nonzero "Restic snapshots query" "${_snapshots_exit}"
         return "${_snapshots_exit}"
     fi
-
-    if ! _snapshot_ids_raw="$(
-        jq -r '(. // []) | sort_by(.time) | .[-2:][] | .id // .short_id // empty' \
-            <<<"${_snapshots_stdout}"
-    )"; then
+    if [[ "${_jq_exit}" -ne 0 ]]; then
         restic-fleet::common::err "Failed to parse JSON output from restic snapshots."
         return 1
     fi
@@ -3823,9 +3937,11 @@ _backup::run() {
     else
         restic-fleet::common::log_verbose --scope restic "Running restic diff..."
         if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-            "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" >/dev/null || _diff_exit=$?
+            _common::run_restic "${RESTIC_CMD[@]}" --no-lock diff \
+                "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" >/dev/null || _diff_exit=$?
         else
-            "${RESTIC_CMD[@]}" --no-lock diff "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" || _diff_exit=$?
+            _common::run_restic "${RESTIC_CMD[@]}" --no-lock diff \
+                "${_snapshot_ids[0]}" "${_snapshot_ids[1]}" || _diff_exit=$?
         fi
         if [[ "${_diff_exit}" -ne 0 ]]; then
             _backup::log_step_nonzero "Restic diff" "${_diff_exit}"
@@ -3854,7 +3970,7 @@ _backup::run() {
 
     restic-fleet::common::log_verbose --scope restic "Collecting snapshot stats..."
     _stats_stdout="$(
-        "${RESTIC_CMD[@]}" --no-lock stats latest --json ${_RF_STATS_ARGS[@]+"${_RF_STATS_ARGS[@]}"}
+        _common::run_restic "${RESTIC_CMD[@]}" --no-lock stats latest --json ${_RF_STATS_ARGS[@]+"${_RF_STATS_ARGS[@]}"}
     )" || _stats_exit=$?
     if [[ "${_stats_exit}" -ne 0 ]]; then
         _backup::log_step_nonzero "Restic snapshot stats" "${_stats_exit}"
@@ -3867,12 +3983,15 @@ _backup::run() {
     fi
 
     if ! _merged_stats_json="$(
-        jq -cn \
-            --argjson summary "${_backup_summary_json}" \
-            --argjson stats "${_snapshot_stats_json}" \
-            --arg start "${_backup_start_fallback}" \
-            --arg end "${_backup_end_fallback}" \
-            '($summary + $stats) | .backup_start //= $start | .backup_end //= $end'
+        printf '%s\n%s\n' "${_backup_summary_json}" "${_snapshot_stats_json}" |
+            jq -csn \
+                --arg start "${_backup_start_fallback}" \
+                --arg end "${_backup_end_fallback}" \
+                'input | if length == 2 and (.[0] | type == "object") and (.[1] | type == "object") then
+                    (.[0] + .[1]) | .backup_start //= $start | .backup_end //= $end
+                 else
+                    error("expected summary and stats objects")
+                 end'
     )"; then
         restic-fleet::common::err "Failed to merge backup summary and snapshot stats JSON."
         return 1
@@ -4167,7 +4286,7 @@ _check::run() {
     _lock::arm_unlock
     restic-fleet::common::log_verbose --scope restic \
         "Running restic check${_RF_CHECK_SUBSET:+ (subset: ${_RF_CHECK_SUBSET})}..."
-    _check_stdout="$("${_check_cmd[@]}")" || _check_exit=$?
+    _check_stdout="$(_common::run_restic "${_check_cmd[@]}")" || _check_exit=$?
 
     # Exit 11 means another host holds the repo lock: skip unlock and state publish.
     if [[ "${_check_exit}" -eq 11 ]]; then
@@ -4369,10 +4488,12 @@ _copy::export_or_unset() {
     fi
 }
 
-# Clear target/source RESTIC vars, export source context, source the file, and emit
-# NUL-delimited fields. Must only be invoked inside a subshell.
+# Clear target/source RESTIC vars and MQTT_PASSWORD, export source context,
+# re-verify file safety, source the file, and emit NUL-delimited fields.
+# Must only be invoked inside a subshell.
 _copy::source_from_env_isolated() {
     unset \
+        MQTT_PASSWORD \
         RESTIC_REPOSITORY RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND RESTIC_KEY_HINT \
         RESTIC_REST_USERNAME RESTIC_REST_PASSWORD \
         RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE RESTIC_FROM_PASSWORD_COMMAND \
@@ -4381,6 +4502,8 @@ _copy::source_from_env_isolated() {
     export RESTIC_FLEET_ENV_FILE="$1"
     export RESTIC_FLEET_CONFIG_DIR="$3"
     set --
+    restic-fleet::common::assert_not_binary "${RESTIC_FLEET_ENV_FILE}" || exit 1
+    restic-fleet::common::check_file_perms "${RESTIC_FLEET_ENV_FILE}" secret || exit 1
     # shellcheck disable=SC1090
     source "${RESTIC_FLEET_ENV_FILE}" >/dev/null || exit $?
     printf '%s\0' OK \
@@ -4391,13 +4514,27 @@ _copy::source_from_env_isolated() {
         "${RESTIC_KEY_HINT:-}"
 }
 
+# Export the five isolated source credentials into RESTIC_FROM_*.
+_copy::apply_from_env() {
+    export RESTIC_FROM_REPOSITORY="$1"
+    _copy::export_or_unset RESTIC_FROM_PASSWORD "$2"
+    _copy::export_or_unset RESTIC_FROM_PASSWORD_FILE "$3"
+    _copy::export_or_unset RESTIC_FROM_PASSWORD_COMMAND "$4"
+    _copy::export_or_unset RESTIC_FROM_KEY_HINT "$5"
+}
+
 # Source the copy source env file in an isolated subshell and emit NUL-delimited fields.
 _copy::emit_from_env_payload() {
     (_copy::source_from_env_isolated "$@")
 }
 
-# Load source repository credentials into RESTIC_FROM_* via NUL-framed IPC.
+# Load source repository credentials into RESTIC_FROM_* (or caller _rf_se_from_*
+# locals when --stash is given) via NUL-framed IPC.
 _copy::load_from_env_credentials() {
+    local _stash=0
+    if [[ "${1:-}" == "--stash" ]]; then
+        _stash=1
+    fi
     local _source_file="${RESTIC_FLEET_FROM_ENV_FILE:-}"
     local _source_dirname="" _source_dir="" _source_env_name=""
     local _status="" _subshell_exit=0
@@ -4459,12 +4596,22 @@ _copy::load_from_env_credentials() {
             "RESTIC_REPOSITORY is empty after loading source environment file: ${RESTIC_FLEET_FROM_ENV_FILE}"
         return 1
     fi
-    export RESTIC_FROM_REPOSITORY="${_source_repo}"
 
-    _copy::export_or_unset RESTIC_FROM_PASSWORD "${_source_password}"
-    _copy::export_or_unset RESTIC_FROM_PASSWORD_FILE "${_source_password_file}"
-    _copy::export_or_unset RESTIC_FROM_PASSWORD_COMMAND "${_source_password_command}"
-    _copy::export_or_unset RESTIC_FROM_KEY_HINT "${_source_key_hint}"
+    if [[ "${_stash}" -eq 1 ]]; then
+        _rf_se_from_repo="${_source_repo}"
+        _rf_se_from_password="${_source_password}"
+        _rf_se_from_password_file="${_source_password_file}"
+        _rf_se_from_password_command="${_source_password_command}"
+        _rf_se_from_key_hint="${_source_key_hint}"
+        return 0
+    fi
+
+    _copy::apply_from_env \
+        "${_source_repo}" \
+        "${_source_password}" \
+        "${_source_password_file}" \
+        "${_source_password_command}" \
+        "${_source_key_hint}"
 }
 
 # Exit callback invoked by lock::on_exit inside the copy locked subshell.
@@ -4491,19 +4638,19 @@ _copy::run() {
     _RF_LOCK_ACQUIRED=1
 
     for _tag in ${_RF_COPY_TAGS[@]+"${_RF_COPY_TAGS[@]}"}; do
-        _copy_cmd+=(--tag "${_tag}")
+        _copy_cmd+=(--tag="${_tag}")
     done
     for _host in ${_RF_COPY_HOSTS[@]+"${_RF_COPY_HOSTS[@]}"}; do
-        _copy_cmd+=(--host "${_host}")
+        _copy_cmd+=(--host="${_host}")
     done
     _copy_cmd+=(${_RF_COPY_EXTRA_ARGS[@]+"${_RF_COPY_EXTRA_ARGS[@]}"})
 
     _lock::arm_unlock
     restic-fleet::common::log_verbose --scope restic "Running restic copy for ${_RF_JOB_LABEL}..."
     if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-        "${_copy_cmd[@]}" >/dev/null || _copy_exit=$?
+        _common::run_restic "${_copy_cmd[@]}" >/dev/null || _copy_exit=$?
     else
-        "${_copy_cmd[@]}" || _copy_exit=$?
+        _common::run_restic "${_copy_cmd[@]}" || _copy_exit=$?
     fi
 
     if [[ "${_copy_exit}" -ne 0 ]]; then
@@ -4586,8 +4733,6 @@ _copy::cmd() {
         exit 1
     fi
 
-    _copy::load_from_env_credentials || exit 1
-
     _common::check_prereqs --lock || exit 1
     _common::rotate_logs || exit 1
 
@@ -4659,16 +4804,17 @@ _prune::run() {
 
     if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
         restic-fleet::common::info \
-            "Dry-run mode enabled: no repository changes, hooks, notifications, or MQTT messages will be sent."
+            "Dry-run mode enabled: no repository changes, post-verify hooks, notifications," \
+            "or MQTT messages will be sent."
         _prune_cmd=(
             "${RESTIC_CMD[@]}" --no-lock prune --dry-run
             ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
         )
         restic-fleet::common::log_verbose --scope restic "Running restic prune --dry-run for ${_RF_JOB_LABEL}..."
         if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-            "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
+            _common::run_restic "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
         else
-            "${_prune_cmd[@]}" || _prune_exit=$?
+            _common::run_restic "${_prune_cmd[@]}" || _prune_exit=$?
         fi
         if [[ "${_prune_exit}" -ne 0 ]]; then
             if ! _common::is_graceful_stop "${_prune_exit}"; then
@@ -4692,9 +4838,9 @@ _prune::run() {
     _lock::arm_unlock
     restic-fleet::common::log_verbose --scope restic "Running restic prune for ${_RF_JOB_LABEL}..."
     if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-        "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
+        _common::run_restic "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
     else
-        "${_prune_cmd[@]}" || _prune_exit=$?
+        _common::run_restic "${_prune_cmd[@]}" || _prune_exit=$?
     fi
     if [[ "${_prune_exit}" -ne 0 ]]; then
         if ! _common::is_graceful_stop "${_prune_exit}"; then
@@ -5138,7 +5284,7 @@ _stats::cmd() {
 
     local _stats_t0="${SECONDS}"
     restic-fleet::common::log_verbose --scope restic "Running restic stats (raw-data) for ${_RF_JOB_LABEL}..."
-    _stats_stdout="$("${RESTIC_CMD[@]}" --no-lock stats --mode raw-data --json)" || _stats_exit=$?
+    _stats_stdout="$(_common::run_restic "${RESTIC_CMD[@]}" --no-lock stats --mode raw-data --json)" || _stats_exit=$?
     if [[ "${_stats_exit}" -ne 0 ]]; then
         if _common::is_graceful_stop "${_stats_exit}"; then
             exit "${_stats_exit}"
@@ -5344,7 +5490,7 @@ _doctor::check_config_extensions() {
         case "${_file}" in
             *.example) continue ;;
         esac
-        if ! restic-fleet::common::assert_decrypted "${_file}" >/dev/null 2>&1; then
+        if ! restic-fleet::common::assert_not_binary "${_file}" >/dev/null 2>&1; then
             continue
         fi
         _need_pf_nm=0
@@ -5535,7 +5681,7 @@ _doctor::cmd() {
     done
 
     if [[ -n "${_config_path}" ]]; then
-        if ! restic-fleet::common::assert_decrypted "${_config_path}"; then
+        if ! restic-fleet::common::assert_not_binary "${_config_path}"; then
             _failures=$((_failures + 1))
             _cfg_ok=0
         elif ! _doctor::check_perms "${_config_path}" code; then
@@ -5562,7 +5708,7 @@ _doctor::cmd() {
                         case "${_env_file}" in
                             *.example) continue ;;
                         esac
-                        if ! restic-fleet::common::assert_decrypted "${_env_file}"; then
+                        if ! restic-fleet::common::assert_not_binary "${_env_file}"; then
                             _failures=$((_failures + 1))
                             _cfg_ok=0
                         elif ! _doctor::check_perms "${_env_file}" secret; then
@@ -5754,11 +5900,6 @@ _exec::cmd() {
         fi
     fi
 
-    if ! command -v "$1" >/dev/null 2>&1; then
-        restic-fleet::common::err "Command not found: $1"
-        exit 127
-    fi
-
     _config::require_file "${_env_file}" \
         "exec requires --env-file, --env, or an env name/path." \
         "Environment file not found" || exit 1
@@ -5771,6 +5912,11 @@ _exec::cmd() {
     _config::install_temp_cleanup_trap
     restic-fleet::common::log_verbose --scope core "Sourcing environment file: ${_env_file}"
     restic-fleet::common::source_env_file "${_env_file}" || exit $?
+
+    if ! command -v "$1" >/dev/null 2>&1; then
+        restic-fleet::common::err "Command not found: $1"
+        exit 127
+    fi
 
     local _rc=0
     restic-fleet::common::log_verbose --scope core "Executing command: $1"

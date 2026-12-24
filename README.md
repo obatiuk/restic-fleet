@@ -37,8 +37,8 @@ In everyday use, `restic-fleet` quietly takes care of the sharp edges:
   vanishing mid-backup, `restic` still saves a partial snapshot with a warning exit code rather than aborting;
   `restic-fleet` finishes snapshot cleanup and reporting and marks the run as `Partial`. Heavier disk-space cleanup
   and integrity checks run weekly or monthly. See [Exit Codes](#exit-codes).
-- **Built-in safety checks:** Every config file is checked for still-encrypted
-  [`git-crypt`](https://github.com/AGWA/git-crypt) content and unsafe permissions before `Bash` loads it, paths with
+- **Built-in safety checks:** Every config file is checked for binary content, including locked
+  [`git-crypt`](https://github.com/AGWA/git-crypt) files, and unsafe permissions before `Bash` loads it, paths with
   spaces pass straight to `restic` without breaking apart, and temporary database or router dumps are cleaned up
   automatically when a job finishes or is stopped.
 - **Opt-in integrations only:** Desktop notifications, Synology alerts, network and metered-connection checks,
@@ -843,7 +843,7 @@ When [PostgreSQL](https://www.postgresql.org/) runs inside [Podman](https://podm
 - [`docs/examples/recipes/.conf.backup.postgres-podman-auto`](docs/examples/recipes/.conf.backup.postgres-podman-auto) -
   Queries `psql` dynamically to discover and stage every non-template database without updating the list as databases
   come and go.
-- [`docs/examples/recipes/.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) -
+- [`.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) -
   Streams the cluster dump straight into Restic 0.17+ via `--stdin-from-command` with zero local staging disk.
 
 #### Remote OpenWrt Router Backups
@@ -942,8 +942,8 @@ Synology DSM 6 Task Scheduler entries:
 To browse snapshots or restore files interactively, run commands through `restic-fleet exec` with an env name or file
 path instead of running `source` directly in your shell, and follow Restic's
 [Restoring from backup](https://restic.readthedocs.io/en/stable/050_restore.html) guide. `restic-fleet exec` keeps
-`MQTT_PASSWORD` unexported, loads `restic-fleet::*` helpers automatically, enforces permission and `git-crypt` checks,
-and sources the file inside a function scope so top-level `local` variables work without leaking:
+`MQTT_PASSWORD` unexported, loads `restic-fleet::*` helpers automatically, enforces permission and binary or locked
+`git-crypt` checks, and sources the file inside a function scope so top-level `local` variables work without leaking:
 
 ```bash
 # Resolve an environment name inside your config directory.
@@ -971,7 +971,7 @@ on:
 | Exit Code      | Meaning                               | What `restic-fleet` Does                                                                                               |
 | :------------- | :------------------------------------ | :--------------------------------------------------------------------------------------------------------------------- |
 | `0`            | Success                               | Command and all enabled follow-up steps finished cleanly; sets state to `Idle`                                         |
-| `1`            | Setup, validation, or check error     | Fails on bad flags, unsafe permissions, locked `git-crypt` files, missing tools, bad `JSON`, or `restic check` errors  |
+| `1`            | Setup, validation, or check error     | Fails on bad flags, unsafe permissions, binary or locked `git-crypt` files, missing tools, bad `JSON`, or check errors |
 | `3`            | Partial backup from `restic backup`   | Some files were unreadable; finishes snapshot cleanup and stats, sets `Partial`, and warns; fatal on follow-up steps   |
 | `11`           | Repository locked by another host     | Waited through `--retry-lock` and skips `restic unlock` for safety; `backup` and `copy` fail, `check` and `prune` skip |
 | `143`          | Stop request via `SIGTERM`            | Sent by `systemctl stop` or shutdown; unlocks if active, cleans temp files, reverts `Running` to `Idle`, and warns     |
@@ -1009,8 +1009,8 @@ and why ad-hoc commands should always go through `restic-fleet exec`.
 
 ### How Function-Scoped Sourcing Avoids Manual Cleanup
 
-You do not need to wrap `.env.restic.<env>` or `.conf.backup.<conf>` files in a helper function or call a wrapper such
-as `::run` inside your config. Internally, both `restic-fleet::common::source_env_file` and `_config::source_conf_file`
+You do not need to wrap `.env.restic.<env>` or `.conf.backup.<conf>` files in a helper function. Internally, both
+`restic-fleet::common::source_env_file` and `_config::source_conf_file`
 in `src/bin/restic-fleet` delegate to `_common::source_file`, a one-line function that declares zero named `local`
 variables of its own and runs `source "$1"`.
 
@@ -1024,8 +1024,10 @@ That single design choice solves three shell scripting problems at once:
   that called it.
 - **Clean separation between scratch values and output settings:** Variables assigned without `local` stay visible to
   `restic-fleet` after sourcing. For `.conf.backup.*`, `set -a` remains off so shell-only values like
-  `BACKUP_ARGS_BACKUP` never export to child processes. For `.env.restic.*` and `REPO_MQTT_ENV_FILE`, `set -a` exports
-  `RESTIC_*` and `REPO_*` for `restic`, while `MQTT_PASSWORD` is immediately un-exported with `export -n`.
+  `BACKUP_ARGS_BACKUP` never export to child processes. For `.env.restic.*` and `REPO_MQTT_ENV_FILE`, `set -a` stays off
+  while the file runs so top-level `local` variables stay private even from helper commands inside that file; once
+  sourcing finishes, newly assigned or modified non-local scalar variables are exported for `restic`, while
+  `MQTT_PASSWORD` remains un-exported with `export -n`.
 
 Compare a manual cleanup pattern with plain top-level `local` declarations:
 
@@ -1033,7 +1035,11 @@ Compare a manual cleanup pattern with plain top-level `local` declarations:
 # Before: manual wrapper function or repeated cleanup before every early return.
 _setup_router_backup() {
     local _password=""
-    restic-fleet::common::secret_tool_lookup _password device router type password || return 1
+    _password="$(secret-tool lookup device router type password)" || return 1
+    if [[ -z "${_password}" ]]; then
+        printf 'ERROR: secret-tool returned an empty router password.\n' >&2
+        return 1
+    fi
     BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
 }
 _setup_router_backup || {
@@ -1047,7 +1053,11 @@ unset -f _setup_router_backup
 # After: plain top-level local variables inside a restic-fleet-sourced config file.
 # shellcheck shell=bash disable=SC2034,SC2168
 local _password=""
-restic-fleet::common::secret_tool_lookup _password device router type password || return 1
+_password="$(secret-tool lookup device router type password)" || return 1
+if [[ -z "${_password}" ]]; then
+    printf 'ERROR: secret-tool returned an empty router password.\n' >&2
+    return 1
+fi
 BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
 ```
 
@@ -1072,11 +1082,11 @@ runtime contract that `restic-fleet` provides:
 
 - **Top-level `local` fails outside a function:** Interactive shells execute at file top level, not inside
   `_common::source_file`, so `Bash` aborts immediately with `local: can only be used in a function`.
-- **Preloaded helpers are missing:** Functions such as `restic-fleet::common::require_cmd`,
-  `restic-fleet::common::secret_tool_lookup`, and `restic-fleet::config::derive_env_name` exist only when
-  `restic-fleet` loads the file, so direct sourcing fails with `command not found`.
+- **Preloaded helpers are missing:** Functions such as `restic-fleet::common::require_cmd` and
+  `restic-fleet::config::derive_env_name` exist only when `restic-fleet` loads the file, so direct sourcing fails with
+  `command not found`.
 - **Safety checks and secret isolation are skipped:** Even on a plain-variable file with zero `local` declarations or
-  helper calls, direct `source` skips `git-crypt` ciphertext detection, file-permission checks, and `export -n` on
+  helper calls, direct `source` skips binary-file detection, file-permission checks, and `export -n` on
   `MQTT_PASSWORD`. Wrapping `source` in `set -a` and `set +a` leaks every sourced variable to later commands in your
   terminal session, because `set +a` does not un-export variables that were already exported.
 
@@ -1101,7 +1111,7 @@ To fail fast with a clear message if someone accidentally runs `source` on a dyn
 [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring):
 
 ```bash
-if ! declare -F restic-fleet::common::secret_tool_lookup >/dev/null 2>&1; then
+if ! declare -F restic-fleet::config::derive_env_name >/dev/null 2>&1; then
     printf 'ERROR: Run via restic-fleet (for example: restic-fleet exec %s -- restic snapshots).\n' \
         "${BASH_SOURCE[0]}" >&2
     return 1
@@ -1149,7 +1159,8 @@ Every external project, platform, and tool mentioned in this README is listed he
   its [Synology DSM install guide](https://github.com/Entware/Entware/wiki/Install-on-Synology-NAS).
 - [`flock`](https://man7.org/linux/man-pages/man1/flock.1.html) - local file-locking utility from `util-linux`.
 - [Git](https://git-scm.com/) - version control system used for cloning and submodule deployments.
-- [`git-crypt`](https://github.com/AGWA/git-crypt) - transparent Git file encryption checked before loading configs.
+- [`git-crypt`](https://github.com/AGWA/git-crypt) - transparent Git file encryption; locked blobs are rejected as
+  binary before loading configs.
 - [GNOME session](https://gitlab.gnome.org/GNOME/gnome-session) - desktop tool providing `gnome-session-inhibit`.
 - [GNU Coreutils](https://www.gnu.org/software/coreutils/) - utilities providing `timeout` and macOS `gdate`.
 - [GNU Make](https://www.gnu.org/software/make/) - build tool driving installation, uninstall, and verification.

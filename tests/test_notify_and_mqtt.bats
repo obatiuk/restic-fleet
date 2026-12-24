@@ -173,13 +173,13 @@ EXPORTED=broker.example.com
 IDEMPOTENT=broker.example.com
 SWITCHED=broker2.example.net:1883
 EOF
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     run --separate-stderr env -u MQTT_ENABLED -u MQTT_ENV_FILE "${BASH}" -euo pipefail -c \
         'REPO_MQTT_ENABLED=true; REPO_MQTT_ENV_FILE="$2"; source "$1"; restic-fleet::mqtt::init' \
         _ "${MQTT_LIB}" "${_crypt}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
     run --separate-stderr env -u MQTT_ENABLED -u MQTT_ENV_FILE "${BASH}" -euo pipefail -c \
         'REPO_MQTT_ENABLED=true; REPO_MQTT_ENV_FILE="$2"; source "$1"; restic-fleet::mqtt::init' \
@@ -204,7 +204,7 @@ EOF
     local _exp="[-h][mqtt.example.com][-p][8883][-u][alice]"
     _exp+="[--cafile][/etc/ssl/certs/ca.pem][-i][restic-myhost][--insecure]"
     assert_output "${_exp}"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
         REPO_MQTT_ENABLED="true" \
@@ -236,7 +236,7 @@ EOF
         "${BASH}" -euo pipefail -c "${_pub_cmd}" \
         _ "${MQTT_LIB}" "${_payload}"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     local _exp="MOSQUITTO_PUB:[-h][broker.example.com][-p][8883][-r]"
     _exp+="[-t][homeassistant/device/restic-backup-myhost/state][-s]"
     assert_equal "$(cat "${_log}")" "${_exp}"
@@ -506,10 +506,24 @@ EOF
     assert_output $'ID1=42\nID2=42\nID3=99'
     refute_stderr
 
-    local _exp=$'NOTIFY_SEND:[-u][normal][-a][restic backup][-p][Restic Backup][Starting backup]\n'
-    _exp+=$'NOTIFY_SEND:[-u][normal][-a][restic backup][-p][-r][42][Restic Backup][Slow upload]\n'
-    _exp+='NOTIFY_SEND:[-u][critical][-a][restic backup][-p][-r][42][Restic Backup][Backup failed]'
+    local _exp=$'NOTIFY_SEND:[-u][normal][-a][restic backup][-p][--][Restic Backup][Starting backup]\n'
+    _exp+=$'NOTIFY_SEND:[-u][normal][-a][restic backup][-p][-r][42][--][Restic Backup][Slow upload]\n'
+    _exp+='NOTIFY_SEND:[-u][critical][-a][restic backup][-p][-r][42][--][Restic Backup][Backup failed]'
     assert_equal "$(cat "${_log}")" "${_exp}"
+
+    # Leading-hyphen title and message are separated from notify-send flags by --
+    : >"${_log}"
+    run --separate-stderr env -u REPO_NOTIFY_SEND_ID -u REPO_NOTIFY_SEND_APP \
+        -u NOTIFY_BACKENDS -u NOTIFY_SEND_ID -u NOTIFY_SEND_APP \
+        PATH="${_mock_bin}:${PATH}" \
+        "${BASH}" -euo pipefail -c '
+            REPO_NOTIFY_BACKENDS="notify-send"
+            source "$1"
+            restic-fleet::notify::send info "-leading-title" "-leading-body"
+        ' _ "${NOTIFY_LIB}"
+    assert_success
+    assert_equal "$(cat "${_log}")" \
+        "NOTIFY_SEND:[-u][normal][-a][restic backup][-p][--][-leading-title][-leading-body]"
 }
 
 @test "notify-mqtt: Verify synology backend invokes synologset1 on all severities and synonotify JSON on err" {
@@ -793,7 +807,7 @@ EOF
             restic-fleet::notify::send err "Backup" "Failed"
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
 
     # 2. Pre-flight only (REPO_MQTT_ENABLED=false) across repeated calls sources once
@@ -813,7 +827,7 @@ EOF
             _mqtt::load_env
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
 
     # 3. mqtt notification backend active (REPO_MQTT_ENABLED=false) sources once on resolver calls
@@ -830,7 +844,7 @@ EOF
             restic-fleet::mqtt::resolve_args
         ' _ "${REPO_ROOT}/src/lib/extensions"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "1"
 
     # 4. All MQTT features disabled never sources REPO_MQTT_ENV_FILE
@@ -887,7 +901,7 @@ EOF
         ' _ "${MQTT_LIB}"
     assert_success
     assert_output "CALLER_XDG=${_caller_xdg}"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     assert_equal "$(cat "${_log}")" \
         "MOSQUITTO_PUB:[-h][broker.example.com][-p][8883][-u][alice][-r][-t][test/state][-s]"
@@ -964,7 +978,7 @@ EOF
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions/mqtt.sh"
     assert_success
     assert_output "REGISTERED=1"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     local _report_line _used_dir
     _report_line="$(cat "${_xdg_report}")"
@@ -1055,7 +1069,7 @@ EOF
         ' _ "${REPO_ROOT}/src/lib/extensions" "${REPO_ROOT}/src/bin/restic-fleet"
     assert_success
     assert_output "AFTER_SUBSHELL_OK"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     assert_equal "$(wc -l <"${_xdg_report}" | tr -d ' \t\n')" "4"
     assert_equal "$(grep -c '|DIR0700=1|FILE0600=1$' "${_xdg_report}")" "4"
@@ -1117,7 +1131,7 @@ EOF
     assert_success
     assert_output \
         "PARENT=notify-mqtt-secret|notify-from-secret|/tmp/notify-from-file|echo notify-from-cmd|notify-from-hint"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     assert_equal "$(cat "${_exec_report}")" \
         $'ARGS=err|Copy Alert|Replication failed\nSECRETS=||||\nREPO=rclone:cloud:/restic/cloud'
@@ -1177,5 +1191,124 @@ EOF
         ' _ "${MQTT_LIB}"
     assert_success
     refute_output
+    refute_stderr
+}
+
+@test "notify-mqtt: Verify run_client uses RUNTIME_DIRECTORY between XDG_RUNTIME_DIR and TMPDIR" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/rt-mqtt-bin"
+    local _log="${BATS_TEST_TMPDIR}/rt-mqtt.log"
+    local _stdin="${BATS_TEST_TMPDIR}/rt-mqtt.stdin"
+    local _xdg_report="${BATS_TEST_TMPDIR}/rt-mqtt.report"
+    local _rt_xdg="${BATS_TEST_TMPDIR}/rt-xdg"
+    local _rt_sys="${BATS_TEST_TMPDIR}/rt-systemd"
+    local _rt_ww="${BATS_TEST_TMPDIR}/rt-ww"
+    local _rt_tmp="${BATS_TEST_TMPDIR}/rt-tmp"
+    mkdir -p "${_rt_xdg}" "${_rt_sys}" "${_rt_ww}" "${_rt_tmp}"
+    chmod 0700 "${_rt_xdg}" "${_rt_sys}" "${_rt_tmp}"
+    chmod 0777 "${_rt_ww}"
+    _make_mqtt_mocks "${_mock_bin}" "${_log}" "${_stdin}"
+
+    # 1. RUNTIME_DIRECTORY used when XDG_RUNTIME_DIR is unset (first entry of colon-separated list)
+    : >"${_xdg_report}"
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED -u XDG_RUNTIME_DIR \
+        PATH="${_mock_bin}:${PATH}" \
+        RUNTIME_DIRECTORY="${_rt_sys}:${_rt_tmp}" \
+        TMPDIR="${_rt_tmp}" \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        MQTT_CAFILE="/etc/ssl/certs/ca.pem" \
+        MQTT_PASSWORD="rt-secret" \
+        MOCK_XDG_REPORT_FILE="${_xdg_report}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::mqtt::publish "test/state" "ok"' _ "${MQTT_LIB}"
+    assert_success
+    refute_stderr
+    run cat "${_xdg_report}"
+    assert_output --partial "XDG=${_rt_sys}/restic-fleet-mqtt."
+    assert_output --partial "DIR0700=1|FILE0600=1"
+
+    # 2. XDG_RUNTIME_DIR takes precedence over RUNTIME_DIRECTORY
+    : >"${_xdg_report}"
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        PATH="${_mock_bin}:${PATH}" \
+        XDG_RUNTIME_DIR="${_rt_xdg}" \
+        RUNTIME_DIRECTORY="${_rt_sys}" \
+        TMPDIR="${_rt_tmp}" \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        MQTT_CAFILE="/etc/ssl/certs/ca.pem" \
+        MQTT_PASSWORD="rt-secret" \
+        MOCK_XDG_REPORT_FILE="${_xdg_report}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::mqtt::publish "test/state" "ok"' _ "${MQTT_LIB}"
+    assert_success
+    run cat "${_xdg_report}"
+    assert_output --partial "XDG=${_rt_xdg}/restic-fleet-mqtt."
+
+    # 3. World-writable RUNTIME_DIRECTORY falls back to TMPDIR
+    : >"${_xdg_report}"
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED -u XDG_RUNTIME_DIR \
+        PATH="${_mock_bin}:${PATH}" \
+        RUNTIME_DIRECTORY="${_rt_ww}" \
+        TMPDIR="${_rt_tmp}" \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        MQTT_CAFILE="/etc/ssl/certs/ca.pem" \
+        MQTT_PASSWORD="rt-secret" \
+        MOCK_XDG_REPORT_FILE="${_xdg_report}" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::mqtt::publish "test/state" "ok"' _ "${MQTT_LIB}"
+    assert_success
+    run cat "${_xdg_report}"
+    assert_output --partial "XDG=${_rt_tmp}/restic-fleet-mqtt."
+}
+
+@test "notify-mqtt: Verify resolve_args warns without failing on inconsistent MQTT TLS settings" {
+    # 1. Port 8883 without MQTT_CAFILE warns and succeeds
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::init' _ "${MQTT_LIB}"
+    assert_success
+    assert_stderr --partial "8883"
+    assert_stderr --partial "MQTT_CAFILE"
+
+    # 2. MQTT_PASSWORD without TLS warns and succeeds
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="1883" \
+        MQTT_PASSWORD="plaintext-secret" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::init' _ "${MQTT_LIB}"
+    assert_success
+    assert_stderr --partial "MQTT_PASSWORD"
+    assert_stderr --partial "TLS"
+
+    # 3. MQTT_INSECURE=true together with MQTT_CAFILE warns and succeeds
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        MQTT_CAFILE="/etc/ssl/certs/ca.pem" \
+        MQTT_INSECURE="true" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::init' _ "${MQTT_LIB}"
+    assert_success
+    assert_stderr --partial "MQTT_INSECURE"
+    assert_stderr --partial "MQTT_CAFILE"
+
+    # 4. Consistent TLS config (8883 + CAFILE + password + INSECURE=false) emits no warnings
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        REPO_MQTT_ENABLED="true" \
+        MQTT_HOST="broker.example.com" \
+        MQTT_PORT="8883" \
+        MQTT_CAFILE="/etc/ssl/certs/ca.pem" \
+        MQTT_PASSWORD="tls-secret" \
+        MQTT_INSECURE="false" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::init' _ "${MQTT_LIB}"
+    assert_success
     refute_stderr
 }

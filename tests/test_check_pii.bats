@@ -255,3 +255,38 @@ EOF
     assert_stderr --partial "private-ip"
     refute_stderr --partial "invalid option"
 }
+
+@test "check-pii: Verify full-file NUL detection, ENVIRON backslash safety, and expanded low-FP detectors" {
+    # 1. File with NUL byte after 8 KiB is treated as binary (text scan skipped)
+    local _late_nul="${BATS_TEST_TMPDIR}/late-nul.bin"
+    printf 'ip=%s.%s.%s.%s\n' 192 168 1 50 >"${_late_nul}"
+    printf '%09000d\000tail\n' 0 >>"${_late_nul}"
+    _scan_pii "${_late_nul}"
+    assert_success
+
+    # 2. DISPLAY_PREFIX / deny-file / current-user with backslashes work safely via ENVIRON
+    local _bs_dir="${BATS_TEST_TMPDIR}/bs\\dir"
+    mkdir -p "${_bs_dir}"
+    printf 'clean=yes\n' >"${_bs_dir}/ok.txt"
+    run --separate-stderr env PII_CURRENT_USER='jdoe\dev' "${SCANNER}" --no-default-denylist "${_bs_dir}/ok.txt"
+    assert_success
+    refute_stderr
+
+    # 3. Expanded low-FP secret, home-path, domain, and private-IP detectors
+    _assert_pii_rejected pgp.asc secret-token '-----%s %s-----\n' 'BEGIN PGP' 'PRIVATE KEY BLOCK'
+    _assert_pii_rejected asia.txt secret-token 'key=%s%s\n' ASIA 0123456789ABCDEF
+    _assert_pii_rejected gcp.txt secret-token 'key=%s%s\n' AIza 0123456789abcdefghijklmnopqrstuvwxy
+    _assert_pii_rejected hf.txt secret-token 'tok=%s%s\n' hf_ abcdefghijklmnopqrstuvwx
+    _assert_pii_rejected npm.txt secret-token 'tok=%s%s\n' npm_ 0123456789abcdefghijklmnopqrstuvwxyz
+    _assert_pii_rejected pypi.txt secret-token 'tok=%s%s\n' pypi- 0123456789abcdefghijklmnopqrstuv
+    _assert_pii_rejected silverblue.txt personal-home-path 'p=/%s/%s/%s\n' var home jdoe
+    _assert_pii_rejected winuser.txt personal-home-path 'p=%s\\%s\\%s\n' 'C:' Users jdoe
+    _assert_pii_rejected tsnet.txt private-domain 'host=box.%s.%s\n' ts net
+    _assert_pii_rejected cgnat.txt private-ip 'ip=%s.%s.%s.%s\n' 100 64 0 1
+    _assert_pii_rejected linklocal.txt private-ip 'ip=%s%s::1\n' fe 80
+    # Verify synthetic alice path on Silverblue/Windows and excluded .local / bare sk- still pass
+    local _allowed="${BATS_TEST_TMPDIR}/allowed-expanded.txt"
+    printf 'a=/var/home/alice\nb=C:\\Users\\alice\nc=box.local\nd=sk-short\n' >"${_allowed}"
+    _scan_pii "${_allowed}"
+    assert_success
+}

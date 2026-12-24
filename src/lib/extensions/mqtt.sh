@@ -84,6 +84,7 @@ if ! declare -p MQTT_ARGS >/dev/null 2>&1; then
 fi
 MQTT_STDOUT="${MQTT_STDOUT:-}"
 _MQTT_LOADED_ENV_FILE="${_MQTT_LOADED_ENV_FILE:-}"
+_MQTT_TLS_WARNED_KEY="${_MQTT_TLS_WARNED_KEY:-}"
 if ! declare -p _RESTIC_MQTT_TEMP_PATHS >/dev/null 2>&1; then
     _RESTIC_MQTT_TEMP_PATHS=()
 fi
@@ -154,9 +155,9 @@ _mqtt::cleanup_temp_paths() {
 # Takes no arguments. Returns 0 immediately when no MQTT feature is active
 # (REPO_MQTT_ENABLED=true, mqtt in REPO_NOTIFY_BACKENDS, or REPO_PREFLIGHT_MQTT=true),
 # when REPO_MQTT_ENV_FILE is empty, or when the active path matches
-# _MQTT_LOADED_ENV_FILE. Delegates to common::source_env_file so git-crypt
-# ciphertext is rejected, permissions are checked, and MQTT_PASSWORD stays
-# unexported in process memory.
+# _MQTT_LOADED_ENV_FILE. Delegates to common::source_env_file so binary files
+# (including locked git-crypt blobs) are rejected, permissions are checked, and
+# MQTT_PASSWORD stays unexported in process memory.
 # Globals:
 #   REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_MQTT
 #                          Checked via _mqtt::active.
@@ -225,6 +226,25 @@ restic-fleet::mqtt::resolve_args() {
     if [[ -n "${MQTT_CAFILE:-}" ]]; then MQTT_ARGS+=(--cafile "${MQTT_CAFILE}"); fi
     if [[ -n "${MQTT_CLIENT_ID:-}" ]]; then MQTT_ARGS+=(-i "${MQTT_CLIENT_ID}"); fi
     if [[ "${MQTT_INSECURE:-false}" == "true" ]]; then MQTT_ARGS+=(--insecure); fi
+
+    local _has_pw=0
+    [[ -n "${MQTT_PASSWORD:-}" ]] && _has_pw=1
+    local _tls_warn_key="${MQTT_PORT:-}|${MQTT_CAFILE:-}|${MQTT_INSECURE:-false}|${_has_pw}"
+    if [[ "${_MQTT_TLS_WARNED_KEY}" != "${_tls_warn_key}" ]]; then
+        _MQTT_TLS_WARNED_KEY="${_tls_warn_key}"
+        if [[ "${MQTT_PORT:-}" == "8883" && -z "${MQTT_CAFILE:-}" ]]; then
+            restic-fleet::common::warn \
+                "MQTT_PORT is 8883 without MQTT_CAFILE; verify system CA trust or set MQTT_CAFILE."
+        fi
+        if [[ "${_has_pw}" -eq 1 && -z "${MQTT_CAFILE:-}" && "${MQTT_PORT:-}" != "8883" ]]; then
+            restic-fleet::common::warn \
+                "MQTT_PASSWORD is set without TLS (MQTT_CAFILE or MQTT_PORT=8883); credentials may traverse plaintext."
+        fi
+        if [[ "${MQTT_INSECURE:-false}" == "true" && -n "${MQTT_CAFILE:-}" ]]; then
+            restic-fleet::common::warn \
+                "MQTT_INSECURE=true is set together with MQTT_CAFILE; TLS hostname verification is disabled."
+        fi
+    fi
 }
 
 # Load REPO_MQTT_ENV_FILE (if set) and resolve mosquitto connection arguments.
@@ -261,15 +281,15 @@ restic-fleet::mqtt::init() {
 # is unset or empty, executes the client directly with no temporary directory
 # or XDG_CONFIG_HOME override. When MQTT_PASSWORD is non-empty (rejecting
 # embedded CR/LF), creates a fresh 0700 directory per invocation under
-# XDG_RUNTIME_DIR (when writable, user-owned, and not world-writable) or TMPDIR
-# (default /tmp), registers it with config::register_temp_file when restic-fleet config API
-# is loaded (and installs a temporary EXIT cleanup trap when no caller EXIT
-# trap is active), writes "-P <password>" to a 0600 "<dir>/<client>" config
-# file, runs the client with XDG_CONFIG_HOME="<dir>" for that command only, and
+# XDG_RUNTIME_DIR or RUNTIME_DIRECTORY (first entry, when writable, user-owned,
+# and not world-writable) or TMPDIR (default /tmp), registers it with
+# config::register_temp_file when restic-fleet config API is loaded (and
+# installs a temporary EXIT cleanup trap when no caller EXIT trap is active),
+# writes "-P <password>" to a 0600 "<dir>/<client>" config file, runs the client with XDG_CONFIG_HOME="<dir>" for that command only, and
 # deletes "<dir>" immediately afterward.
 # Globals:
 #   MQTT_PASSWORD            Optional broker password delivered via config file.
-#   XDG_RUNTIME_DIR, TMPDIR  Candidate parent directories for mktemp -d.
+#   XDG_RUNTIME_DIR, RUNTIME_DIRECTORY, TMPDIR  Candidate parent dirs for mktemp -d.
 #   MQTT_STDOUT              Updated when --capture-stdout is passed.
 #   _RESTIC_MQTT_TEMP_PATHS  Tracks active credential dir for standalone traps.
 # Arguments:
@@ -313,8 +333,12 @@ restic-fleet::mqtt::run_client() {
     _mqtt::validate_password || return 1
 
     local _base_dir=""
+    local _systemd_rt_dir="${RUNTIME_DIRECTORY:-}"
+    _systemd_rt_dir="${_systemd_rt_dir%%:*}"
     if _mqtt::runtime_dir_usable "${XDG_RUNTIME_DIR:-}"; then
         _base_dir="${XDG_RUNTIME_DIR}"
+    elif _mqtt::runtime_dir_usable "${_systemd_rt_dir}"; then
+        _base_dir="${_systemd_rt_dir}"
     else
         _base_dir="${TMPDIR:-/tmp}"
     fi

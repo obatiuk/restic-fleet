@@ -64,7 +64,7 @@ _run_parse_args() {
             restic-fleet::common::bootstrap_platform \
             _common::parse_restic_command \
             _common::validate_restic_command \
-            restic-fleet::common::assert_decrypted \
+            restic-fleet::common::assert_not_binary \
             _common::rotate_logs \
             restic-fleet::common::resolve_path \
             _config::reset_state \
@@ -282,30 +282,37 @@ EOF
     assert_stderr --partial "REPO_RESTIC_CMD"
 }
 
-@test "common-config: Verify assert_decrypted accepts plaintext or empty files and rejects git-crypt or missing files" {
+@test "common-config: Verify assert_not_binary accepts plaintext or empty files and rejects binary or missing files" {
     local _plain="${BATS_TEST_TMPDIR}/plain.env"
     local _empty="${BATS_TEST_TMPDIR}/empty.env"
     local _crypt="${BATS_TEST_TMPDIR}/crypt.env"
+    local _late_nul="${BATS_TEST_TMPDIR}/late-nul.env"
     printf 'RESTIC_REPOSITORY=s3:https://example.com/bucket\n' >"${_plain}"
     : >"${_empty}"
     write_git_crypt_file "${_crypt}"
+    printf '%09000d\000tail\n' 0 >"${_late_nul}"
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_decrypted "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
         _ "${COMMON_LIB}" "${_plain}"
     assert_success
     refute_stderr
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_decrypted "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
         _ "${COMMON_LIB}" "${_empty}"
     assert_success
     refute_stderr
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_decrypted "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
         _ "${COMMON_LIB}" "${_crypt}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_decrypted "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+        _ "${COMMON_LIB}" "${_late_nul}"
+    assert_failure
+    assert_stderr --partial "binary"
+
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
         _ "${COMMON_LIB}" "${BATS_TEST_TMPDIR}/missing.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -594,7 +601,7 @@ EOF
         'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
     cp "${_cfg_dir}/.env.restic.primary-infra" "${_crypt_dir}/"
     write_git_crypt_file "${_crypt_dir}/.conf.backup.srv"
@@ -602,7 +609,7 @@ EOF
         'source "$1"; _config::init backup --config-dir "$2" --instance "srv-primary-infra"' \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
     write_git_crypt_file "${_crypt_dir}/.env.restic.source-encrypted"
     local _cmd='source "$1"; _config::init copy --env-file "$2/.env.restic.primary-infra" '
@@ -610,7 +617,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c "${_cmd}" \
         _ "${CONFIG_LIB}" "${_crypt_dir}"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 }
 
 @test "common-config: Verify BACKUP_TEMP_FILES registration, safe removal, root-path guard, and EXIT trap cleanup" {
@@ -927,7 +934,7 @@ EOF
             printf "\n"
         ' _ "${MQTT_LIB}"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_output "[-h][mqtt.example.com][-p][8883][--cafile][/etc/ssl/ca.pem][--insecure]"
 
     local _bad_client
@@ -1418,6 +1425,89 @@ EOF
     assert_stderr --partial "Warning:"
 }
 
+@test "common-config: Verify check_file_perms rejects foreign owners and untrusted symlink target parent dirs" {
+    local _safe_dir="${BATS_TEST_TMPDIR}/sec02-safe"
+    local _ww_dir="${BATS_TEST_TMPDIR}/sec02-ww"
+    local _gw_dir="${BATS_TEST_TMPDIR}/sec02-gw"
+    local _mock_bin="${BATS_TEST_TMPDIR}/sec02-bin"
+    mkdir -p "${_safe_dir}" "${_ww_dir}" "${_gw_dir}" "${_mock_bin}"
+    chmod 0700 "${_safe_dir}"
+    chmod 0777 "${_ww_dir}"
+    chmod 0775 "${_gw_dir}"
+
+    cat >"${_safe_dir}/safe.env" <<'EOF'
+RESTIC_REPOSITORY="s3:https://example.com/safe"
+EOF
+    chmod 0600 "${_safe_dir}/safe.env"
+
+    cat >"${_ww_dir}/target.env" <<'EOF'
+RESTIC_REPOSITORY="s3:https://example.com/target"
+EOF
+    chmod 0600 "${_ww_dir}/target.env"
+
+    cat >"${_gw_dir}/gw-target.env" <<'EOF'
+RESTIC_REPOSITORY="s3:https://example.com/gw-target"
+EOF
+    chmod 0600 "${_gw_dir}/gw-target.env"
+
+    ln -s "${_ww_dir}/target.env" "${_safe_dir}/link-to-ww-dir.env"
+    ln -s "${_gw_dir}/gw-target.env" "${_safe_dir}/link-to-gw-dir.env"
+
+    # 1. Symlink in 0700 dir pointing to a 0600 file inside a 0777 dir is rejected
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        _ "${COMMON_LIB}" "${_safe_dir}/link-to-ww-dir.env"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+
+    # 2. Files and resolved symlink targets/parents not owned by id -u or 0 are rejected
+    cat >"${_mock_bin}/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then
+    printf '99999\n'
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+    chmod 0755 "${_mock_bin}/id"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        _ "${COMMON_LIB}" "${_safe_dir}/safe.env"
+    assert_failure
+    assert_stderr --partial "owner"
+
+    run --separate-stderr env PATH="${_mock_bin}:${PATH}" "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        _ "${COMMON_LIB}" "${_safe_dir}/link-to-gw-dir.env"
+    assert_failure
+    assert_stderr --partial "owner"
+
+    # 3. _copy::source_from_env_isolated re-checks binary and permissions immediately before sourcing
+    local _evil_marker="${BATS_TEST_TMPDIR}/sec02-copy-evil.ran"
+    local _ww_src="${_safe_dir}/.env.restic.ww-src"
+    cat >"${_ww_src}" <<EOF
+printf 'EVIL\n' >"${_evil_marker}"
+RESTIC_REPOSITORY="s3:https://example.com/evil"
+EOF
+    chmod 0666 "${_ww_src}"
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; (_copy::source_from_env_isolated "$2" "ww-src" "$3")' \
+        _ "${CONFIG_LIB}" "${_ww_src}" "${_safe_dir}"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+    assert_path_absent "${_evil_marker}"
+
+    local _bin_src="${_safe_dir}/.env.restic.bin-src"
+    printf 'RESTIC_REPOSITORY="s3:https://example.com/bin"\n\000' >"${_bin_src}"
+    chmod 0600 "${_bin_src}"
+    run --separate-stderr "${BASH}" -euo pipefail -c \
+        'source "$1"; (_copy::source_from_env_isolated "$2" "bin-src" "$3")' \
+        _ "${CONFIG_LIB}" "${_bin_src}" "${_safe_dir}"
+    assert_failure
+    assert_stderr --partial "binary"
+}
+
 @test "common-config: Verify source_env_file keeps MQTT_PASSWORD in-process only" {
     local _cfg_dir="${BATS_TEST_TMPDIR}/mqtt-unexport"
     mkdir -p "${_cfg_dir}"
@@ -1801,7 +1891,7 @@ EOF
     refute_output --partial "repository lock held by another host"
 }
 
-@test "common-config: Regression: assert_decrypted handles bare leading-hyphen filenames without failing open" {
+@test "common-config: Regression: assert_not_binary handles bare leading-hyphen filenames without failing open" {
     local _work="${BATS_TEST_TMPDIR}/dash-decrypt"
     mkdir -p "${_work}"
     chmod 0700 "${_work}"
@@ -1811,33 +1901,33 @@ EOF
     write_git_crypt_file "${_work}/-encrypted.env"
     chmod 0600 "${_work}/-encrypted.env"
 
-    # 1. Bare leading-hyphen plaintext file passes silently without head option errors
+    # 1. Bare leading-hyphen plaintext file passes silently without option errors
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
-        restic-fleet::common::assert_decrypted "-plain.env"
+        restic-fleet::common::assert_not_binary "-plain.env"
     ' _ "${COMMON_LIB}" "${_work}"
     assert_success
     refute_output
     refute_stderr
 
-    # 2. Bare leading-hyphen git-crypt file fails closed instead of failing open
+    # 2. Bare leading-hyphen binary file fails closed instead of failing open
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
-        restic-fleet::common::assert_decrypted "-encrypted.env"
+        restic-fleet::common::assert_not_binary "-encrypted.env"
     ' _ "${COMMON_LIB}" "${_work}"
     assert_failure 1
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
-    # 3. config::init copy rejects a bare leading-hyphen encrypted --from-env-file
+    # 3. config::init copy rejects a bare leading-hyphen binary --from-env-file
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
         _config::init copy --env-file "-plain.env" --from-env-file "-encrypted.env"
     ' _ "${CONFIG_LIB}" "${_work}"
     assert_failure 1
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 }
 
 @test "common-config: Regression: rotate_logs handles leading-zero byte and generation limits in base 10" {
@@ -2058,139 +2148,13 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
-@test "common-config: Verify restic-fleet::common::secret_tool_lookup assigns or exports values safely" {
-    local _mock_bin="${BATS_TEST_TMPDIR}/st-bin"
-    local _empty_bin="${BATS_TEST_TMPDIR}/st-empty-bin"
-    mkdir -p "${_empty_bin}"
-    local _log="${BATS_TEST_TMPDIR}/st-args.log"
-    write_exec "${_mock_bin}/secret-tool" <<EOF
-#!${BASH}
-printf '%s\n' "\$*" >"${_log}"
-if [[ -n "\${MOCK_ST_ERR:-}" ]]; then
-    printf '%s\n' "\${MOCK_ST_ERR}" >&2
-fi
-if [[ "\${MOCK_ST_RC:-0}" -ne 0 ]]; then
-    exit "\${MOCK_ST_RC}"
-fi
-printf '%s' "\${MOCK_ST_OUT-}"
-EOF
-
-    # 1. Assign without --export (special chars + _secret_output target + zero _rf_st_* leak)
-    local _secret_val='p$ss "with" spaces'\''!'
-    run --separate-stderr env \
-        PATH="${_mock_bin}:${PATH}" \
-        MOCK_ST_OUT="${_secret_val}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup \
-                _secret_output service backup app_id restic repository s3.prod type password
-            _decl="$(declare -p _secret_output)"
-            case "${_decl}" in
-                "declare -x"* | "declare -"*"x"*) printf "UNEXPECTED_EXPORT\n"; exit 1 ;;
-            esac
-            printf "VAL=[%s]\n" "${_secret_output}"
-            if compgen -v _rf_st_ >/dev/null 2>&1; then
-                printf "LEAKED_RF_ST\n"
-                exit 1
-            fi
-        ' _ "${COMMON_LIB}"
+@test "common-config: Verify secret_tool_lookup helper is not exposed by restic-fleet" {
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        source "$1"
+        ! declare -F restic-fleet::common::secret_tool_lookup >/dev/null 2>&1
+    ' _ "${COMMON_LIB}"
     assert_success
     refute_stderr
-    assert_output "VAL=[${_secret_val}]"
-    assert_equal "$(cat "${_log}")" "lookup service backup app_id restic repository s3.prod type password"
-
-    # 2. Assign with --export sets -x flag without printing secret
-    run --separate-stderr env \
-        PATH="${_mock_bin}:${PATH}" \
-        MOCK_ST_OUT="exported-secret-value" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup --export \
-                MY_SECRET service backup app_id restic repository s3.prod type password
-            _decl="$(declare -p MY_SECRET)"
-            case "${_decl}" in
-                "declare -x "* | "declare -"*"x "*) printf "EXPORTED_OK\n" ;;
-                *) printf "NOT_EXPORTED:%s\n" "${_decl}"; exit 1 ;;
-            esac
-        ' _ "${COMMON_LIB}"
-    assert_success
-    assert_output "EXPORTED_OK"
-    refute_output --partial "exported-secret-value"
-    refute_stderr
-
-    # 3. Missing secret-tool fails closed
-    run --separate-stderr env PATH="${_empty_bin}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup MY_VAR service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "secret-tool"
-
-    # 4. Non-zero exit from secret-tool captures stderr diagnostics
-    run --separate-stderr env \
-        PATH="${_mock_bin}:${PATH}" \
-        MOCK_ST_RC=2 \
-        MOCK_ST_ERR="keyring locked" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup MY_VAR service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "MY_VAR"
-    assert_stderr --partial "keyring locked"
-
-    # 5. Empty output fails closed
-    run --separate-stderr env \
-        PATH="${_mock_bin}:${PATH}" \
-        MOCK_ST_OUT="" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup MY_VAR service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "MY_VAR"
-
-    # 6. Invalid var name, shadowed _rf_st_* name, odd attr/value count, and missing args fail exit 1
-    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup 1BAD service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "ERROR:"
-
-    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup a=b service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "ERROR:"
-
-    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup _rf_st_out service backup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "ERROR:"
-
-    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup MY_VAR service
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "ERROR:"
-
-    run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
-        "${BASH}" -euo pipefail -c '
-            source "$1"
-            restic-fleet::common::secret_tool_lookup
-        ' _ "${COMMON_LIB}"
-    assert_failure 1
-    assert_stderr --partial "ERROR:"
 }
 
 @test "common-config: Verify --instance resolves default config directory from env, XDG_CONFIG_HOME, and HOME/.config" {
@@ -2335,4 +2299,93 @@ EOF
         _config::source_conf_file "$2"
     ' _ "${CONFIG_LIB}" "${_cfg}/.conf.backup.fail"
     assert_failure 5
+}
+
+@test "common-config: Regression: source_env_file keeps top-level locals unexported inside env file while exporting globals" {
+    local _cfg="${BATS_TEST_TMPDIR}/local-env-export"
+    local _probe_out="${BATS_TEST_TMPDIR}/local-env-probe.txt"
+    mkdir -p "${_cfg}"
+
+    cat >"${_cfg}/.env.restic.envlocal" <<EOF
+local _priv_secret="never-export-me"
+local _rf_se_probe="safe-local"
+"${BASH}" -c 'printf "inside_priv=%s|inside_rf=%s\n" "\${_priv_secret-UNSET}" "\${_rf_se_probe-UNSET}"' \
+    >"${_probe_out}"
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/new"
+EXISTING_VAR="updated"
+file="exported-file"
+MQTT_PASSWORD="keep-unexported"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.envlocal"
+
+    run --separate-stderr env \
+        -u EXISTING_VAR -u RESTIC_REPOSITORY -u MQTT_PASSWORD -u file -u SECONDS -u RANDOM -u IFS \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            EXISTING_VAR="old"
+            restic-fleet::common::source_env_file "$2"
+            "$3" -c '\''
+                for _k in RESTIC_REPOSITORY EXISTING_VAR file MQTT_PASSWORD _priv_secret SECONDS RANDOM IFS; do
+                    _v="$(printenv "${_k}" 2>/dev/null || printf "UNSET")"
+                    printf "%s=%s\n" "${_k}" "${_v}"
+                done
+            '\''
+        ' _ "${CONFIG_LIB}" "${_cfg}/.env.restic.envlocal" "${BASH}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+RESTIC_REPOSITORY=sftp:alice@backup.example.com:/srv/new
+EXISTING_VAR=updated
+file=exported-file
+MQTT_PASSWORD=UNSET
+_priv_secret=UNSET
+SECONDS=UNSET
+RANDOM=UNSET
+IFS=UNSET
+EOF
+    assert_equal "$(cat "${_probe_out}")" "inside_priv=UNSET|inside_rf=UNSET"
+}
+
+@test "common-config: Regression: source_env_file respects export -n on pre-existing exported variables" {
+    local _cfg="${BATS_TEST_TMPDIR}/env-unexport"
+    mkdir -p "${_cfg}"
+
+    cat >"${_cfg}/.env.restic.unexport" <<'EOF'
+export -n PRE_EXPORTED_SECRET
+export -n PRE_EXPORTED_MODIFIED
+PRE_EXPORTED_MODIFIED="updated-local"
+export -n PRE_EXPORTED_INT
+EXISTING_EXPORTED="updated-exported"
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/new"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.unexport"
+
+    run --separate-stderr env \
+        -u PRE_EXPORTED_SECRET -u PRE_EXPORTED_MODIFIED -u PRE_EXPORTED_INT \
+        -u EXISTING_EXPORTED -u RESTIC_REPOSITORY \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            export PRE_EXPORTED_SECRET="initial-secret"
+            export PRE_EXPORTED_MODIFIED="initial-mod"
+            declare -ix PRE_EXPORTED_INT=7
+            export EXISTING_EXPORTED="initial-exported"
+            restic-fleet::common::source_env_file "$2"
+            "$3" -c '\''
+                for _k in PRE_EXPORTED_SECRET PRE_EXPORTED_MODIFIED PRE_EXPORTED_INT EXISTING_EXPORTED RESTIC_REPOSITORY; do
+                    _v="$(printenv "${_k}" 2>/dev/null || printf "UNSET")"
+                    printf "%s=%s\n" "${_k}" "${_v}"
+                done
+            '\''
+            printf "caller_mod=%s\n" "${PRE_EXPORTED_MODIFIED}"
+        ' _ "${CONFIG_LIB}" "${_cfg}/.env.restic.unexport" "${BASH}"
+    assert_success
+    refute_stderr
+    assert_output - <<'EOF'
+PRE_EXPORTED_SECRET=UNSET
+PRE_EXPORTED_MODIFIED=UNSET
+PRE_EXPORTED_INT=UNSET
+EXISTING_EXPORTED=updated-exported
+RESTIC_REPOSITORY=sftp:alice@backup.example.com:/srv/new
+caller_mod=updated-local
+EOF
 }

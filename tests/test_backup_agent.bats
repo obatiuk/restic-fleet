@@ -666,6 +666,71 @@ EOF
     refute_output --partial "MOSQUITTO_PUB("
 }
 
+@test "backup-agent: Verify summary and stats merge handles payloads larger than ARG_MAX and streams snapshots JSON" {
+    local _big_bin="${CASE_DIR}/big-restic-bin"
+    mkdir -p "${_big_bin}"
+    write_exec "${_big_bin}/restic" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+_sub=""
+_prev=""
+for _arg in "$@"; do
+    if [[ "${_prev}" == "--retry-lock" ]]; then
+        _prev=""
+        continue
+    fi
+    case "${_arg}" in
+        --retry-lock) _prev="--retry-lock" ;;
+        --no-lock) ;;
+        *) _sub="${_arg}"; break ;;
+    esac
+done
+case "${_sub}" in
+    backup)
+        _pad="$(awk 'BEGIN { for (i = 0; i < 160000; i++) printf "x" }')"
+        printf '{"message_type":"summary","files_new":3,"files_changed":1,"files_unmodified":42,'
+        printf '"total_files_processed":46,"dirs_new":1,"dirs_changed":2,"dirs_unmodified":10,'
+        printf '"pad":"%s"}\n' "${_pad}"
+        ;;
+    snapshots)
+        printf '[]\n'
+        ;;
+    stats)
+        printf '{"total_size":5368709120,"total_file_count":1234}\n'
+        ;;
+esac
+EOF
+
+    run --separate-stderr _run_backup \
+        REPO_RESTIC_CMD="${_big_bin}/restic" \
+        REPO_MQTT_ENABLED="true" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    local _stats_json
+    _stats_json="$(mock_mqtt_payload 3)"
+    assert_equal "$(jq -r '.total_size' <<<"${_stats_json}")" "5368709120"
+    assert_equal "$(jq -r '.files_new' <<<"${_stats_json}")" "3"
+
+    # Invalid snapshots JSON fails with parse error; restic exit 11 is preserved without masking
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        MOCK_RESTIC_STDOUT_SNAPSHOTS="not-valid-json" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 1
+    assert_stderr --partial "Failed to parse JSON output from restic snapshots."
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        MOCK_RESTIC_EXIT_SNAPSHOTS="11" \
+        MOCK_RESTIC_STDOUT_SNAPSHOTS="not-valid-json" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_failure 11
+    refute_stderr --partial "Failed to parse JSON output from restic snapshots."
+}
+
 @test "backup-agent: Verify pre-flight failure aborts before locking, MQTT Running, and restic while notifying" {
     local _tmp_artifact="${CASE_DIR}/preflight-temp.dss"
     cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF

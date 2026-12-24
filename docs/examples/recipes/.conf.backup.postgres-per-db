@@ -54,12 +54,12 @@ if ! {
 fi
 
 # Tag snapshots with this host's operating system name and version.
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect_os_tags || return 1
 
 # Print a summary of the staged SQL files before uploading (`-` means no exclude file).
-restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" -
+restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 
 # Populate standard backup, compare, prune, and snapshot-stats argument arrays for `postgres-per-db`.
 restic-fleet::backup::build_standard_args \
     --conf-name postgres-per-db \
-    "${BACKUP_STAGE_DIR}"
+    "${BACKUP_STAGE_DIR}" || return 1

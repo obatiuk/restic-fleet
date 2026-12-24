@@ -161,8 +161,8 @@ _run_exit_meta_case() {
     assert_output "${_sys_ok}/restic-fleet-cloud-infra.lock"
     refute_stderr
 
-    # Unset XDG_RUNTIME_DIR without usable system lock dirs falls back to user cache dir, then /tmp
-    run --separate-stderr env -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME \
+    # Unset XDG_RUNTIME_DIR without usable system lock dirs falls back to user cache dir, then fails closed
+    run --separate-stderr env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY -u XDG_CACHE_HOME \
         _RESTIC_LOCK_SYSTEM_DIRS="" \
         HOME="${_home_ok}" \
         RESTIC_FLEET_ENV_NAME="cloud-infra" \
@@ -172,27 +172,25 @@ _run_exit_meta_case() {
     assert_output "${_home_ok}/.cache/restic-fleet/restic-fleet-cloud-infra.lock"
     refute_stderr
 
-    run --separate-stderr env -u HOME -u XDG_CACHE_HOME \
+    run --separate-stderr env -u HOME -u RUNTIME_DIRECTORY -u XDG_CACHE_HOME \
         XDG_RUNTIME_DIR="${BATS_TEST_TMPDIR}/missing-runtime" \
         _RESTIC_LOCK_SYSTEM_DIRS="" \
         RESTIC_FLEET_ENV_NAME="secondary" \
         REPO_LOCK_FILE="" \
         "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
-    assert_success
-    assert_output "/tmp/restic-fleet-secondary.lock"
-    refute_stderr
+    assert_failure
+    assert_stderr --partial "REPO_LOCK_FILE"
 
     if [[ "$(id -u)" -ne 0 ]]; then
-        run --separate-stderr env -u XDG_CACHE_HOME \
+        run --separate-stderr env -u RUNTIME_DIRECTORY -u XDG_CACHE_HOME \
             XDG_RUNTIME_DIR="${_xdg_ro}" \
             _RESTIC_LOCK_SYSTEM_DIRS="" \
             HOME="${_ro_home}" \
             RESTIC_FLEET_ENV_NAME="secondary" \
             REPO_LOCK_FILE="" \
             "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
-        assert_success
-        assert_output "/tmp/restic-fleet-secondary.lock"
-        refute_stderr
+        assert_failure
+        assert_stderr --partial "REPO_LOCK_FILE"
     fi
 
     run --separate-stderr env \
@@ -213,7 +211,7 @@ _run_exit_meta_case() {
     refute_stderr
 }
 
-@test "lock-traps: Verify resolve_file prefers non-world-writable system lock dir, then user cache dir, then /tmp" {
+@test "lock-traps: Verify resolve_file prefers non-world-writable system lock dir, then user cache dir, then fails closed" {
     local _sys_ww="${BATS_TEST_TMPDIR}/sys-1777"
     local _sys_ro="${BATS_TEST_TMPDIR}/ro-sys"
     local _sys_run="${BATS_TEST_TMPDIR}/sys-run"
@@ -296,32 +294,79 @@ _run_exit_meta_case() {
     assert_success
     assert_output "${_xdg_cache}/restic-fleet"
 
-    # 5. Skips pre-existing world-writable cache lock dir and non-existent HOME, falling back to /tmp
+    # 5. Skips pre-existing world-writable cache lock dir and non-existent HOME, failing closed with REPO_LOCK_FILE
     run --separate-stderr env \
         -u XDG_RUNTIME_DIR \
+        -u RUNTIME_DIRECTORY \
         XDG_CACHE_HOME="${_bad_cache}" \
         HOME="${_home_dir}" \
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
         "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
-    assert_success
-    assert_output "/tmp/restic-fleet-prod.lock"
-    refute_stderr
+    assert_failure
+    assert_stderr --partial "REPO_LOCK_FILE"
 
     local _missing_home="${BATS_TEST_TMPDIR}/no-such-home"
     run --separate-stderr env \
         -u XDG_RUNTIME_DIR \
+        -u RUNTIME_DIRECTORY \
         -u XDG_CACHE_HOME \
         HOME="${_missing_home}" \
         _RESTIC_LOCK_SYSTEM_DIRS="${_unusable_sys}" \
         RESTIC_FLEET_ENV_NAME="prod" \
         REPO_LOCK_FILE="" \
         "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
-    assert_success
-    assert_output "/tmp/restic-fleet-prod.lock"
-    refute_stderr
+    assert_failure
+    assert_stderr --partial "REPO_LOCK_FILE"
     assert_path_absent "${_missing_home}"
+}
+
+@test "lock-traps: Verify resolve_file checks RUNTIME_DIRECTORY right after XDG_RUNTIME_DIR" {
+    local _xdg_ok="${BATS_TEST_TMPDIR}/rt-xdg"
+    local _rt_ok="${BATS_TEST_TMPDIR}/rt-systemd"
+    local _rt_ww="${BATS_TEST_TMPDIR}/rt-ww"
+    local _sys_ok="${BATS_TEST_TMPDIR}/rt-sys"
+    mkdir -p "${_xdg_ok}" "${_rt_ok}" "${_rt_ww}" "${_sys_ok}"
+    chmod 0700 "${_xdg_ok}" "${_rt_ok}"
+    chmod 0777 "${_rt_ww}"
+    chmod 0755 "${_sys_ok}"
+
+    # XDG_RUNTIME_DIR wins over RUNTIME_DIRECTORY
+    run --separate-stderr env \
+        XDG_RUNTIME_DIR="${_xdg_ok}" \
+        RUNTIME_DIRECTORY="${_rt_ok}" \
+        _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ok}" \
+        RESTIC_FLEET_ENV_NAME="prod" \
+        REPO_LOCK_FILE="" \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
+    assert_success
+    assert_output "${_xdg_ok}/restic-fleet-prod.lock"
+    refute_stderr
+
+    # RUNTIME_DIRECTORY wins over system lock dirs (first entry of colon-separated value)
+    run --separate-stderr env \
+        -u XDG_RUNTIME_DIR \
+        RUNTIME_DIRECTORY="${_rt_ok}/:${_sys_ok}" \
+        _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ok}" \
+        RESTIC_FLEET_ENV_NAME="prod" \
+        REPO_LOCK_FILE="" \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
+    assert_success
+    assert_output "${_rt_ok}/restic-fleet-prod.lock"
+    refute_stderr
+
+    # World-writable RUNTIME_DIRECTORY is skipped in favor of system lock dirs
+    run --separate-stderr env \
+        -u XDG_RUNTIME_DIR \
+        RUNTIME_DIRECTORY="${_rt_ww}" \
+        _RESTIC_LOCK_SYSTEM_DIRS="${_sys_ok}" \
+        RESTIC_FLEET_ENV_NAME="prod" \
+        REPO_LOCK_FILE="" \
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::resolve_file' _ "${LOCK_LIB}"
+    assert_success
+    assert_output "${_sys_ok}/restic-fleet-prod.lock"
+    refute_stderr
 }
 
 @test "lock-traps: Regression: lock acquire never truncates an existing lock file" {
@@ -1110,4 +1155,58 @@ EOF
     assert_failure 8
     run cat "${_log}"
     assert_output --partial "TIMEOUT:[15][restic][unlock]"
+}
+
+@test "lock-traps: Verify run_with_scrubbed_env and _common::run_restic close RESTIC_LOCK_FD while keeping parent lock" {
+    local _lock_path="${BATS_TEST_TMPDIR}/sec03.lock"
+    local _mock_bin="${BATS_TEST_TMPDIR}/sec03-bin"
+    mkdir -p "${_mock_bin}"
+
+    run --separate-stderr env REPO_LOCK_FILE="${_lock_path}" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            _lock::acquire
+            _saved_fd="${RESTIC_LOCK_FD}"
+            # Verify run_with_scrubbed_env closes lock FD and unsets lock vars in child
+            restic-fleet::common::run_with_scrubbed_env "${BASH}" -c '\''
+                printf "ENV=%s|%s|%s\n" \
+                    "${RESTIC_LOCK_FD:-<unset>}" \
+                    "${_RESTIC_LOCK_OWNER_PID:-<unset>}" \
+                    "${_RESTIC_UNLOCK_ARMED:-<unset>}"
+                if ( exec 3>&"$1" ) 2>/dev/null; then
+                    printf "FD_STATE=OPEN\n"
+                else
+                    printf "FD_STATE=CLOSED\n"
+                fi
+            '\'' _ "${_saved_fd}"
+            # Verify _common::run_restic closes lock FD and unsets lock vars while preserving RESTIC_FROM_PASSWORD
+            RESTIC_FROM_PASSWORD="keep-for-copy" \
+                _common::run_restic "${BASH}" -c '\''
+                    printf "RESTIC_ENV=%s|%s|%s|%s\n" \
+                        "${RESTIC_LOCK_FD:-<unset>}" \
+                        "${_RESTIC_LOCK_OWNER_PID:-<unset>}" \
+                        "${_RESTIC_UNLOCK_ARMED:-<unset>}" \
+                        "${RESTIC_FROM_PASSWORD:-<unset>}"
+                    if ( exec 3>&"$1" ) 2>/dev/null; then
+                        printf "RESTIC_FD=OPEN\n"
+                    else
+                        printf "RESTIC_FD=CLOSED\n"
+                    fi
+                '\'' _ "${_saved_fd}"
+            # Parent must still hold the exclusive flock
+            if flock -n "$2" true; then
+                printf "PARENT_LOCK=LOST\n"
+            else
+                printf "PARENT_LOCK=HELD\n"
+            fi
+            _lock::release
+        ' _ "${LOCK_LIB}" "${_lock_path}"
+    assert_success
+    assert_output - <<'EOF'
+ENV=<unset>|<unset>|<unset>
+FD_STATE=CLOSED
+RESTIC_ENV=<unset>|<unset>|<unset>|keep-for-copy
+RESTIC_FD=CLOSED
+PARENT_LOCK=HELD
+EOF
 }

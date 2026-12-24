@@ -111,7 +111,7 @@ _notify::desktop() {
     if [[ -n "${REPO_NOTIFY_SEND_ID:-}" && "${REPO_NOTIFY_SEND_ID}" =~ ^[0-9]+$ ]]; then
         _args+=(-r "${REPO_NOTIFY_SEND_ID}")
     fi
-    _args+=("${_title}" "${_message}")
+    _args+=(-- "${_title}" "${_message}")
 
     local _out=""
     local _rc=0

@@ -100,6 +100,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -221,8 +223,56 @@ jobs:
             test -r "${stage_dir}/usr/local/lib/restic-fleet/commands/units/templates/${tmpl_name}"
           done
           "${stage_dir}/usr/local/bin/restic-fleet" --help >/dev/null
+          actual_version="$("${stage_dir}/usr/local/bin/restic-fleet" --version)"
+          if [[ "${actual_version}" != "restic-fleet ${RELEASE_TAG}" ]]; then
+            printf 'ERROR: Binary version "%s" does not match release tag "%s"\n' \
+              "${actual_version}" "${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          doctor_out=""
+          doctor_rc=0
+          doctor_out="$("${stage_dir}/usr/local/bin/restic-fleet" doctor 2>&1)" || doctor_rc=$?
+          if [[ "${doctor_rc}" -ne 0 ]]; then
+            if command -v restic >/dev/null 2>&1; then
+              printf '%s\n' "${doctor_out}" >&2
+              exit "${doctor_rc}"
+            fi
+            error_lines="$(grep '^ERROR:' <<<"${doctor_out}" || true)"
+            if [[ -z "${error_lines}" ]]; then
+              printf '%s\n' "${doctor_out}" >&2
+              exit "${doctor_rc}"
+            fi
+            while IFS= read -r err_line; do
+              if [[ "${err_line}" != "ERROR: Missing required tool: restic" ]]; then
+                printf '%s\n' "${doctor_out}" >&2
+                exit "${doctor_rc}"
+              fi
+            done <<<"${error_lines}"
+          fi
+          if ! grep -Fq "OK: restic-fleet ${RELEASE_TAG} (" <<<"${doctor_out}"; then
+            printf '%s\n' "${doctor_out}" >&2
+            exit 1
+          fi
           "${stage_dir}/usr/local/bin/restic-fleet" units --help >/dev/null
           "${extract_dir}/build/check-pii.sh" "${extract_dir}"
+
+      - name: Verify release does not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            printf 'ERROR: Release %s already exists; refusing to overwrite release assets.\n' \
+              "${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/restic-fleet-${{ github.ref_name }}.tar.gz
+            ${{ runner.temp }}/dist/SHA256SUMS
 
       - name: Publish GitHub Release
         env:
@@ -232,11 +282,6 @@ jobs:
           dist_dir="${RUNNER_TEMP}/dist"
           tarball="${dist_dir}/restic-fleet-${RELEASE_TAG}.tar.gz"
           checksums="${dist_dir}/SHA256SUMS"
-
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" --clobber "${tarball}" "${checksums}"
-            exit 0
-          fi
 
           notes_file="${dist_dir}/RELEASE_NOTES.md"
           awk -v tag="${RELEASE_TAG}" '

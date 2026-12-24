@@ -528,7 +528,7 @@ EOF
         --env-file "${CASE_CFG}/.env.restic.primary-infra" \
         --backup-conf-name srv
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_output --partial "Repository size:   10.00 GiB (10737418240 bytes)"
     assert_output --partial "Uncompressed size: 14.00 GiB (15032385536 bytes)"
     assert_output --partial "Compression:       1.4x (28.57% saved, 100% processed)"
@@ -587,7 +587,7 @@ EOF
         MOCK_SYSTEMCTL_USER_EXIT=1 \
         --config-dir "${CASE_CFG}" --instance "srv-primary-infra"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(mock_mqtt_count)" "6"
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Running"}'
     assert_equal "$(mock_mqtt_payload 4)" "2026-12-13T03:00:00Z"

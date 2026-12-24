@@ -6,10 +6,10 @@ locking or exit-code state transitions.
 
 ## 1. System Overview & Module Map
 
-`restic-fleet` ships a standalone executable core, `src/bin/restic-fleet` (`4873` lines), with the `common`, `backup`,
+`restic-fleet` ships a standalone executable core, `src/bin/restic-fleet`, with the `common`, `backup`,
 `config`, and `lock` APIs folded directly inside guarded blocks (`_RESTIC_FLEET_{COMMON,BACKUP,CONFIG,LOCK}_LOADED`).
-Core commands (`backup`, `check`, `copy`, `prune`, `stats`, `doctor`) run with zero `lib/` directory on disk and require
-only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Optional runtime extensions live under
+Core commands (`backup`, `check`, `copy`, `prune`, `stats`, `doctor`, `exec`) run with zero `lib/` directory on disk and
+require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Optional runtime extensions live under
 `src/lib/extensions/` (installed to `<prefix>/lib/restic-fleet/extensions/`), and optional CLI subcommands live under
 `src/lib/commands/` (installed to `<prefix>/lib/restic-fleet/commands/`):
 
@@ -36,7 +36,7 @@ only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Optional ru
                               │   injects RESTIC_CACHE_DIR, XDG_CACHE_HOME, RESTIC_FLEET_LOG_*,
                               │           RESTIC_FLEET_BIN_PATH, RESTIC_FLEET_COPY_FROM_ENV_FILE, PATH
                               └─► src/bin/restic-fleet (standalone core: common + backup + config + lock)
-                                    ├── Commands ────────► backup | check | copy | prune | stats | doctor | units
+                                    ├── Commands ────────► backup | check | copy | exec | prune | stats | doctor | units
                                     ├── User-sourced ────► .env.restic.<env> (RESTIC_*, RCLONE_*, REPO_*)
                                     │                      .conf.backup.<conf> (BACKUP_*, built-in helpers)
                                     ├── Extensions ──────► hooks.sh ────────► nm-online / mosquitto_sub / bash -c
@@ -49,12 +49,12 @@ only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Optional ru
 
 | Module                                        | Role & Lazy-Load Trigger                                                                        |
 | :-------------------------------------------- | :---------------------------------------------------------------------------------------------- |
-| `src/bin/restic-fleet` (`4873` lines)         | Standalone CLI (`backup`, `check`, `copy`, `prune`, `stats`, `doctor`, `units`) + core APIs     |
-| `src/lib/extensions/hooks.sh` (`284` lines)   | Loaded by `load_optional_libs` when `REPO_PREFLIGHT_*` or `REPO_POST_VERIFY_CMD` is active      |
-| `src/lib/extensions/mqtt.sh` (`892` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
+| `src/bin/restic-fleet`                        | Standalone CLI (`backup`, `check`, `copy`, `exec`, `prune`, `stats`, `doctor`, `units`) + core  |
+| `src/lib/extensions/hooks.sh` (`311` lines)   | Loaded by `load_optional_libs` when `REPO_PREFLIGHT_*` or `REPO_POST_VERIFY_CMD` is active      |
+| `src/lib/extensions/mqtt.sh` (`915` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
 | `src/lib/extensions/notify.sh` (`319` lines)  | Loaded when `REPO_NOTIFY_BACKENDS` is non-empty and not `none`; fault-isolates each backend     |
 | `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)       |
-| `src/lib/commands/units/manage.sh` (`1607`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
+| `src/lib/commands/units/manage.sh` (`1922`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
 | `src/lib/commands/units/systemd.sh` (`1514`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`      |
 | `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`              |
 | `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)    |
@@ -68,10 +68,10 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 ```text
   Stage 1: Scheduler Unit Env  ──►  RESTIC_CACHE_DIR, XDG_CACHE_HOME, PATH (upstream)
           │                         RESTIC_FLEET_LOG_*, RESTIC_FLEET_BIN_PATH, RESTIC_FLEET_COPY_FROM_ENV_FILE
-          ├─► Stage 2: .env.restic.<env>        sourced with `set -a`, then `export -n MQTT_PASSWORD`
+          ├─► Stage 2: .env.restic.<env>        sourced with `set +a`, exports changed globals, un-exports MQTT_PASSWORD
           │                                     Exports RESTIC_*, RCLONE_*, AWS_*, B2_* + REPO_* scalars
           │                                     Keeps REPO_ARGS_{CHECK,PRUNE,COPY} as Bash indexed arrays
-          ├─► Stage 3: REPO_MQTT_ENV_FILE       sourced once via `_mqtt::load_env` (`set -a` + `export -n`)
+          ├─► Stage 3: REPO_MQTT_ENV_FILE       sourced once via `_mqtt::load_env` (`set +a`, diff export + `export -n`)
           │            (.env.mqtt.<env>)        Populates MQTT_{HOST,PORT,USERNAME,PASSWORD,CAFILE,CLIENT_ID,INSECURE,
           │                                     ORIGIN_NAME} + MQTT_PREFLIGHT_{TOPIC,CMD,TIMEOUT}
           ├─► Stage 4: .conf.backup.<conf>      sourced WITHOUT `set -a` (`restic-fleet backup` only)
@@ -94,7 +94,7 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 
 ```text
   bootstrap_platform (PATH + macOS Bash 4.1+ re-exec)
-    └─► _config::install_temp_cleanup_trap ──► _config::init (assert_decrypted + check_file_perms + source)
+    └─► _config::install_temp_cleanup_trap ──► _config::init (assert_not_binary + check_file_perms + source)
           └─► _common::check_prereqs ──► _common::rotate_logs (gzip copytruncate) ──► _common::load_optional_libs
                 └─► mqtt::init + mqtt::build_{repo,backup}_discovery (when REPO_MQTT_ENABLED=true)
                       └─► _common::run_preflight (nm-online ──► preflight_mqtt ──► preflight_cmd)
@@ -115,13 +115,14 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 2. **Per-repository local lock (`REPO_LOCK_FILE`, always on locking agents)**: When unset, `_lock::resolve_file` picks
    `<dir>/restic-fleet-<env>.lock` from the first directory passing `-d`, `-w`, owner check (`-O` on user dirs), and
    `find -L <dir> -prune ! -perm -0002` (rejecting world-writable `1777` directories until last resort):
-   `$XDG_RUNTIME_DIR` -> `/run/lock` -> `/run` -> `/var/run` -> `${XDG_CACHE_HOME:-$HOME/.cache}/restic-fleet` (`0700`)
-   -> `/tmp`. `_lock::acquire` refuses symlinks, non-regular files, and foreign-owned files both **before** and
+   `$XDG_RUNTIME_DIR` -> `$RUNTIME_DIRECTORY` (first `:`-delimited entry) -> `/run/lock` -> `/run` -> `/var/run` ->
+   `${XDG_CACHE_HOME:-$HOME/.cache}/restic-fleet` (`0700`); fails with an error if none are usable (no `/tmp` fallback).
+   `_lock::acquire` refuses symlinks, non-regular files, and foreign-owned files both **before** and
    **after** opening in append mode (`exec {RESTIC_LOCK_FD}>>`), preventing symlink-swap and truncation races.
 3. **Remote repository lock (`restic --retry-lock`)**: Waits up to `REPO_RETRY_LOCK` (`30m` default) for locks held by
    other hosts; `stats` always passes `--no-lock`. Inline `--with-stats` executes `_stats::cmd` inside an isolated
    subshell that resets traps, closes any inherited lock FD copy without `flock -u`, clears optional-lib sentinels, and
-   unsets `RESTIC_FROM_*` on `copy --with-stats` (the obsolete `common::run_restic_stats` helper was removed).
+   unsets `RESTIC_FROM_*` on `copy --with-stats`.
 
 ### Exit-Code & Signal State Machine
 
@@ -144,10 +145,11 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 
 ## 4. Security & Secret Isolation Boundaries
 
-- **Pre-source ciphertext and mode gate**: `common::assert_decrypted` reads the first `9` bytes with `head -c 9 | od`
-  (prefixing bare names with `./` so leading-hyphen filenames never parse as options) and rejects `git-crypt` magic
-  `004749544352595054`. `common::check_file_perms` uses `find -L -prune` to reject world-writable (`-0002`) files or
-  parent directories before any shell code is sourced, and warns on group-writable or world/group-readable secrets.
+- **Pre-source binary and mode gate**: `common::assert_not_binary` scans the full file for NUL bytes via POSIX `tr`
+  and `wc` (prefixing bare names with `./` so leading-hyphen filenames never parse as options) and rejects binary files,
+  including locked `git-crypt` blobs. `common::check_file_perms` uses `find -L -prune` to reject world-writable (`-0002`)
+  files or parent directories before any shell code is sourced, and warns on group-writable or world/group-readable
+  secrets.
 - **Off-`argv` `MQTT_PASSWORD` delivery**: `common::source_env_file` runs `export -n MQTT_PASSWORD` immediately after
   sourcing so child processes (`restic`, `rclone`, hooks) never inherit broker credentials. When `MQTT_PASSWORD` is
   set (validated free of CR/LF), `mqtt::run_client` creates an ephemeral `0700` directory in

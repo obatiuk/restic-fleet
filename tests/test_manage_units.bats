@@ -120,7 +120,7 @@ _assert_file_eq() {
     write_git_crypt_file "${CASE_DIR}/encrypted.conf"
     run --separate-stderr _run_manage render --config "${CASE_DIR}/encrypted.conf" --output-dir "${CASE_DIR}/out"
     assert_failure
-    assert_stderr --partial "git-crypt"
+    assert_stderr --partial "binary"
 
     # Invalid backend
     cat >"${CASE_DIR}/bad-backend.conf" <<'EOF'
@@ -665,6 +665,7 @@ RequiresMountsFor=/srv
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 WorkingDirectory=/srv/app
 Environment="RESTIC_CACHE_DIR=/var/cache/restic"
 Environment="CUSTOM_FLAG=hello world"
@@ -707,6 +708,7 @@ RequiresMountsFor=/srv
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 WorkingDirectory=/srv/app
 Environment="RESTIC_CACHE_DIR=/var/cache/restic"
 Environment="CUSTOM_FLAG=hello world"
@@ -739,6 +741,7 @@ RequiresMountsFor=/srv
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 WorkingDirectory=/srv/app
 Environment="RESTIC_CACHE_DIR=/var/cache/restic"
 Environment="CUSTOM_FLAG=hello world"
@@ -1779,6 +1782,7 @@ StartLimitBurst=2
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 TimeoutStartSec=2h
 ExecStart=/usr/local/bin/restic-fleet backup --config-dir /srv/app/restic --instance %i
 Restart=on-failure
@@ -1798,6 +1802,7 @@ StartLimitBurst=2
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 TimeoutStartSec=2h
 ExecStart=/usr/local/bin/restic-fleet stats --config-dir /srv/app/restic --instance %i
 Restart=on-failure
@@ -1820,6 +1825,7 @@ StartLimitBurst=2
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 TimeoutStartSec=2h
 ExecStart=/bin/true
 Restart=on-failure
@@ -2246,6 +2252,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/%i"
 Environment="CUSTOM_FLAG=ok"
@@ -2262,6 +2269,7 @@ After=network-online.target restic-backup@%i.service
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/%i"
 Environment="CUSTOM_FLAG=ok"
@@ -2305,6 +2313,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/var/cache/restic/root/restic-full-backup-monthly"
 Environment="CUSTOM_FLAG=ok"
@@ -2321,6 +2330,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+RuntimeDirectory=restic-fleet
 Environment="XDG_CACHE_HOME=${_workdir}/var/cache/xdg"
 Environment="RESTIC_CACHE_DIR=${_workdir}/hook-cache/custom"
 Environment="CUSTOM_FLAG=ok"
@@ -4232,4 +4242,130 @@ EOF
         and .destdir == $d
         and .output == ""
     ' <<<"${output}" >/dev/null
+}
+
+@test "manage-units: Verify DSL options and SCHED_ENVIRONMENT reject CR and LF characters" {
+    # 1. Single-line DSL option containing newline or carriage return is rejected
+    cat >"${CASE_DIR}/dsl-nl.conf" <<'EOF'
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+restic-fleet::job::custom \
+    --name job-nl \
+    --calendar '*-*-* 02:00:00' \
+    --command '/bin/true' \
+    --description $'Good\nExecStart=/bin/evil'
+EOF
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/dsl-nl.conf" --output-dir "${CASE_DIR}/out-nl"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+
+    cat >"${CASE_DIR}/dsl-cr.conf" <<'EOF'
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+restic-fleet::job::custom \
+    --name job-cr \
+    --calendar '*-*-* 02:00:00' \
+    --command '/bin/true' \
+    --description $'Good\rExecStart=/bin/evil'
+EOF
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/dsl-cr.conf" --output-dir "${CASE_DIR}/out-cr"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+
+    cat >"${CASE_DIR}/dsl-extra-cr.conf" <<'EOF'
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+restic-fleet::job::backup \
+    --schedule daily \
+    --instance srv-primary \
+    --calendar '*-*-* 02:00:00' \
+    -- $'--tag=ok\rbad'
+EOF
+    run --separate-stderr _run_manage render \
+        --config "${CASE_DIR}/dsl-extra-cr.conf" --output-dir "${CASE_DIR}/out-extra-cr"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+
+    # 2. SCHED_ENVIRONMENT entry containing CR is rejected
+    cat >"${CASE_DIR}/env-cr.conf" <<'EOF'
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+SCHED_ENVIRONMENT=$'FOO=bar\rbaz'
+restic-fleet::job::backup --schedule daily --instance srv-primary --calendar '*-*-* 02:00:00'
+EOF
+    run --separate-stderr _run_manage render --config "${CASE_DIR}/env-cr.conf" --output-dir "${CASE_DIR}/out-env-cr"
+    assert_failure
+    assert_stderr --partial "ERROR:"
+}
+
+@test "manage-units: Verify RESTIC_FLEET_COPY_FROM_ENV_FILE and literal ExecStart paths escape % while preserving %i and %u" {
+    cat >"${CASE_DIR}/pct.conf" <<'EOF'
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/100%/restic"
+SCHED_STATS_ENABLED="false"
+SCHED_ENVIRONMENT="KEEP_SPEC=%u-%i"
+restic-fleet::job::copy \
+    --schedule daily \
+    --target offsite \
+    --from primary \
+    --calendar '*-*-* 02:00:00'
+EOF
+    run --separate-stderr _run_manage render \
+        --config "${CASE_DIR}/pct.conf" \
+        --prefix "/usr/local" \
+        --output-dir "${CASE_DIR}/out-pct"
+    assert_success
+
+    run cat "${CASE_DIR}/out-pct/restic-copy@offsite.service.d/10-restic-fleet.conf"
+    assert_output --partial 'Environment="RESTIC_FLEET_COPY_FROM_ENV_FILE=/srv/100%%/restic/.env.restic.primary"'
+
+    run cat "${CASE_DIR}/out-pct/restic-copy@.service"
+    assert_output --partial 'Environment="KEEP_SPEC=%u-%i"'
+    assert_output --partial '--env-file /srv/100%%/restic/.env.restic.%i'
+}
+
+@test "manage-units: Verify RuntimeDirectory=restic-fleet is emitted only on systemd-system units" {
+    local _be
+    for _be in systemd-system systemd-user systemd-219; do
+        cat >"${CASE_DIR}/rt-${_be}.conf" <<EOF
+SCHED_BACKEND="${_be}"
+SCHED_CONFIG_DIR="/srv/app/restic"
+restic-fleet::job::backup --schedule daily --instance srv-primary --calendar '*-*-* 02:00:00'
+EOF
+        run --separate-stderr _run_manage render \
+            --config "${CASE_DIR}/rt-${_be}.conf" \
+            --prefix "/usr/local" \
+            --output-dir "${CASE_DIR}/out-rt-${_be}"
+        assert_success
+        run cat "${CASE_DIR}/out-rt-${_be}/restic-backup@.service"
+        if [[ "${_be}" == "systemd-system" ]]; then
+            assert_output --partial "RuntimeDirectory=restic-fleet"
+        else
+            refute_output --partial "RuntimeDirectory=restic-fleet"
+        fi
+    done
+}
+
+@test "manage-units: Verify check rejects unsafe manifest entries matching install and uninstall" {
+    local _prefix="${CASE_DIR}/prefix-sec20"
+    local _unit_dir="${CASE_DIR}/units-sec20"
+    mkdir -p "${_prefix}/bin" "${_unit_dir}"
+    write_exec "${_prefix}/bin/restic-fleet" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+    cat >"${CASE_DIR}/sec20.conf" <<EOF
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="/srv/app/restic"
+SCHED_UNIT_DIR="${_unit_dir}"
+restic-fleet::job::backup --schedule daily --instance srv-primary --calendar '*-*-* 02:00:00'
+EOF
+    run --separate-stderr _run_manage install --config "${CASE_DIR}/sec20.conf" --prefix "${_prefix}"
+    assert_success
+
+    printf '../escape.service\n' >>"${_unit_dir}/.restic-fleet.manifest"
+    run --separate-stderr _run_manage check --config "${CASE_DIR}/sec20.conf" --prefix "${_prefix}"
+    assert_failure
+    assert_stderr --partial "Unsafe manifest entry"
 }

@@ -144,7 +144,7 @@ _run_hook() {
         MOCK_MQTT_PAYLOAD='{"wire_connected":true}'
     assert_success
     assert_output ""
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(cat "${_log}")" \
         "MOSQUITTO_SUB:[-h][mqtt.example.com][-p][8883][-N][-t][status/network/primary][-C][1][-W][5]"
 
@@ -302,7 +302,7 @@ _run_hook() {
         MOCK_XDG_REPORT_FILE="${_xdg_report}" \
         MOCK_XDG_BODY_FILE="${_xdg_body}"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
     _exp="MOSQUITTO_SUB:[-h][broker.example.org][-u][alice][-i][gate-myhost][--insecure]"
     _exp+="[-N][-t][status/wan][-C][1][-W][5]"
     assert_equal "$(cat "${_log}")" "${_exp}"
@@ -667,7 +667,7 @@ EOF
         ' _ "${HOOKS_LIB}"
     assert_success
     assert_output "CALLER_XDG=${_caller_xdg}"
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     assert_equal "$(cat "${_log}")" \
         "MOSQUITTO_SUB:[-h][broker.example.org][-u][alice][-N][-t][status/wan][-C][1][-W][5]"
@@ -749,7 +749,7 @@ EOF
             _hooks::preflight_mqtt
         ' _ "${HOOKS_LIB}"
     assert_success
-    refute_stderr
+    assert_stderr --partial "Warning:"
 
     local _report_line _used_dir
     _report_line="$(cat "${_xdg_report}")"
@@ -886,7 +886,7 @@ EOF
         ' _ "${HOOKS_LIB}"
     assert_success
     assert_output ""
-    refute_stderr
+    assert_stderr --partial "Warning:"
     assert_equal "$(cat "${_report}")" "uplink=wired|s3:https://example.com/primary|||||"
 }
 

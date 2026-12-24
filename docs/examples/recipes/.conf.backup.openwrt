@@ -33,15 +33,15 @@ restic-fleet::backup::create_stage_dir "openwrt-${_router_short}" || return 1
 # --- 2. Pull router configuration archive and package list ---
 
 # `sysupgrade -b -` streams the router's backup tarball to stdout.
-ssh "${_ssh_opts[@]}" "${_router_host}" "sysupgrade -b -" \
+ssh "${_ssh_opts[@]}" -- "${_router_host}" "sysupgrade -b -" \
     >"${BACKUP_STAGE_DIR}/openwrt-sysupgrade.tar.gz" || return 1
 
 # Save the OpenWrt firmware release info followed by the installed packages list.
 # OpenWrt 25.x+ uses `apk`, while OpenWrt 24.x and earlier use `opkg`.
 local _pkg_report="${BACKUP_STAGE_DIR}/openwrt-packages.txt"
-ssh "${_ssh_opts[@]}" "${_router_host}" "cat /etc/openwrt_release" >"${_pkg_report}" || return 1
+ssh "${_ssh_opts[@]}" -- "${_router_host}" "cat /etc/openwrt_release" >"${_pkg_report}" || return 1
 printf -- '---\n' >>"${_pkg_report}" || return 1
-ssh "${_ssh_opts[@]}" "${_router_host}" \
+ssh "${_ssh_opts[@]}" -- "${_router_host}" \
     "if command -v apk >/dev/null 2>&1; then apk list --installed; else opkg list-installed; fi" \
     >>"${_pkg_report}" || return 1
 

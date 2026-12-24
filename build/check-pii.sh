@@ -79,6 +79,8 @@ main() {
 
     _CHECK_PII_TMP_DIR="$(mktemp -d)"
     trap _cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     local merged_deny="${_CHECK_PII_TMP_DIR}/deny.patterns"
     _load_deny_patterns "${merged_deny}" "${use_default_denylist}" ${deny_files[@]+"${deny_files[@]}"}
@@ -248,7 +250,7 @@ _is_git_crypt_blob() {
 
 _is_binary_file() {
     local nul_count
-    nul_count="$(head -c 8192 -- "$1" | LC_ALL=C tr -cd '\000' | wc -c | tr -d ' ')"
+    nul_count="$(LC_ALL=C tr -cd '\000' <"$1" | wc -c | tr -d ' \t\n\r')"
     [[ "${nul_count}" != "0" ]]
 }
 
@@ -266,12 +268,14 @@ _scan_text_files() {
     local current_user="$2"
     shift 2
 
-    LC_ALL=C awk \
-        -v deny_file="${merged_deny}" \
-        -v current_user="${current_user}" \
-        -v display_prefix="${DISPLAY_PREFIX}" \
-        '
+    _PII_DENY_FILE="${merged_deny}" \
+        _PII_CURRENT_USER="${current_user}" \
+        _PII_DISPLAY_PREFIX="${DISPLAY_PREFIX}" \
+        LC_ALL=C awk '
 BEGIN {
+    deny_file = ENVIRON["_PII_DENY_FILE"]
+    current_user = ENVIRON["_PII_CURRENT_USER"]
+    display_prefix = ENVIRON["_PII_DISPLAY_PREFIX"]
     deny_count = 0
     if (deny_file != "") {
         while ((getline pat < deny_file) > 0) {
@@ -361,16 +365,31 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
     line = $0
     low = tolower(line)
 
-    # 1. Personal Linux/macOS home paths
+    # 1. Personal Linux, Fedora Silverblue, macOS, and Windows home paths
     rest = line
     offset = 0
-    while (match(rest, /\/(home|Users)\/[a-zA-Z0-9._-]+/)) {
+    while (match(rest, /\/(var\/home|home|Users)\/[a-zA-Z0-9._-]+/)) {
         abs_start = offset + RSTART
         prev_ch = (abs_start > 1 ? substr(line, abs_start - 1, 1) : "")
         seg = substr(rest, RSTART, RLENGTH)
         if (prev_ch !~ /[a-zA-Z0-9._-]/) {
-            split(seg, parts, "/")
-            if (!is_allowed_user(parts[3])) {
+            nparts = split(seg, parts, "/")
+            if (!is_allowed_user(parts[nparts])) {
+                report("personal-home-path", seg)
+            }
+        }
+        offset += RSTART + RLENGTH - 1
+        rest = substr(rest, RSTART + RLENGTH)
+    }
+    rest = line
+    offset = 0
+    while (match(rest, /[Cc]:\\[Uu]sers\\[a-zA-Z0-9._-]+/)) {
+        abs_start = offset + RSTART
+        prev_ch = (abs_start > 1 ? substr(line, abs_start - 1, 1) : "")
+        seg = substr(rest, RSTART, RLENGTH)
+        if (prev_ch !~ /[a-zA-Z0-9._-]/) {
+            split(seg, wparts, "\\")
+            if (!is_allowed_user(tolower(wparts[3]))) {
                 report("personal-home-path", seg)
             }
         }
@@ -378,7 +397,7 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
         rest = substr(rest, RSTART + RLENGTH)
     }
 
-    # 2. Private RFC 1918 IPv4 addresses
+    # 2. Private RFC 1918 and RFC 6598 CGNAT IPv4 addresses
     rest = line
     while (match(rest, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
         prev_ch = (RSTART > 1 ? substr(rest, RSTART - 1, 1) : "")
@@ -388,7 +407,8 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
             split(ip, oct, ".")
             a = oct[1] + 0; b = oct[2] + 0; c = oct[3] + 0; d = oct[4] + 0
             if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
-                if (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)) {
+                if (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+                    (a == 100 && b >= 64 && b <= 127)) {
                     report("private-ip", ip)
                 }
             }
@@ -396,16 +416,19 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
         rest = substr(rest, RSTART + RLENGTH)
     }
 
-    # 3. Private RFC 4193 IPv6 ULA addresses
+    # 3. Private RFC 4193 IPv6 ULA and RFC 4291 link-local addresses
     if (match(low, /(^|[^a-z0-9:])f[cd][0-9a-f][0-9a-f]:[0-9a-f]*:/)) {
         report("private-ip", "IPv6 ULA address")
     }
+    if (match(low, /(^|[^a-z0-9:])fe[89ab][0-9a-f]:[0-9a-f]*:/)) {
+        report("private-ip", "IPv6 link-local address")
+    }
 
-    # 4. Private local/internal domain suffixes
+    # 4. Private local/internal domain suffixes (including Tailscale .ts.net)
     rest = low
     while (match(rest, /[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+/)) {
         dom = substr(rest, RSTART, RLENGTH)
-        if (dom ~ /\.(lan|home\.arpa|internal|localdomain)$/) {
+        if (dom ~ /\.(lan|home\.arpa|internal|localdomain|ts\.net)$/) {
             report("private-domain", dom)
         }
         rest = substr(rest, RSTART + RLENGTH)
@@ -426,10 +449,18 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
     if (match(line, /-----[B]EGIN ([A-Z0-9 ]+ )?[P]RIVATE [K]EY-----/)) {
         report("secret-token", "PEM private key header")
     }
+    if (match(line, /-----[B]EGIN [P]GP [P]RIVATE [K]EY [B]LOCK-----/)) {
+        report("secret-token", "PGP private key header")
+    }
     scan_token(line, "[g]h[pousr]_[A-Za-z0-9]+", 24, 0, "", "GitHub token pattern")
     scan_token(line, "[g]ithub_pat_[A-Za-z0-9_]+", 31, 0, "", "GitHub fine-grained token pattern")
     scan_token(line, "[g]lpat-[A-Za-z0-9_-]+", 22, 0, "", "GitLab token pattern")
     scan_token(line, "[A]KIA[0-9A-Z]+", 20, 20, "[A-Z0-9]", "AWS access key ID pattern")
+    scan_token(line, "[A]SIA[0-9A-Z]+", 20, 20, "[A-Z0-9]", "AWS temporary access key ID pattern")
+    scan_token(line, "[A]Iza[0-9A-Za-z_-]+", 39, 39, "[A-Za-z0-9_-]", "Google API key pattern")
+    scan_token(line, "[h]f_[A-Za-z0-9]+", 23, 0, "[A-Za-z0-9_]", "Hugging Face token pattern")
+    scan_token(line, "[n]pm_[A-Za-z0-9]+", 36, 0, "[A-Za-z0-9_]", "npm token pattern")
+    scan_token(line, "[p]ypi-[A-Za-z0-9_-]+", 30, 0, "[A-Za-z0-9_-]", "PyPI token pattern")
     scan_token(line, "[x]ox[baprs]-[A-Za-z0-9-]+", 15, 0, "[A-Za-z0-9]", "Slack token pattern")
 
     # 7. Active non-generic OS username (exempt public GitHub HTTPS links, Shields.io tag badges, and root LICENSE)

@@ -360,6 +360,11 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
         local -A _env_idx=()
         local _line _trimmed _key _val
         while IFS= read -r _line || [[ -n "${_line}" ]]; do
+            if [[ "${_line}" == *$'\r'* || "${_line}" == *$'\n'* ]]; then
+                restic-fleet::common::err \
+                    "SCHED_ENVIRONMENT entries must not contain carriage-return or newline characters."
+                return 1
+            fi
             _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
             [[ -n "${_trimmed}" ]] || continue
             if [[ "${_trimmed}" != *=* ]]; then
@@ -627,8 +632,9 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
                     return 1
                 fi
                 while [[ $# -gt 0 ]]; do
-                    if [[ "$1" == *$'\n'* ]]; then
-                        _units_dsl::err "${_loc}" "Extra argument in ${_fn} must not contain newline characters."
+                    if [[ "$1" == *$'\n'* || "$1" == *$'\r'* ]]; then
+                        _units_dsl::err "${_loc}" \
+                            "Extra argument in ${_fn} must not contain newline or carriage-return characters."
                         return 1
                     fi
                     _kv_eargs="${_kv_eargs:+${_kv_eargs}$'\n'}$1"
@@ -720,6 +726,12 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
                     return 1
                 fi
                 continue
+            fi
+
+            if [[ "${_val}" == *$'\n'* || "${_val}" == *$'\r'* ]]; then
+                _units_dsl::err "${_loc}" \
+                    "${_opt} in ${_fn} must not contain newline or carriage-return characters."
+                return 1
             fi
 
             _val="$(restic-fleet::common::trim_ws "${_val}")"
@@ -1310,7 +1322,7 @@ EOF
         fi
     }
 
-    # Resolve, verify (assert_decrypted + check_file_perms), and source the manifest,
+    # Resolve, verify (assert_not_binary + check_file_perms), and source the manifest,
     # load the scheduler backend, normalize SCHED_CONFIG_DIR/SCHED_UNIT_DIR/SCHED_MANIFEST_FILE/
     # SCHED_WORKING_DIR (avoiding double _DESTDIR prefixing on SCHED_MANIFEST_FILE),
     # and validate global settings and declared jobs.
@@ -1323,8 +1335,8 @@ EOF
         if [[ "${_cfg}" != */* ]]; then
             _cfg="./${_cfg}"
         fi
-        # Refuse git-crypt encrypted or world-writable manifests before sourcing arbitrary shell.
-        restic-fleet::common::assert_decrypted "${_cfg}" || return 1
+        # Refuse binary (including git-crypt) or world-writable manifests before sourcing arbitrary shell.
+        restic-fleet::common::assert_not_binary "${_cfg}" || return 1
         restic-fleet::common::check_file_perms "${_cfg}" code || return 1
 
         _units_dsl::reset "${_cfg}"
@@ -1743,6 +1755,7 @@ EOF
             while IFS= read -r _line || [[ -n "${_line}" ]]; do
                 _line="$(restic-fleet::common::trim_ws "${_line}")"
                 [[ -n "${_line}" ]] || continue
+                _units::validate_manifest_rel "${_line}" || return 1
                 _actual_set["${_line}"]=1
                 if [[ -z "${_expected_set[${_line}]:-}" ]]; then
                     _msg="Orphaned unit listed in manifest: ${_line}"
