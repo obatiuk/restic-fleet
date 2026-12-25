@@ -682,7 +682,7 @@ EOF
     assert_failure
     assert_stderr --partial "'flock' command not found. Aborting!"
 
-    # Restore flock and verify MQTT, log rotation, and pre-flight checks
+    # Restore flock and verify core check_prereqs vs extension phase::prereq checks
     write_exec "${bin_dir}/flock" <<EOF
 #!${BASH}
 exit 0
@@ -691,7 +691,9 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED PATH="${bin_dir}" REPO_MQTT_ENABLED="true" "${BASH}" -euo pipefail -c '
         source "$1"
         _common::check_prereqs
-    ' _ "${COMMON_LIB}"
+        source "$2/mqtt.sh"
+        restic-fleet::hook::run phase::prereq
+    ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "'mosquitto_pub' command not found. Aborting!"
 
@@ -707,9 +709,11 @@ EOF
         PATH="${bin_dir}" REPO_PREFLIGHT_NM_ONLINE="true" "${BASH}" -euo pipefail -c '
         source "$1"
         _common::check_prereqs
-    ' _ "${COMMON_LIB}"
+        source "$2/nm-online.sh"
+        restic-fleet::hook::run phase::prereq
+    ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
-    assert_stderr --partial "'nm-online' command not found. Aborting!"
+    assert_stderr --partial "nm-online executable was not found in PATH."
 
     run --separate-stderr env -u BACKUP_PREFLIGHT_MQTT \
         PATH="${bin_dir}" \
@@ -719,14 +723,18 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _common::check_prereqs
-        ' _ "${COMMON_LIB}"
+            source "$2/mqtt.sh"
+            restic-fleet::hook::run phase::prereq
+        ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_success
 
     run --separate-stderr env -u BACKUP_PREFLIGHT_MQTT \
         PATH="${bin_dir}" REPO_PREFLIGHT_MQTT="true" "${BASH}" -euo pipefail -c '
         source "$1"
         _common::check_prereqs
-    ' _ "${COMMON_LIB}"
+        source "$2/mqtt.sh"
+        restic-fleet::hook::run phase::prereq
+    ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "'mosquitto_sub' command not found. Aborting!"
 
@@ -740,16 +748,24 @@ EOF
         PATH="${bin_dir}" REPO_PREFLIGHT_MQTT="true" "${BASH}" -euo pipefail -c '
         source "$1"
         _common::check_prereqs
-    ' _ "${COMMON_LIB}"
+        source "$2/mqtt.sh"
+        restic-fleet::hook::run phase::prereq
+    ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
 
-    # REPO_NOTIFY_BACKENDS=mqtt requires jq and mosquitto_pub
+    # REPO_NOTIFY_BACKENDS=mqtt requires mosquitto_pub and jq in mqtt phase::prereq
+    write_exec "${bin_dir}/mosquitto_pub" <<EOF
+#!${BASH}
+exit 0
+EOF
     run --separate-stderr env -u NOTIFY_BACKENDS \
         PATH="${bin_dir}" REPO_NOTIFY_BACKENDS="mqtt" "${BASH}" -euo pipefail -c '
         source "$1"
         _common::check_prereqs
-    ' _ "${COMMON_LIB}"
+        source "$2/mqtt.sh"
+        restic-fleet::hook::run phase::prereq
+    ' _ "${COMMON_LIB}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "'jq' command not found. Aborting!"
 }
@@ -1561,10 +1577,15 @@ EOF
     local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
     local _lock_lib="${REPO_ROOT}/src/bin/restic-fleet"
 
-    # 1. Exit 0 is a silent no-op even when MQTT, lock_acquired, and mqtt_running are active
+    local _bkp_topic="homeassistant/device/restic-backup-myhost-srv-primary/state"
+    local _chk_topic="homeassistant/device/restic-repo-primary/check_state"
+    local _prn_topic="homeassistant/device/restic-repo-primary/prune_state"
+
+    # 1. Exit 0 is a silent no-op even when MQTT, lock_acquired, and state_running are active
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_BACKUP_STATE_TOPIC="${_bkp_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1573,9 +1594,10 @@ EOF
             _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 0 \
                 --signal "" \
-                --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
+                --command backup \
+                --scope backup \
                 --lock-acquired 1 \
-                --mqtt-running 1
+                --state-running 1
         ' _ "${COMMON_LIB}" "${_lock_lib}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     refute_output
@@ -1583,11 +1605,12 @@ EOF
     assert_equal "$(mock_mqtt_count)" "0"
     assert_equal "$(cat "${MOCK_LOG}")" ""
 
-    # 2. Graceful SIGTERM stop with --mqtt-running 1 logs warning, reverts state to Idle, and notifies warn
+    # 2. Graceful SIGTERM stop with --state-running 1 logs warning, reverts state to Idle, and notifies warn
     mock_reset_logs
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_BACKUP_STATE_TOPIC="${_bkp_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1595,24 +1618,26 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 143 \
-                --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
+                --command backup \
+                --scope backup \
                 --lock-acquired 1 \
-                --mqtt-running 1
+                --state-running 1
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     assert_stderr "Warning: Backup stopped for Restic Backup: srv/primary@myhost (SIGTERM, exit 143)."
     assert_equal "$(mock_mqtt_count)" "1"
-    assert_equal "$(mock_mqtt_topic 1)" "homeassistant/device/restic-backup-myhost-srv-primary/state"
+    assert_equal "$(mock_mqtt_topic 1)" "${_bkp_topic}"
     assert_equal "$(mock_mqtt_retain 1)" "1"
     assert_equal "$(mock_mqtt_payload 1)" '{"state":"Idle"}'
     run cat "${MOCK_LOG}"
     assert_output --partial "NOTIFY_EXEC:[warn][Restic Backup: srv/primary@myhost][Backup stopped (SIGTERM, exit 143).]"
 
-    # 3. Graceful SIGTERM stop via --signal TERM with --mqtt-running 0 warns without publishing MQTT Idle
+    # 3. Graceful SIGTERM stop via --signal TERM with --state-running 0 warns without publishing MQTT Idle
     mock_reset_logs
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_REPO_CHECK_STATE_TOPIC="${_chk_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1621,9 +1646,10 @@ EOF
             _common::report_job_exit \
                 "Restic Check: primary@myhost" "Repository check" skip 1 \
                 --signal "TERM" \
-                --state-topic "homeassistant/device/restic-repo-primary/check_state" \
+                --command check \
+                --scope repo_check \
                 --lock-acquired 1 \
-                --mqtt-running 0
+                --state-running 0
         ' _ "${COMMON_LIB}" "${_lock_lib}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     assert_stderr "Warning: Repository check stopped for Restic Check: primary@myhost (SIGTERM, exit 1)."
@@ -1636,6 +1662,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_BACKUP_STATE_TOPIC="${_bkp_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1644,9 +1671,10 @@ EOF
             _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 143 \
                 --signal "INT" \
-                --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
+                --command backup \
+                --scope backup \
                 --lock-acquired 1 \
-                --mqtt-running 1
+                --state-running 1
         ' _ "${COMMON_LIB}" "${_lock_lib}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     refute_stderr
@@ -1660,6 +1688,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_BACKUP_STATE_TOPIC="${_bkp_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1667,7 +1696,8 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 11 \
-                --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
+                --command backup \
+                --scope backup \
                 --lock-acquired 1
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
@@ -1685,6 +1715,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_REPO_PRUNE_STATE_TOPIC="${_prn_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1692,17 +1723,19 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
-                --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
+                --command prune \
+                --scope repo_prune \
                 --lock-acquired 1
             _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
-                --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
+                --command prune \
+                --scope repo_prune \
                 --lock-acquired 0
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     refute_stderr
     assert_equal "$(mock_mqtt_count)" "1"
-    assert_equal "$(mock_mqtt_topic 1)" "homeassistant/device/restic-repo-primary/prune_state"
+    assert_equal "$(mock_mqtt_topic 1)" "${_prn_topic}"
     assert_equal "$(mock_mqtt_retain 1)" "1"
     assert_equal "$(mock_mqtt_payload 1)" '{"state":"Skipped"}'
     local _skip_warns
@@ -1724,11 +1757,15 @@ EOF
 
     local _mqtt_lib="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
     local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
+    local _bkp_topic="homeassistant/device/restic-backup-myhost-srv-primary/state"
+    local _chk_topic="homeassistant/device/restic-repo-primary/check_state"
+    local _prn_topic="homeassistant/device/restic-repo-primary/prune_state"
 
     # 1. Generic failure honors lock_acquired (0 skips MQTT, 1 publishes Failure) and formats "<action> failed"
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_REPO_PRUNE_STATE_TOPIC="${_prn_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1736,12 +1773,14 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 7 \
-                --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
+                --command prune \
+                --scope repo_prune \
                 --lock-acquired 0 \
                 --reason ""
             _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 7 \
-                --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
+                --command prune \
+                --scope repo_prune \
                 --lock-acquired 1
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
@@ -1757,6 +1796,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_REPO_CHECK_STATE_TOPIC="${_chk_topic}" \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         "${BASH}" -euo pipefail -c '
@@ -1764,18 +1804,20 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Copy: src->dst@myhost" "Repository copy" fail 9 \
-                --state-topic "" \
+                --command copy \
+                --scope "" \
                 --reason "Post-upload verification failed"
             _common::report_job_exit \
                 "Restic Check: primary@myhost" "Repository check" skip 1 \
-                --state-topic "homeassistant/device/restic-repo-primary/check_state" \
+                --command check \
+                --scope repo_check \
                 --lock-acquired 1 \
                 --reason "Repository check reported 2 error(s)"
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     refute_stderr
     assert_equal "$(mock_mqtt_count)" "1"
-    assert_equal "$(mock_mqtt_topic 1)" "homeassistant/device/restic-repo-primary/check_state"
+    assert_equal "$(mock_mqtt_topic 1)" "${_chk_topic}"
     assert_equal "$(mock_mqtt_payload 1)" '{"state":"Failure"}'
     run cat "${MOCK_LOG}"
     assert_output --partial \
@@ -1788,6 +1830,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_BACKUP_STATE_TOPIC="${_bkp_topic}" \
         MOCK_MOSQUITTO_PUB_EXIT=5 \
         REPO_NOTIFY_BACKENDS="exec" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
@@ -1796,7 +1839,8 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Backup: srv/primary@myhost" "Backup" fail 4 \
-                --state-topic "homeassistant/device/restic-backup-myhost-srv-primary/state" \
+                --command backup \
+                --scope backup \
                 --lock-acquired 1
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
@@ -1811,9 +1855,10 @@ EOF
         '_common::report_job_exit "Label" "" fail 1' \
         '_common::report_job_exit "Label" "Backup" bogus 11' \
         '_common::report_job_exit "Label" "Backup" fail 1 --lock-acquired 2' \
-        '_common::report_job_exit "Label" "Backup" fail 1 --mqtt-running yes' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --state-running yes' \
         '_common::report_job_exit "Label" "Backup" fail 1 --signal' \
-        '_common::report_job_exit "Label" "Backup" fail 1 --state-topic' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --command' \
+        '_common::report_job_exit "Label" "Backup" fail 1 --scope' \
         '_common::report_job_exit "Label" "Backup" fail 1 --reason' \
         '_common::report_job_exit "Label" "Backup" fail 0 --unknown'; do
         run --separate-stderr "${BASH}" -euo pipefail -c \
@@ -1835,12 +1880,14 @@ EOF
 
     local _mqtt_lib="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
     local _notify_lib="${REPO_ROOT}/src/lib/extensions/notify.sh"
+    local _prn_topic="homeassistant/device/restic-repo-primary/prune_state"
 
     # 1. "skip" policy with exit 11 and non-empty --reason publishes Failure (not Skipped) and fires err alerts
     run --separate-stderr env -u MQTT_ENABLED -u NOTIFY_BACKENDS -u NOTIFY_MQTT_TOPIC -u NOTIFY_MQTT_SEVERITIES \
         -u NOTIFY_CMD \
         PATH="${MOCK_BIN}:${PATH}" \
         REPO_MQTT_ENABLED="true" \
+        HASS_REPO_PRUNE_STATE_TOPIC="${_prn_topic}" \
         REPO_NOTIFY_BACKENDS="synology mqtt exec" \
         REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
         REPO_NOTIFY_MQTT_SEVERITIES="err" \
@@ -1850,14 +1897,15 @@ EOF
             restic-fleet::mqtt::init
             _common::report_job_exit \
                 "Restic Prune: primary@myhost" "Repository prune" skip 11 \
-                --state-topic "homeassistant/device/restic-repo-primary/prune_state" \
+                --command prune \
+                --scope repo_prune \
                 --lock-acquired 1 \
                 --reason "Post-upload verification failed"
         ' _ "${COMMON_LIB}" "${_mqtt_lib}" "${_notify_lib}"
     assert_success
     refute_stderr
     assert_equal "$(mock_mqtt_count)" "2"
-    assert_equal "$(mock_mqtt_topic 1)" "homeassistant/device/restic-repo-primary/prune_state"
+    assert_equal "$(mock_mqtt_topic 1)" "${_prn_topic}"
     assert_equal "$(mock_mqtt_retain 1)" "1"
     assert_equal "$(mock_mqtt_payload 1)" '{"state":"Failure"}'
     assert_equal "$(mock_mqtt_topic 2)" "alerts/restic"

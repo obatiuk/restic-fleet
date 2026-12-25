@@ -199,7 +199,7 @@ jobs:
           # Verify full install (core + all optional extensions + optional commands)
           make -C "${extract_dir}" install DESTDIR="${stage_dir}" PREFIX="/usr/local"
           test -x "${stage_dir}/usr/local/bin/restic-fleet"
-          for ext_name in hooks.sh mqtt.sh notify.sh scheduler.sh; do
+          for ext_name in hooks.sh mqtt.sh nm-online.sh notify.sh scheduler.sh; do
             test -r "${stage_dir}/usr/local/lib/restic-fleet/extensions/${ext_name}"
           done
           test -x "${stage_dir}/usr/local/lib/restic-fleet/commands/units/manage.sh"

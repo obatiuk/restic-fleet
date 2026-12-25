@@ -88,6 +88,7 @@ _stage_full_prefix() {
     assert_output --partial "OK: core runtime (self-contained)"
     assert_output --partial "OK: extension installed: hooks"
     assert_output --partial "OK: extension installed: mqtt"
+    assert_output --partial "OK: extension installed: nm-online"
     assert_output --partial "OK: extension installed: notify"
     assert_output --partial "OK: extension installed: scheduler"
     assert_output --partial "OK: command installed: units"
@@ -287,6 +288,7 @@ EOF
     assert_output --partial "OK: core runtime (self-contained)"
     assert_output --partial "Info: extension not installed: hooks"
     assert_output --partial "Info: extension not installed: mqtt"
+    assert_output --partial "Info: extension not installed: nm-online"
     assert_output --partial "Info: extension not installed: notify"
     assert_output --partial "Info: extension not installed: scheduler"
     assert_output --partial "Info: command not installed: units"
@@ -384,13 +386,13 @@ EOF
     assert_failure 1
     assert_stderr --partial "missing extension 'mqtt'"
 
-    # 2. Single-quoted value with inline comment enables missing hooks
+    # 2. Single-quoted value with inline comment enables missing nm-online
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
 REPO_PREFLIGHT_NM_ONLINE='true' # check net
 EOF
     _run_solo_doctor
     assert_failure 1
-    assert_stderr --partial "missing extension 'hooks'"
+    assert_stderr --partial "missing extension 'nm-online'"
 
     # 3. Quoted disabled/empty values with inline comments and unquoted leading '#' do NOT fail
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
@@ -403,14 +405,14 @@ EOF
     assert_success
     refute_stderr --partial "ERROR:"
 
-    # 4. Quoted mqtt backend with inline comment reports BOTH notify and mqtt missing
+    # 4. Quoted mqtt backend with inline comment reports only mqtt missing (not notify)
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
 REPO_NOTIFY_BACKENDS="mqtt" # alerts
 EOF
     _run_solo_doctor
     assert_failure 1
-    assert_stderr --partial "missing extension 'notify'"
     assert_stderr --partial "missing extension 'mqtt'"
+    refute_stderr --partial "missing extension 'notify'"
 
     # 5. Hash inside double quotes stays intact while trailing inline comment is ignored
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
@@ -429,14 +431,15 @@ EOF
     assert_success
     refute_stderr --partial "ERROR:"
 
-    # 7. Same-file override: clearing REPO_PREFLIGHT_CMD leaves REPO_PREFLIGHT_NM_ONLINE=true requiring hooks
+    # 7. Same-file override: clearing REPO_PREFLIGHT_CMD leaves REPO_PREFLIGHT_NM_ONLINE=true requiring nm-online
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
 REPO_PREFLIGHT_NM_ONLINE=true
 REPO_PREFLIGHT_CMD=""
 EOF
     _run_solo_doctor
     assert_failure 1
-    assert_stderr --partial "missing extension 'hooks'"
+    assert_stderr --partial "missing extension 'nm-online'"
+    refute_stderr --partial "missing extension 'hooks'"
 
     # 8. Same-file override: REPO_NOTIFY_BACKENDS="mqtt" then "notify-send" requires only notify (not mqtt)
     cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
@@ -538,4 +541,41 @@ EOF
         "${_prefix}/bin/restic-fleet" doctor
     assert_success
     assert_output --partial "OK: restic-fleet v0.0.1 (${_prefix}/bin/restic-fleet)"
+}
+
+@test "doctor: Verify doctor runs read-only inspect callbacks without executing env files" {
+    local _prefix="${CASE_DIR}/prefix-inspect"
+    local _cfg_dir="${CASE_DIR}/inspect-cfg"
+    local _marker="${CASE_DIR}/inspect-must-not-run"
+    _stage_full_prefix "${_prefix}"
+    mkdir -m 0700 -p "${_cfg_dir}"
+
+    cat >"${_cfg_dir}/.conf.restic-fleet" <<EOF
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="${_cfg_dir}"
+EOF
+    chmod 0644 "${_cfg_dir}/.conf.restic-fleet"
+
+    cat >"${_cfg_dir}/.env.restic.primary" <<EOF
+REPO_PREFLIGHT_NM_ONLINE="true"
+REPO_MQTT_ENABLED="true"
+REPO_PREFLIGHT_CMD="echo ok"
+REPO_NOTIFY_BACKENDS="notify-send"
+touch "${_marker}"
+EOF
+    chmod 0600 "${_cfg_dir}/.env.restic.primary"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor --config "${_cfg_dir}/.conf.restic-fleet"
+    assert_failure 1
+    assert_stderr --partial "nm-online executable was not found in PATH."
+    assert_stderr --partial "mosquitto_pub was not found in PATH."
+    assert_output --partial "OK: hooks: .env.restic.primary (preflight_cmd set, post_verify_cmd unset)"
+    assert_output --partial "OK: notify: .env.restic.primary (backends=notify-send)"
+    assert [ ! -e "${_marker}" ]
 }

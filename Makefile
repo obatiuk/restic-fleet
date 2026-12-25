@@ -24,7 +24,7 @@ LIBDIR := $(PREFIX)/lib/restic-fleet
 EXTDIR := $(LIBDIR)/extensions
 CMDDIR := $(LIBDIR)/commands
 
-ALL_EXTENSIONS := hooks mqtt notify scheduler
+ALL_EXTENSIONS := hooks mqtt nm-online notify scheduler
 EXTENSIONS ?= $(ALL_EXTENSIONS)
 
 ALL_COMMANDS := units

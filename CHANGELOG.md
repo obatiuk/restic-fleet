@@ -4,6 +4,14 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Add an 8-slot lifecycle-hook registry with explicit extension ordering, path-traversal rejection, and read-only
+  doctor inspection callbacks
+- Split NetworkManager readiness checks into a dedicated opt-in extension and keep custom command hooks isolated from
+  MQTT uplink gating and broker alerts
+- Route MQTT telemetry and alert delivery through lifecycle events and alert hooks while streaming event JSON payloads
+  over stdin to avoid argument-length limits
+- Restore the core command lookup helper, register the NetworkManager extension in doctor and build installs, and
+  keep repository stats pre-flight skips limited to repository discovery and state
 - Log each verified unit name on stderr when running unit checks in verbose mode
 
 ## v0.0.1

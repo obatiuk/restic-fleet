@@ -752,8 +752,9 @@ server install, pass `PREFIX=/usr/local` with `sudo` when required. See
 - **Step 1:** Install only the standalone `restic-fleet` binary for minimal deployments that need core backups, checks,
   pruning, copies, stats, and diagnostics without hooks, notifications, `MQTT`, or unit management.
 - **Step 2:** Optionally add runtime extensions under `lib/restic-fleet/extensions/`. Pass a space-separated
-  `EXTENSIONS` list choosing from `hooks` for pre-flight and post-upload checks, `mqtt` for broker reporting, `notify`
-  for alerts, and `scheduler` for next-run timer lookup.
+  `EXTENSIONS` list choosing from `nm-online` for NetworkManager host-readiness checks, `hooks` for custom pre-flight
+  and post-upload commands, `mqtt` for broker reporting, uplink checks, and broker alerts, `notify` for desktop,
+  Synology, and custom alerts, and `scheduler` for next-run timer lookup.
 - **Step 3:** Optionally add the `units` CLI subcommand under `lib/restic-fleet/commands/units/` to generate and
   manage native background schedules.
 
@@ -764,7 +765,7 @@ server install, pass `PREFIX=/usr/local` with `sudo` when required. See
 # Step 1: Install only the standalone core binary.
 make install-core PREFIX="$HOME/.local"
 
-# Step 2: Optional - add selected runtime extensions: hooks, mqtt, notify, or scheduler.
+# Step 2: Optional - add selected runtime extensions: nm-online, hooks, mqtt, notify, or scheduler.
 make install-extensions EXTENSIONS="notify mqtt" PREFIX="$HOME/.local"
 
 # Step 3: Optional - add the units CLI subcommand for scheduler management.

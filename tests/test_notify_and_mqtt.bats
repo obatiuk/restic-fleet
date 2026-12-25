@@ -371,7 +371,7 @@ EOF
     refute_stderr
 }
 
-@test "notify-mqtt: Verify extensions/hooks.sh preflight_mqtt shares mqtt::resolve_args with extensions/mqtt.sh" {
+@test "notify-mqtt: Verify mqtt.sh preflight shares mqtt::resolve_args without loading hooks.sh" {
     local _mock_bin="${BATS_TEST_TMPDIR}/hooks-mqtt-bin"
     local _log="${BATS_TEST_TMPDIR}/hooks-mqtt.log"
     local _stdin="${BATS_TEST_TMPDIR}/hooks-mqtt.stdin"
@@ -401,7 +401,7 @@ EOF
         MOCK_XDG_REPORT_FILE="${_xdg_report}" \
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; source "$2"; _hooks::preflight_mqtt' _ "${MQTT_LIB}" "${HOOKS_LIB}"
+        'source "$1"; [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; _mqtt::preflight' _ "${MQTT_LIB}"
 
     assert_success
     refute_stderr
@@ -413,7 +413,7 @@ EOF
     assert_equal "$(cat "${_xdg_body}"; printf 'X')" $'-P secret\nX'
 }
 
-@test "notify-mqtt: Verify extensions/notify.sh auto-sources restic-fleet, lazy-loads mqtt, is idempotent, defaults" {
+@test "notify-mqtt: Verify extensions/notify.sh auto-sources restic-fleet, is idempotent, ignores mqtt silently, and defaults to none" {
     local _empty_bin="${BATS_TEST_TMPDIR}/empty-notify-bin"
     local _mock_bin="${BATS_TEST_TMPDIR}/lazy-mqtt-bin"
     local _log="${BATS_TEST_TMPDIR}/lazy-mqtt.log"
@@ -432,18 +432,13 @@ EOF
             source "$1"
             declare -F restic-fleet::common::err >/dev/null
             declare -F restic-fleet::notify::send >/dev/null
-            if declare -F restic-fleet::mqtt::publish >/dev/null; then
-                printf "MQTT_LOADED_EAGERLY\n"
-                exit 1
-            fi
+            declare -F restic-fleet::notify::inspect >/dev/null
+            ! declare -F restic-fleet::mqtt::publish >/dev/null
             printf "DEFAULT=%s\n" "${REPO_NOTIFY_BACKENDS}"
             restic-fleet::notify::send info "Backup" "Started"
             restic-fleet::notify::send warn "Backup" "Warning"
             restic-fleet::notify::send err "Backup" "Failed"
-            if declare -F restic-fleet::mqtt::publish >/dev/null; then
-                printf "MQTT_LOADED_ON_NONE\n"
-                exit 1
-            fi
+            ! declare -F restic-fleet::mqtt::publish >/dev/null
             printf "NONE_OK\n"
         ' _ "${NOTIFY_LIB}"
 
@@ -451,35 +446,32 @@ EOF
     assert_output $'DEFAULT=none\nNONE_OK'
     refute_stderr
 
+    # notify.sh ignores "mqtt" silently (no warning, does not load mqtt.sh) while running other backends
     : >"${_log}"
     : >"${_stdin}"
+    local _exec_script="${BATS_TEST_TMPDIR}/notify-ignore-mqtt.sh"
+    write_exec "${_exec_script}" <<EOF
+#!${BASH}
+printf 'EXEC:[%s][%s][%s]\n' "\$1" "\$2" "\$3" >>"${_log}"
+EOF
     run --separate-stderr env "${UNSET_MQTT[@]}" -u REPO_NOTIFY_MQTT_SEVERITIES -u MQTT_ENABLED \
         PATH="${_mock_bin}:${PATH}" \
         REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
-        REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
+        REPO_NOTIFY_BACKENDS="mqtt exec" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
+        REPO_NOTIFY_CMD="${_exec_script}" \
         "${BASH}" -euo pipefail -c '
             cd "$2"
             source "$1"
-            if declare -F restic-fleet::mqtt::publish >/dev/null; then
-                printf "MQTT_LOADED_EAGERLY\n"
-                exit 1
-            fi
-            restic-fleet::notify::send info "Backup" "Ignored"
-            if declare -F restic-fleet::mqtt::publish >/dev/null; then
-                printf "MQTT_LOADED_ON_FILTERED_SEVERITY\n"
-                exit 1
-            fi
+            ! declare -F restic-fleet::mqtt::publish >/dev/null
             restic-fleet::notify::send err "Backup" "Failed"
-            declare -F restic-fleet::mqtt::publish >/dev/null
-            printf "LAZY_OK\n"
+            ! declare -F restic-fleet::mqtt::publish >/dev/null
+            printf "IGNORED_OK\n"
         ' _ "${NOTIFY_LIB}" "${BATS_TEST_TMPDIR}"
 
     assert_success
-    assert_output "LAZY_OK"
+    assert_output "IGNORED_OK"
     refute_stderr
-    assert_equal "$(cat "${_log}")" "MOSQUITTO_PUB:[-h][broker.example.com][-t][alerts/restic][-s]"
-    assert_equal "$(jq -r '.title' <"${_stdin}")" "Backup"
-    assert_equal "$(jq -r '.message' <"${_stdin}")" "Failed"
+    assert_equal "$(cat "${_log}")" "EXEC:[err][Backup][Failed]"
 }
 
 @test "notify-mqtt: Verify notify-send backend maps severities, tracks numeric IDs, and replaces prior notifications" {
@@ -574,7 +566,7 @@ EOF
     assert_output --partial 'SYNONOTIFY:[DSMSupportFormCustomFailure]'
 }
 
-@test "notify-mqtt: Verify mqtt backend severity filter, jq JSON escaping, missing jq error, opt-in guards" {
+@test "notify-mqtt: Verify mqtt on::alert severity filter, jq JSON escaping, missing jq error, opt-in guards" {
     local _mock_bin="${BATS_TEST_TMPDIR}/nmqtt-bin"
     local _log="${BATS_TEST_TMPDIR}/nmqtt.log"
     local _stdin="${BATS_TEST_TMPDIR}/nmqtt.stdin"
@@ -589,10 +581,10 @@ EOF
         REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::notify::send info "InfoTitle" "InfoMsg"
-            restic-fleet::notify::send warn "WarnTitle" "WarnMsg"
-            restic-fleet::notify::send err "Err \"Title\"" "$2"
-        ' _ "${NOTIFY_LIB}" "${_multiline_msg}"
+            restic-fleet::hook::run on::alert info "InfoTitle" "InfoMsg"
+            restic-fleet::hook::run on::alert warn "WarnTitle" "WarnMsg"
+            restic-fleet::hook::run on::alert err "Err \"Title\"" "$2"
+        ' _ "${MQTT_LIB}" "${_multiline_msg}"
     assert_success
     refute_stderr
 
@@ -609,7 +601,7 @@ EOF
         PATH="${_mock_bin}:${PATH}" REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
         REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" REPO_NOTIFY_MQTT_SEVERITIES="warn err" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::notify::send warn "WarnTitle" "WarnMsg"' _ "${NOTIFY_LIB}"
+            'source "$1"; restic-fleet::hook::run on::alert warn "WarnTitle" "WarnMsg"' _ "${MQTT_LIB}"
     assert_success
     refute_stderr
     assert_equal "$(wc -l <"${_log}" | tr -d ' ')" "1"
@@ -623,8 +615,8 @@ EOF
     run --separate-stderr env "${UNSET_MQTT[@]}" -u REPO_NOTIFY_MQTT_SEVERITIES -u MQTT_ENABLED \
         PATH="${_no_jq_bin}" REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
         REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::notify::send err "Fallback \"Title\" & \\" "$2"' \
-        _ "${NOTIFY_LIB}" "${_multiline_msg}"
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::hook::run on::alert err "Fallback \"Title\" & \\" "$2"' \
+        _ "${MQTT_LIB}" "${_multiline_msg}"
     assert_success
     assert_stderr --partial "jq executable not found in PATH."
     assert_equal "$(wc -l <"${_log}" | tr -d ' ')" "0"
@@ -634,7 +626,7 @@ EOF
     run --separate-stderr env "${UNSET_MQTT[@]}" -u REPO_NOTIFY_MQTT_SEVERITIES \
         PATH="${_mock_bin}:${PATH}" REPO_MQTT_ENABLED=false MQTT_ENABLED=true \
         REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::notify::send err "T" "M"' _ "${NOTIFY_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::hook::run on::alert err "T" "M"' _ "${MQTT_LIB}"
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" ""
@@ -643,7 +635,7 @@ EOF
     run --separate-stderr env "${UNSET_MQTT[@]}" -u REPO_NOTIFY_MQTT_SEVERITIES -u MQTT_ENABLED \
         PATH="${_mock_bin}:${PATH}" REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
         REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::notify::send err "T" "M"' _ "${NOTIFY_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::hook::run on::alert err "T" "M"' _ "${MQTT_LIB}"
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" ""
@@ -702,8 +694,9 @@ EOF
         REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
         REPO_NOTIFY_CMD="${_exec_script}" \
         MOCK_NOTIFY_SEND_EXIT=1 \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::notify::send err "MultiAlert" "Something broke"' \
-        _ "${NOTIFY_LIB}"
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; source "$2"; restic-fleet::hook::run on::alert err "MultiAlert" "Something broke"' \
+        _ "${MQTT_LIB}" "${NOTIFY_LIB}"
     assert_success
 
     assert_stderr --partial "Warning:"
@@ -787,7 +780,7 @@ MQTT_PREFLIGHT_TOPIC="network/wan/state"
 MQTT_PREFLIGHT_CMD="jq -e '.connected == true'"
 EOF
 
-    # 1. Full run across mqtt::init, hooks::preflight_mqtt, mqtt::publish, and notify::send sources once
+    # 1. Full run across mqtt::init, _mqtt::preflight, mqtt::publish, and on::alert sources once
     : >"${_count_file}"
     : >"${_log}"
     run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED -u MQTT_HOST \
@@ -802,9 +795,9 @@ EOF
             source "$1"
             _common::load_optional_libs "$2"
             restic-fleet::mqtt::init
-            _hooks::preflight_mqtt
+            _mqtt::preflight
             restic-fleet::mqtt::publish --retain "test/state" "{\"state\":\"Running\"}"
-            restic-fleet::notify::send err "Backup" "Failed"
+            restic-fleet::hook::run on::alert err "Backup" "Failed"
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     assert_stderr --partial "Warning:"
@@ -821,8 +814,8 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _common::load_optional_libs "$2"
-            _hooks::preflight_mqtt
-            _hooks::preflight_mqtt
+            _mqtt::preflight
+            _mqtt::preflight
             restic-fleet::mqtt::resolve_args
             _mqtt::load_env
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
@@ -856,12 +849,11 @@ EOF
         REPO_MQTT_ENV_FILE="${_env_file}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            source "$2"
             _mqtt::load_env
             restic-fleet::mqtt::resolve_args
             restic-fleet::mqtt::init
-            _hooks::preflight_mqtt
-        ' _ "${MQTT_LIB}" "${HOOKS_LIB}"
+            _mqtt::preflight
+        ' _ "${MQTT_LIB}"
     assert_success
     refute_stderr
     assert_equal "$(wc -l <"${_count_file}" | tr -d ' \t\n')" "0"
@@ -1123,11 +1115,12 @@ EOF
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::notify::send err "Copy Alert" "Replication failed"
+            source "$2"
+            restic-fleet::hook::run on::alert err "Copy Alert" "Replication failed"
             printf "PARENT=%s|%s|%s|%s|%s\n" \
                 "${MQTT_PASSWORD}" "${RESTIC_FROM_PASSWORD}" "${RESTIC_FROM_PASSWORD_FILE}" \
                 "${RESTIC_FROM_PASSWORD_COMMAND}" "${RESTIC_FROM_KEY_HINT}"
-        ' _ "${NOTIFY_LIB}"
+        ' _ "${MQTT_LIB}" "${NOTIFY_LIB}"
     assert_success
     assert_output \
         "PARENT=notify-mqtt-secret|notify-from-secret|/tmp/notify-from-file|echo notify-from-cmd|notify-from-hint"

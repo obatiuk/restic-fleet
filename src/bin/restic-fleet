@@ -24,7 +24,7 @@
 #
 # Optional extensions and CLI commands (resolved via RESTIC_FLEET_LIB_DIR,
 # ../lib, or ../lib/restic-fleet; none are required for core commands):
-#   extensions/{hooks,mqtt,notify,scheduler}.sh and commands/units/manage.sh.
+#   extensions/{hooks,mqtt,nm-online,notify,scheduler}.sh and commands/units/manage.sh.
 #
 # Exit codes:
 #   0   Requested command succeeded.
@@ -586,11 +586,6 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         return "${_rf_se_exit_code}"
     }
 
-    # Return 0 when NetworkManager nm-online pre-flight gating is enabled.
-    _common::nm_online_preflight_enabled() {
-        [[ "${REPO_PREFLIGHT_NM_ONLINE:-false}" == "true" ]]
-    }
-
     # Verify that one or more required commands are available via command -v.
     # Arguments:
     #   $@  One or more command names or executable paths to look up.
@@ -611,16 +606,12 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         done
     }
 
-    # Verify required commands up front for the active script and enabled features.
-    # Always checks RESTIC_CMD[0] and date. Checks jq when --jq is passed or when
-    # REPO_NOTIFY_BACKENDS includes mqtt (note that REPO_MQTT_ENABLED=true and
-    # REPO_PREFLIGHT_MQTT=true do not check jq unless --jq is passed). Also checks
-    # flock (--lock), gzip (when RESTIC_FLEET_LOG_DIR is set), mosquitto_pub (MQTT
-    # publishing or mqtt notification backend), mosquitto_sub (MQTT pre-flight), and
-    # nm-online (REPO_PREFLIGHT_NM_ONLINE=true).
+    # Verify core required commands up front for the active script.
+    # Always checks RESTIC_CMD[0] and date; checks flock (--lock), jq (--jq),
+    # and gzip (when RESTIC_FLEET_LOG_DIR is set). Extension binaries are checked
+    # via the phase::prereq hook slot after extensions are loaded.
     # Globals:
-    #   RESTIC_CMD, REPO_RESTIC_CMD, REPO_NOTIFY_BACKENDS, REPO_MQTT_ENABLED,
-    #   RESTIC_FLEET_LOG_DIR, REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_MQTT.
+    #   RESTIC_CMD, REPO_RESTIC_CMD, RESTIC_FLEET_LOG_DIR.
     # Arguments:
     #   --lock  Require flock for local concurrency locking.
     #   --jq    Require jq for JSON processing.
@@ -649,8 +640,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 
         _common::validate_restic_command || return 1
 
-        if [[ "${need_jq}" -eq 1 ||
-            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
+        if [[ "${need_jq}" -eq 1 ]]; then
             restic-fleet::common::require_cmd jq || return 1
         fi
 
@@ -662,19 +652,6 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 
         if [[ -n "${RESTIC_FLEET_LOG_DIR:-}" ]]; then
             restic-fleet::common::require_cmd gzip || return 1
-        fi
-
-        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
-            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
-            restic-fleet::common::require_cmd mosquitto_pub || return 1
-        fi
-
-        if [[ "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]; then
-            restic-fleet::common::require_cmd mosquitto_sub || return 1
-        fi
-
-        if _common::nm_online_preflight_enabled; then
-            restic-fleet::common::require_cmd nm-online || return 1
         fi
     }
 
@@ -1044,106 +1021,132 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # when MQTT publishing, mqtt notification backend, or MQTT pre-flight is enabled.
     # Sources notify.sh when REPO_NOTIFY_BACKENDS is non-empty and not literally
     # "none". Call after config::load so all config toggles are populated.
+    # Load enabled optional extensions in order and fail closed if missing.
+    # When REPO_EXTENSIONS is set, sources those named extensions in order.
+    # Otherwise selects extensions from existing opt-in config variables in
+    # canonical order (nm-online, mqtt, hooks, notify).
     # Globals:
-    #   REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_CMD, REPO_POST_VERIFY_CMD,
-    #   REPO_PREFLIGHT_MQTT, REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS.
+    #   REPO_EXTENSIONS, REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_CMD,
+    #   REPO_POST_VERIFY_CMD, REPO_PREFLIGHT_MQTT, REPO_MQTT_ENABLED,
+    #   REPO_NOTIFY_BACKENDS.
     # Arguments:
-    #   $1  Directory containing hooks.sh, mqtt.sh, and notify.sh.
-    #   $2  Optional "--with-post-verify" flag for callers that invoke
-    #       restic-fleet::hooks::run_post_verify.
-    # Side effects:
-    #   Sources enabled library files into the current shell.
-    # Returns:
-    #   0 on success (or propagates sourcing errors).
+    #   $1  Directory containing optional extension libraries (*.sh).
+    #   $2  Optional "--with-post-verify" flag for commands invoking phase::verify.
     _common::load_optional_libs() {
         local lib_dir="$1"
         local with_post_verify=0
-        local load_hooks=0
-        local load_mqtt=0
+        local -a _wanted_exts=()
+        local -a _loaded_exts=()
 
         if [[ "${2:-}" == "--with-post-verify" ]]; then
             with_post_verify=1
         fi
 
-        local -a _loaded_exts=()
-
-        if _common::nm_online_preflight_enabled ||
-            [[ -n "${REPO_PREFLIGHT_CMD:-}" || "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]] ||
-            { [[ "${with_post_verify}" -eq 1 && -n "${REPO_POST_VERIFY_CMD:-}" ]]; }; then
-            load_hooks=1
-        fi
-        if [[ "${load_hooks}" -eq 1 ]]; then
-            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/hooks.sh" ]]; then
-                restic-fleet::common::err \
-                    "Extension 'hooks' is not installed (expected ${lib_dir:+${lib_dir}/}hooks.sh)."
-                return 1
+        if [[ -n "${REPO_EXTENSIONS:-}" ]]; then
+            local IFS=$' \t\n'
+            read -r -d '' -a _wanted_exts <<<"${REPO_EXTENSIONS}" || true
+        else
+            if [[ "${REPO_PREFLIGHT_NM_ONLINE:-false}" == "true" ]]; then
+                _wanted_exts+=("nm-online")
             fi
-            # shellcheck source=/dev/null
-            source "${lib_dir}/hooks.sh"
-            _loaded_exts+=("hooks")
-        fi
-
-        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
-            " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ||
-            "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]; then
-            load_mqtt=1
-        fi
-        if [[ "${load_mqtt}" -eq 1 ]]; then
-            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/mqtt.sh" ]]; then
-                restic-fleet::common::err \
-                    "Extension 'mqtt' is not installed (expected ${lib_dir:+${lib_dir}/}mqtt.sh)."
-                return 1
+            if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
+                " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ||
+                "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]; then
+                _wanted_exts+=("mqtt")
             fi
-            # shellcheck source=/dev/null
-            source "${lib_dir}/mqtt.sh"
-            _loaded_exts+=("mqtt")
-        fi
-
-        if [[ -n "${REPO_NOTIFY_BACKENDS:-}" && "${REPO_NOTIFY_BACKENDS}" != "none" ]]; then
-            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/notify.sh" ]]; then
-                restic-fleet::common::err \
-                    "Extension 'notify' is not installed (expected ${lib_dir:+${lib_dir}/}notify.sh)."
-                return 1
+            if [[ -n "${REPO_PREFLIGHT_CMD:-}" ]] ||
+                { [[ "${with_post_verify}" -eq 1 && -n "${REPO_POST_VERIFY_CMD:-}" ]]; }; then
+                _wanted_exts+=("hooks")
             fi
-            # shellcheck source=/dev/null
-            source "${lib_dir}/notify.sh"
-            _loaded_exts+=("notify")
+            if [[ -n "${REPO_NOTIFY_BACKENDS:-}" && "${REPO_NOTIFY_BACKENDS}" != "none" ]]; then
+                local _nb="" _need_notify=0
+                for _nb in ${REPO_NOTIFY_BACKENDS}; do
+                    if [[ "${_nb}" != "none" && "${_nb}" != "mqtt" ]]; then
+                        _need_notify=1
+                        break
+                    fi
+                done
+                if [[ "${_need_notify}" -eq 1 ]]; then
+                    _wanted_exts+=("notify")
+                fi
+            fi
         fi
 
         local _ext="" _loaded_list=""
+        for _ext in ${_wanted_exts[@]+"${_wanted_exts[@]}"}; do
+            if [[ ! "${_ext}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+                restic-fleet::common::err "Invalid extension name in REPO_EXTENSIONS: ${_ext}"
+                return 1
+            fi
+            if [[ -z "${lib_dir}" || ! -f "${lib_dir}/${_ext}.sh" ]]; then
+                restic-fleet::common::err \
+                    "Extension '${_ext}' is not installed (expected ${lib_dir:+${lib_dir}/}${_ext}.sh)."
+                return 1
+            fi
+            # shellcheck source=/dev/null
+            source "${lib_dir}/${_ext}.sh" || return $?
+            _loaded_exts+=("${_ext}")
+        done
+
         for _ext in ${_loaded_exts[@]+"${_loaded_exts[@]}"}; do
             _loaded_list="${_loaded_list:+${_loaded_list}, }${_ext}"
         done
         restic-fleet::common::log_verbose "extensions loaded: ${_loaded_list:-none}"
     }
 
-    # Run loaded pre-flight hooks with optional MQTT Skipped state and alerts.
-    # Silent no-op returning 0 if hooks.sh was not sourced (_RESTIC_FLEET_HOOKS_LOADED
-    # is unset). On failure, optionally publishes retained repo discovery and
-    # {"state":"Skipped"} to --state-topic (ignoring publish errors) when
-    # REPO_MQTT_ENABLED=true, then logs and notifies as warn (on SIGTERM when
-    # --graceful-stop is set) or err.
-    # Callers passing --graceful-stop must have loaded restic-fleet lock API for
-    # _common::is_graceful_stop. Callers passing a non-empty --state-topic
-    # with REPO_MQTT_ENABLED=true must have sourced mqtt.sh and built repo discovery.
-    # Globals:
-    #   _RESTIC_FLEET_HOOKS_LOADED               Gates whether hooks run.
-    #   REPO_MQTT_ENABLED                        Gates MQTT Skipped publishing.
-    #   HASS_REPO_CONFIG_TOPIC                   Used when publishing Skipped state.
-    #   HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD Used when publishing Skipped state.
+    # Build and dispatch a compact structured JSON event to on::event callbacks.
+    # Short-circuits immediately when _RF_DRY_RUN=1 or no on::event callbacks
+    # are registered, avoiding jq subprocess overhead when inactive.
     # Arguments:
-    #   $1                   Human-readable job label for logs and notifications.
-    #   --graceful-stop      Treat SIGTERM exits as warnings instead of errors.
-    #   --state-topic <str>  Optional MQTT topic to publish {"state":"Skipped"} to
-    #                        (an empty value is accepted and disables publishing).
-    # Returns:
-    #   0 if hooks are unloaded or all gates pass.
-    #   1 on an unknown option.
-    #   * Exact exit code returned by restic-fleet::hooks::run_preflight on failure.
+    #   $1  Event type: state, backup_stats, repo_stats, check_summary, or next_run.
+    #   $2  Subcommand name: backup, check, copy, prune, or stats.
+    #   $3  Valid JSON object payload for the "data" field.
+    #   $4  Optional numeric exit code (default 0).
+    _common::emit_event() {
+        local _type="$1"
+        local _command="$2"
+        local _data_json="$3"
+        local _exit_code="${4:-0}"
+        if [[ "${_RF_DRY_RUN:-0}" -eq 1 ]] || ! restic-fleet::hook::has on::event; then
+            return 0
+        fi
+        if ! command -v jq >/dev/null 2>&1; then
+            return 0
+        fi
+        local _host="" _ts="" _payload=""
+        _host="$(restic-fleet::common::host_name)"
+        _ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        # Feed _data_json via stdin so payloads larger than ARG_MAX never fail execve.
+        _payload="$(
+            jq -c \
+                --arg type "${_type}" \
+                --arg cmd "${_command}" \
+                --arg host "${_host}" \
+                --arg env "${RESTIC_FLEET_ENV_NAME:-}" \
+                --arg conf "${RESTIC_FLEET_CONF_NAME:-}" \
+                --arg label "${_RF_JOB_LABEL:-}" \
+                --argjson exit_code "${_exit_code}" \
+                --arg ts "${_ts}" \
+                '{type: $type, command: $cmd, host: $host, env: $env, conf: $conf,
+                  job_label: $label, exit_code: $exit_code, timestamp: $ts, data: .}' \
+                < <(printf '%s' "${_data_json}")
+        )" || return $?
+        restic-fleet::hook::run on::event "${_payload}"
+    }
+
+    # Run pre-lock gate slots (gate::host, gate::online, gate::custom) in order.
+    # On failure, emits a best-effort Skipped state event when --scope is set,
+    # then logs and dispatches an on::alert notification.
+    # Arguments:
+    #   $1              Human-readable job label for logs and alerts.
+    #   --graceful-stop Treat SIGTERM exits as warnings instead of errors.
+    #   --command <str> Subcommand name recorded in Skipped state events.
+    #   --scope <str>   Optional event scope (repo_check, repo_prune, repo_stats).
     _common::run_preflight() {
         local job_label="$1"
         local graceful_stop=0
-        local state_topic=""
+        local event_cmd=""
+        local event_scope=""
         local preflight_exit=0
         shift
 
@@ -1153,8 +1156,12 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
                     graceful_stop=1
                     shift
                     ;;
-                --state-topic)
-                    state_topic="${2:-}"
+                --command)
+                    event_cmd="${2:-}"
+                    shift 2
+                    ;;
+                --scope)
+                    event_scope="${2:-}"
                     shift 2
                     ;;
                 *)
@@ -1164,24 +1171,31 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             esac
         done
 
-        if [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
+        if [[ "${_RF_DRY_RUN:-0}" -eq 1 ]]; then
+            return 0
+        fi
+        if ! restic-fleet::hook::has gate::host &&
+            ! restic-fleet::hook::has gate::online &&
+            ! restic-fleet::hook::has gate::custom; then
             return 0
         fi
 
         restic-fleet::common::log_verbose "Running pre-flight checks for ${job_label}..."
-        if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
-            restic-fleet::hooks::run_preflight >/dev/null 2>&1 || preflight_exit=$?
-        else
-            restic-fleet::hooks::run_preflight >&2 || preflight_exit=$?
-        fi
+        local _gate=""
+        for _gate in gate::host gate::online gate::custom; do
+            restic-fleet::hook::run "${_gate}" || preflight_exit=$?
+            if [[ "${preflight_exit}" -ne 0 ]]; then
+                break
+            fi
+        done
         if [[ "${preflight_exit}" -eq 0 ]]; then
             return 0
         fi
 
-        if [[ -n "${state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-            restic-fleet::mqtt::publish -r "${HASS_REPO_CONFIG_TOPIC}" \
-                "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" || true
-            restic-fleet::mqtt::publish -r "${state_topic}" '{"state":"Skipped"}' || true
+        if [[ -n "${event_scope}" ]]; then
+            _common::emit_event state "${event_cmd}" \
+                "{\"state\":\"Skipped\",\"phase\":\"preflight\",\"scope\":\"${event_scope}\"}" \
+                "${preflight_exit}" || true
         fi
 
         if [[ "${graceful_stop}" -eq 1 ]] && _common::is_graceful_stop "${preflight_exit}"; then
@@ -1196,21 +1210,9 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         return "${preflight_exit}"
     }
 
-    # Send a notification when notify.sh is loaded, swallowing backend failures.
-    # Intentionally a silent no-op before notify.sh is sourced so callers can emit
-    # alerts unconditionally without checking _RESTIC_FLEET_NOTIFY_LOADED. Never
-    # aborts the caller or masks a backup exit code.
-    # Globals:
-    #   _RESTIC_FLEET_NOTIFY_LOADED  Gates dispatch to restic-fleet::notify::send.
-    # Arguments:
-    #   $@  Forwarded to restic-fleet::notify::send (severity, title, [message]).
-    # Returns:
-    #   0 always.
+    # Dispatch a human alert through on::alert callbacks, isolating all failures.
     restic-fleet::common::notify() {
-        if [[ "${_RF_DRY_RUN:-0}" -eq 1 || -z "${_RESTIC_FLEET_NOTIFY_LOADED:-}" ]]; then
-            return 0
-        fi
-        restic-fleet::notify::send "$@" || true
+        restic-fleet::hook::run on::alert "$@" || true
     }
 
     # Return 0 when $1 is an existing directory (following symlinks) that is not
@@ -1297,25 +1299,23 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         [[ "${_rc}" =~ ^[0-9]+$ && "${_rc}" -eq 143 ]]
     }
 
-    # Report a locked job's exit status via MQTT state transition and notification.
+    # Report a locked job's exit status via lifecycle state event and notification.
     # Implements the D-07 shared exit-reporting policy across restic-fleet agents:
     #   - Exit 0: silent no-op returning 0.
     #   - Graceful SIGTERM stop (exit 143 or signal TERM): logs a stderr warning,
-    #     reverts --state-topic to retained {"state":"Idle"} when --mqtt-running=1
-    #     and REPO_MQTT_ENABLED=true, and notifies warn.
+    #     emits an Idle state event for --scope when --state-running=1, and
+    #     notifies warn.
     #   - Exit 11 without --reason (repository lock held by another host):
-    #     * "fail" policy (backup, copy): publishes retained {"state":"Failure"}
-    #       when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and notifies err.
-    #     * "skip" policy (check, prune): publishes retained {"state":"Skipped"}
-    #       when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and notifies warn.
-    #   - Non-empty --reason or other non-zero exits: publishes retained
-    #     {"state":"Failure"} when --lock-acquired=1 and REPO_MQTT_ENABLED=true, and
-    #     notifies err with "<reason> (exit <code>)." when --reason is non-empty
-    #     (even on exit 11 from a follow-up step) or "<action> failed (exit <code>)."
-    #     otherwise.
-    # MQTT publish errors are ignored so exit reporting never masks the job exit code.
+    #     * "fail" policy (backup, copy): emits a Failure state event when
+    #       --lock-acquired=1, and notifies err.
+    #     * "skip" policy (check, prune): emits a Skipped state event when
+    #       --lock-acquired=1, and notifies warn.
+    #   - Non-empty --reason or other non-zero exits: emits a Failure state event
+    #     when --lock-acquired=1, and notifies err with "<reason> (exit <code>)."
+    #     when --reason is non-empty (even on exit 11 from a follow-up step) or
+    #     "<action> failed (exit <code>)." otherwise.
+    # Event publish errors are ignored so exit reporting never masks the job exit code.
     # Globals:
-    #   REPO_MQTT_ENABLED   Gates MQTT state publishing when "true".
     #   RESTIC_EXIT_SIGNAL  Consulted by common::is_graceful_stop when --signal is empty.
     # Arguments:
     #   $1                      Human-readable job label (notification title).
@@ -1323,9 +1323,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     #   $3                      Exit-11 policy: "fail" or "skip".
     #   $4                      Numeric job exit code (0 is a no-op; non-numeric -> 1).
     #   --signal <name>         Optional signal name (e.g. TERM, INT, HUP, or "").
-    #   --state-topic <topic>   Optional MQTT state topic (empty disables publishing).
+    #   --command <name>        Subcommand name recorded in state events.
+    #   --scope <scope>         Optional event scope (empty disables state events).
     #   --lock-acquired <0|1>   1 when this subshell holds the local flock (default 0).
-    #   --mqtt-running <0|1>    1 when MQTT Running state was published (default 0).
+    #   --state-running <0|1>   1 when a Running state event was emitted (default 0).
     #   --reason <text>         Optional failure detail overriding "<action> failed"
     #                           and taking precedence over the exit-11 policy.
     # Returns:
@@ -1343,6 +1344,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         local _exit_code="$4"
         local _signal_name=""
         local _state_topic=""
+        local _event_cmd=""
         local _lock_acquired=0
         local _mqtt_running=0
         local _reason=""
@@ -1379,9 +1381,17 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
                     _signal_name="$2"
                     shift 2
                     ;;
-                --state-topic)
+                --command)
                     if [[ $# -lt 2 ]]; then
-                        restic-fleet::common::err "--state-topic requires a value argument."
+                        restic-fleet::common::err "--command requires a value argument."
+                        return 1
+                    fi
+                    _event_cmd="$2"
+                    shift 2
+                    ;;
+                --scope)
+                    if [[ $# -lt 2 ]]; then
+                        restic-fleet::common::err "--scope requires a value argument."
                         return 1
                     fi
                     _state_topic="$2"
@@ -1395,9 +1405,9 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
                     _lock_acquired="$2"
                     shift 2
                     ;;
-                --mqtt-running)
+                --state-running)
                     if [[ $# -lt 2 ]] || { [[ "$2" != "0" && "$2" != "1" ]]; }; then
-                        restic-fleet::common::err "--mqtt-running requires 0 or 1."
+                        restic-fleet::common::err "--state-running requires 0 or 1."
                         return 1
                     fi
                     _mqtt_running="$2"
@@ -1424,8 +1434,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 
         if _common::is_graceful_stop "${_exit_code}" "${_signal_name}"; then
             restic-fleet::common::warn "${_action} stopped for ${_job_label} (SIGTERM, exit ${_exit_code})."
-            if [[ "${_mqtt_running}" -eq 1 && -n "${_state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-                restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Idle"}' || true
+            if [[ "${_mqtt_running}" -eq 1 && -n "${_state_topic}" ]]; then
+                _common::emit_event state "${_event_cmd}" \
+                    "{\"state\":\"Idle\",\"phase\":\"exit\",\"scope\":\"${_state_topic}\"}" \
+                    "${_exit_code}" || true
             fi
             restic-fleet::common::notify warn "${_job_label}" "${_action} stopped (SIGTERM, exit ${_exit_code})."
             return 0
@@ -1433,16 +1445,18 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 
         if [[ -z "${_reason}" && "${_exit_code}" -eq 11 ]]; then
             if [[ "${_exit11_policy}" == "skip" ]]; then
-                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" &&
-                    "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-                    restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Skipped"}' || true
+                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" ]]; then
+                    _common::emit_event state "${_event_cmd}" \
+                        "{\"state\":\"Skipped\",\"phase\":\"exit\",\"scope\":\"${_state_topic}\"}" \
+                        "${_exit_code}" || true
                 fi
                 restic-fleet::common::notify warn "${_job_label}" \
                     "${_action} skipped: repository lock held by another host (exit 11)."
             else
-                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" &&
-                    "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-                    restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Failure"}' || true
+                if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" ]]; then
+                    _common::emit_event state "${_event_cmd}" \
+                        "{\"state\":\"Failure\",\"phase\":\"exit\",\"scope\":\"${_state_topic}\"}" \
+                        "${_exit_code}" || true
                 fi
                 restic-fleet::common::notify err "${_job_label}" \
                     "${_action} failed: repository lock held by another host (exit 11)."
@@ -1450,8 +1464,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             return 0
         fi
 
-        if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" && "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-            restic-fleet::mqtt::publish -r "${_state_topic}" '{"state":"Failure"}' || true
+        if [[ "${_lock_acquired}" -eq 1 && -n "${_state_topic}" ]]; then
+            _common::emit_event state "${_event_cmd}" \
+                "{\"state\":\"Failure\",\"phase\":\"exit\",\"scope\":\"${_state_topic}\"}" \
+                "${_exit_code}" || true
         fi
 
         if [[ -n "${_reason}" ]]; then
@@ -1545,6 +1561,189 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             fi
         done
         return 1
+    }
+
+    # Initialize the 8 lifecycle-hook arrays without clearing prior registrations.
+    declare -p _RF_HOOKS_PHASE_PREREQ >/dev/null 2>&1 || _RF_HOOKS_PHASE_PREREQ=()
+    declare -p _RF_HOOKS_PHASE_SETUP >/dev/null 2>&1 || _RF_HOOKS_PHASE_SETUP=()
+    declare -p _RF_HOOKS_GATE_HOST >/dev/null 2>&1 || _RF_HOOKS_GATE_HOST=()
+    declare -p _RF_HOOKS_GATE_ONLINE >/dev/null 2>&1 || _RF_HOOKS_GATE_ONLINE=()
+    declare -p _RF_HOOKS_GATE_CUSTOM >/dev/null 2>&1 || _RF_HOOKS_GATE_CUSTOM=()
+    declare -p _RF_HOOKS_PHASE_VERIFY >/dev/null 2>&1 || _RF_HOOKS_PHASE_VERIFY=()
+    declare -p _RF_HOOKS_ON_EVENT >/dev/null 2>&1 || _RF_HOOKS_ON_EVENT=()
+    declare -p _RF_HOOKS_ON_ALERT >/dev/null 2>&1 || _RF_HOOKS_ON_ALERT=()
+
+    # Register a callback function in one of the 8 lifecycle-hook slots (FIFO, deduped).
+    # Arguments:
+    #   $1  Slot: phase::prereq, phase::setup, gate::host, gate::online,
+    #       gate::custom, phase::verify, on::event, or on::alert.
+    #   $2  Callback function name matching ^[A-Za-z_][A-Za-z0-9_:]*$.
+    # Returns:
+    #   0 on success (or if already registered in that slot); 1 on invalid slot or name.
+    restic-fleet::hook::register() {
+        local _slot="${1:-}"
+        local _fn="${2:-}"
+        local _existing=""
+
+        if [[ ! "${_fn}" =~ ^[A-Za-z_][A-Za-z0-9_:]*$ ]]; then
+            restic-fleet::common::err "Invalid hook callback name: ${_fn}"
+            return 1
+        fi
+
+        case "${_slot}" in
+            phase::prereq)
+                for _existing in ${_RF_HOOKS_PHASE_PREREQ[@]+"${_RF_HOOKS_PHASE_PREREQ[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_PHASE_PREREQ+=("${_fn}")
+                ;;
+            phase::setup)
+                for _existing in ${_RF_HOOKS_PHASE_SETUP[@]+"${_RF_HOOKS_PHASE_SETUP[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_PHASE_SETUP+=("${_fn}")
+                ;;
+            gate::host)
+                for _existing in ${_RF_HOOKS_GATE_HOST[@]+"${_RF_HOOKS_GATE_HOST[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_GATE_HOST+=("${_fn}")
+                ;;
+            gate::online)
+                for _existing in ${_RF_HOOKS_GATE_ONLINE[@]+"${_RF_HOOKS_GATE_ONLINE[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_GATE_ONLINE+=("${_fn}")
+                ;;
+            gate::custom)
+                for _existing in ${_RF_HOOKS_GATE_CUSTOM[@]+"${_RF_HOOKS_GATE_CUSTOM[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_GATE_CUSTOM+=("${_fn}")
+                ;;
+            phase::verify)
+                for _existing in ${_RF_HOOKS_PHASE_VERIFY[@]+"${_RF_HOOKS_PHASE_VERIFY[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_PHASE_VERIFY+=("${_fn}")
+                ;;
+            on::event)
+                for _existing in ${_RF_HOOKS_ON_EVENT[@]+"${_RF_HOOKS_ON_EVENT[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_ON_EVENT+=("${_fn}")
+                ;;
+            on::alert)
+                for _existing in ${_RF_HOOKS_ON_ALERT[@]+"${_RF_HOOKS_ON_ALERT[@]}"}; do
+                    [[ "${_existing}" == "${_fn}" ]] && return 0
+                done
+                _RF_HOOKS_ON_ALERT+=("${_fn}")
+                ;;
+            *)
+                restic-fleet::common::err "Unknown hook slot: ${_slot}"
+                return 1
+                ;;
+        esac
+    }
+
+    # Return 0 when at least one callback is registered for the given hook slot.
+    restic-fleet::hook::has() {
+        local _slot="${1:-}"
+        case "${_slot}" in
+            phase::prereq) [[ "${#_RF_HOOKS_PHASE_PREREQ[@]}" -gt 0 ]] ;;
+            phase::setup) [[ "${#_RF_HOOKS_PHASE_SETUP[@]}" -gt 0 ]] ;;
+            gate::host) [[ "${#_RF_HOOKS_GATE_HOST[@]}" -gt 0 ]] ;;
+            gate::online) [[ "${#_RF_HOOKS_GATE_ONLINE[@]}" -gt 0 ]] ;;
+            gate::custom) [[ "${#_RF_HOOKS_GATE_CUSTOM[@]}" -gt 0 ]] ;;
+            phase::verify) [[ "${#_RF_HOOKS_PHASE_VERIFY[@]}" -gt 0 ]] ;;
+            on::event) [[ "${#_RF_HOOKS_ON_EVENT[@]}" -gt 0 ]] ;;
+            on::alert) [[ "${#_RF_HOOKS_ON_ALERT[@]}" -gt 0 ]] ;;
+            *) return 1 ;;
+        esac
+    }
+
+    # Clear all registered lifecycle-hook callbacks (intended for isolated tests).
+    restic-fleet::hook::clear() {
+        _RF_HOOKS_PHASE_PREREQ=()
+        _RF_HOOKS_PHASE_SETUP=()
+        _RF_HOOKS_GATE_HOST=()
+        _RF_HOOKS_GATE_ONLINE=()
+        _RF_HOOKS_GATE_CUSTOM=()
+        _RF_HOOKS_PHASE_VERIFY=()
+        _RF_HOOKS_ON_EVENT=()
+        _RF_HOOKS_ON_ALERT=()
+    }
+
+    # Run callbacks registered in a lifecycle-hook slot in FIFO order.
+    # Skips every slot except phase::prereq when _RF_DRY_RUN=1.
+    # Policy: on::alert isolates every failure and returns 0; all other slots
+    # short-circuit on the first non-zero exit code. gate::* routes callback
+    # stdout to stderr (or /dev/null when RESTIC_FLEET_QUIET=1).
+    # Arguments:
+    #   $1  Slot name.
+    #   $@  Optional arguments forwarded to each callback.
+    restic-fleet::hook::run() {
+        local _slot="${1:-}"
+        shift || true
+
+        local -a _callbacks=()
+        case "${_slot}" in
+            phase::prereq) _callbacks=(${_RF_HOOKS_PHASE_PREREQ[@]+"${_RF_HOOKS_PHASE_PREREQ[@]}"}) ;;
+            phase::setup) _callbacks=(${_RF_HOOKS_PHASE_SETUP[@]+"${_RF_HOOKS_PHASE_SETUP[@]}"}) ;;
+            gate::host) _callbacks=(${_RF_HOOKS_GATE_HOST[@]+"${_RF_HOOKS_GATE_HOST[@]}"}) ;;
+            gate::online) _callbacks=(${_RF_HOOKS_GATE_ONLINE[@]+"${_RF_HOOKS_GATE_ONLINE[@]}"}) ;;
+            gate::custom) _callbacks=(${_RF_HOOKS_GATE_CUSTOM[@]+"${_RF_HOOKS_GATE_CUSTOM[@]}"}) ;;
+            phase::verify) _callbacks=(${_RF_HOOKS_PHASE_VERIFY[@]+"${_RF_HOOKS_PHASE_VERIFY[@]}"}) ;;
+            on::event) _callbacks=(${_RF_HOOKS_ON_EVENT[@]+"${_RF_HOOKS_ON_EVENT[@]}"}) ;;
+            on::alert) _callbacks=(${_RF_HOOKS_ON_ALERT[@]+"${_RF_HOOKS_ON_ALERT[@]}"}) ;;
+            *)
+                restic-fleet::common::err "Unknown hook slot: ${_slot}"
+                return 1
+                ;;
+        esac
+
+        if [[ "${_RF_DRY_RUN:-0}" -eq 1 && "${_slot}" != "phase::prereq" ]]; then
+            return 0
+        fi
+        if [[ "${#_callbacks[@]}" -eq 0 ]]; then
+            return 0
+        fi
+
+        local _fn="" _rc=0
+        for _fn in "${_callbacks[@]}"; do
+            if ! declare -F "${_fn}" >/dev/null 2>&1; then
+                if [[ "${_slot}" == "on::alert" ]]; then
+                    restic-fleet::common::warn "Missing alert hook callback: ${_fn}"
+                    continue
+                fi
+                restic-fleet::common::err "Missing hook callback for ${_slot}: ${_fn}"
+                return 1
+            fi
+
+            _rc=0
+            case "${_slot}" in
+                on::alert)
+                    "${_fn}" "$@" || true
+                    ;;
+                gate::host | gate::online | gate::custom)
+                    if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
+                        "${_fn}" "$@" >/dev/null 2>&1 || _rc=$?
+                    else
+                        "${_fn}" "$@" >&2 || _rc=$?
+                    fi
+                    if [[ "${_rc}" -ne 0 ]]; then
+                        return "${_rc}"
+                    fi
+                    ;;
+                *)
+                    "${_fn}" "$@" || _rc=$?
+                    if [[ "${_rc}" -ne 0 ]]; then
+                        return "${_rc}"
+                    fi
+                    ;;
+            esac
+        done
+        return 0
     }
 fi
 
@@ -3389,7 +3588,8 @@ _runner::reset_state() {
     _RF_CHECK_SUBSET=""
     _RF_OUTPUT_MODE="human"
     _RF_LOCK_ACQUIRED=0
-    _RF_MQTT_STATE_RUNNING=0
+    _RF_STATE_RUNNING=0
+    _RF_EVENT_FAIL_REASON=""
     _RF_PARTIAL_COMPLETED=0
     _RF_STATS_FAILURE_REPORTED=0
     _RF_STATS_TRAP_RAN=0
@@ -3442,9 +3642,9 @@ _runner::load_config_base() {
 }
 
 # Delegate job exit reporting to _common::report_job_exit and optionally clear
-# _RF_MQTT_STATE_RUNNING.
+# _RF_STATE_RUNNING.
 # Globals:
-#   _RF_MQTT_STATE_RUNNING  Cleared to 0 when --clear-running is passed.
+#   _RF_STATE_RUNNING  Cleared to 0 when --clear-running is passed.
 _runner::report_exit() {
     local _clear_running=0
     if [[ "${1:-}" == "--clear-running" ]]; then
@@ -3453,7 +3653,7 @@ _runner::report_exit() {
     fi
     _common::report_job_exit "$@"
     if [[ "${_clear_running}" -eq 1 ]]; then
-        _RF_MQTT_STATE_RUNNING=0
+        _RF_STATE_RUNNING=0
     fi
 }
 
@@ -3467,44 +3667,40 @@ _runner::run_locked() {
     exit "${_run_exit}"
 }
 
-# Publish a retained MQTT payload, recording _RF_FAIL_REASON on failure.
-_runner::publish_mqtt_or_record() {
-    local _topic="$1"
-    local _payload="$2"
+# Emit a structured lifecycle event, recording _RF_FAIL_REASON on failure.
+_runner::emit_event_or_record() {
     local _rc=0
-    restic-fleet::mqtt::publish -r "${_topic}" "${_payload}" || _rc=$?
+    _RF_EVENT_FAIL_REASON=""
+    _common::emit_event "$@" || _rc=$?
     if [[ "${_rc}" -ne 0 ]]; then
-        _RF_FAIL_REASON="MQTT publish failed"
+        _RF_FAIL_REASON="${_RF_EVENT_FAIL_REASON:-Event publish failed}"
         return "${_rc}"
     fi
 }
 
-# Publish retained HA discovery and Running state when MQTT is enabled.
-_runner::publish_running_state() {
-    local _config_topic="$1"
-    local _discovery_payload="$2"
-    local _state_topic="$3"
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        _runner::publish_mqtt_or_record "${_config_topic}" "${_discovery_payload}" || return $?
-        _runner::publish_mqtt_or_record "${_state_topic}" '{"state":"Running"}' || return $?
-        _RF_MQTT_STATE_RUNNING=1
-    fi
+# Emit a Running job state event and mark _RF_STATE_RUNNING=1 on success.
+_runner::emit_running_state() {
+    local _cmd="$1"
+    local _scope="$2"
+    _runner::emit_event_or_record state "${_cmd}" \
+        "{\"state\":\"Running\",\"phase\":\"job\",\"scope\":\"${_scope}\"}" || return $?
+    _RF_STATE_RUNNING=1
 }
 
-# Publish retained Idle state when MQTT is enabled and clear running flag.
-_runner::publish_state_idle() {
-    local _state_topic="$1"
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        _runner::publish_mqtt_or_record "${_state_topic}" '{"state":"Idle"}' || return $?
-        _RF_MQTT_STATE_RUNNING=0
-    fi
+# Emit an Idle job state event and clear _RF_STATE_RUNNING=0 on success.
+_runner::emit_state_idle() {
+    local _cmd="$1"
+    local _scope="$2"
+    _runner::emit_event_or_record state "${_cmd}" \
+        "{\"state\":\"Idle\",\"phase\":\"job\",\"scope\":\"${_scope}\"}" || return $?
+    _RF_STATE_RUNNING=0
 }
 
-# Execute optional post-upload verification hook when hooks.sh is loaded.
+# Execute optional post-upload verification hook callbacks on phase::verify.
 _runner::run_post_verify() {
     local _rc=0
-    if [[ -n "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]; then
-        restic-fleet::hooks::run_post_verify || _rc=$?
+    if restic-fleet::hook::has phase::verify; then
+        restic-fleet::hook::run phase::verify || _rc=$?
         if [[ "${_rc}" -ne 0 ]]; then
             _RF_FAIL_REASON="Post-upload verification failed"
             return "${_rc}"
@@ -3786,9 +3982,10 @@ _backup::on_exit() {
     _runner::report_exit --clear-running \
         "${_RF_JOB_LABEL}" "Backup" fail "${_exit_code}" \
         --signal "${_signal_name}" \
-        --state-topic "${HASS_BACKUP_STATE_TOPIC:-}" \
+        --command backup \
+        --scope backup \
         --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
-        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --state-running "${_RF_STATE_RUNNING:-0}" \
         --reason "${_RF_FAIL_REASON:-}"
 }
 
@@ -3858,10 +4055,7 @@ _backup::run() {
     fi
 
     _RF_LOCK_ACQUIRED=1
-    _runner::publish_running_state \
-        "${HASS_BACKUP_CONFIG_TOPIC:-}" \
-        "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD:-}" \
-        "${HASS_BACKUP_STATE_TOPIC:-}" || return $?
+    _runner::emit_running_state backup backup || return $?
     restic-fleet::common::notify info "${_RF_JOB_LABEL}" "Backup started."
 
     _backup_start_fallback="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -3997,9 +4191,7 @@ _backup::run() {
         return 1
     fi
 
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        _runner::publish_mqtt_or_record "${HASS_BACKUP_STATS_TOPIC}" "${_merged_stats_json}" || return $?
-    fi
+    _runner::emit_event_or_record backup_stats backup "${_merged_stats_json}" || return $?
 
     if [[ "${_RF_WITH_STATS}" -eq 1 ]]; then
         if [[ "${_RF_CONFIG_UNIT_MODE}" -eq 1 ]]; then
@@ -4011,17 +4203,16 @@ _backup::run() {
     fi
 
     if [[ "${_backup_partial}" -eq 1 ]]; then
-        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-            _runner::publish_mqtt_or_record "${HASS_BACKUP_STATE_TOPIC}" '{"state":"Partial"}' || return $?
-            _RF_MQTT_STATE_RUNNING=0
-        fi
+        _runner::emit_event_or_record state backup \
+            '{"state":"Partial","phase":"job","scope":"backup"}' 3 || return $?
+        _RF_STATE_RUNNING=0
         restic-fleet::common::notify warn "${_RF_JOB_LABEL}" \
             "Backup completed partially: some files could not be read (exit 3)."
         _RF_PARTIAL_COMPLETED=1
         return 3
     fi
 
-    _runner::publish_state_idle "${HASS_BACKUP_STATE_TOPIC:-}" || return $?
+    _runner::emit_state_idle backup backup || return $?
     restic-fleet::common::notify info "${_RF_JOB_LABEL}" "Backup completed successfully."
     restic-fleet::common::log_verbose "Finished backup for ${_RF_JOB_LABEL}."
     return 0
@@ -4104,14 +4295,9 @@ _backup::cmd() {
         exit 1
     fi
 
-    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
-    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
-        REPO_MQTT_ENABLED="false"
-        REPO_NOTIFY_BACKENDS=""
-    elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        restic-fleet::mqtt::init || exit 1
-        restic-fleet::mqtt::build_backup_discovery || exit 1
-    fi
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify || exit 1
+    restic-fleet::hook::run phase::prereq || exit 1
+    restic-fleet::hook::run phase::setup backup || exit 1
     _host_name="$(restic-fleet::common::host_name)"
 
     _RF_COMPARE_ARGS=(${BACKUP_ARGS_COMPARE[@]+"${BACKUP_ARGS_COMPARE[@]}"})
@@ -4258,9 +4444,10 @@ _check::on_exit() {
     _runner::report_exit --clear-running \
         "${_RF_JOB_LABEL}" "Repository check" skip "${_exit_code}" \
         --signal "${_signal_name}" \
-        --state-topic "${HASS_REPO_CHECK_STATE_TOPIC:-}" \
+        --command check \
+        --scope repo_check \
         --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
-        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --state-running "${_RF_STATE_RUNNING:-0}" \
         --reason "${_reason}"
 }
 
@@ -4273,10 +4460,7 @@ _check::run() {
     local -a _check_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" check)
 
     _RF_LOCK_ACQUIRED=1
-    _runner::publish_running_state \
-        "${HASS_REPO_CONFIG_TOPIC:-}" \
-        "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" \
-        "${HASS_REPO_CHECK_STATE_TOPIC:-}" || return $?
+    _runner::emit_running_state check repo_check || return $?
 
     if [[ -n "${_RF_CHECK_SUBSET}" ]]; then
         _check_cmd+=(--read-data-subset "${_RF_CHECK_SUBSET}")
@@ -4324,14 +4508,15 @@ _check::run() {
             _RF_NUM_ERRORS="${_parsed_errors}"
         fi
 
-        if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-            restic-fleet::mqtt::publish -r "${HASS_REPO_STATE_TOPIC}" "${_enriched_json}" || _publish_exit=$?
+        if restic-fleet::hook::has on::event; then
+            _RF_EVENT_FAIL_REASON=""
+            _common::emit_event check_summary check "${_enriched_json}" "${_check_exit}" || _publish_exit=$?
             if [[ "${_publish_exit}" -ne 0 ]]; then
                 if [[ "${_check_exit}" -ne 0 ]]; then
                     restic-fleet::common::warn \
-                        "Failed to publish repository check summary to MQTT (exit ${_publish_exit})."
+                        "Failed to publish repository check summary event (exit ${_publish_exit})."
                 else
-                    _RF_FAIL_REASON="MQTT publish failed"
+                    _RF_FAIL_REASON="${_RF_EVENT_FAIL_REASON:-Event publish failed}"
                     return "${_publish_exit}"
                 fi
             fi
@@ -4363,7 +4548,7 @@ _check::run() {
         return "${_check_exit}"
     fi
 
-    _runner::publish_state_idle "${HASS_REPO_CHECK_STATE_TOPIC:-}" || return $?
+    _runner::emit_state_idle check repo_check || return $?
     restic-fleet::common::log_verbose "Finished check for ${_RF_JOB_LABEL}."
     return 0
 }
@@ -4438,16 +4623,14 @@ _check::cmd() {
     restic-fleet::common::require_array REPO_ARGS_CHECK || exit 1
     _RF_CHECK_EXTRA_ARGS=(${REPO_ARGS_CHECK[@]+"${REPO_ARGS_CHECK[@]}"})
 
-    _common::load_optional_libs "${EXT_DIR}"
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        restic-fleet::mqtt::init || exit 1
-        restic-fleet::mqtt::build_repo_discovery || exit 1
-    fi
+    _common::load_optional_libs "${EXT_DIR}" || exit 1
+    restic-fleet::hook::run phase::prereq || exit 1
+    restic-fleet::hook::run phase::setup check || exit 1
 
     _host_name="$(restic-fleet::common::host_name)"
     _RF_JOB_LABEL="Restic Check: ${RESTIC_FLEET_ENV_NAME}@${_host_name}"
     _common::run_preflight "${_RF_JOB_LABEL}" \
-        --state-topic "${HASS_REPO_CHECK_STATE_TOPIC:-}" || exit $?
+        --command check --scope repo_check || exit $?
 
     _runner::run_locked "_check::on_exit" "_check::run"
 }
@@ -4739,10 +4922,9 @@ _copy::cmd() {
     restic-fleet::common::require_array REPO_ARGS_COPY || exit 1
     _RF_COPY_EXTRA_ARGS=(${REPO_ARGS_COPY[@]+"${REPO_ARGS_COPY[@]}"})
 
-    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        restic-fleet::mqtt::init || exit 1
-    fi
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify || exit 1
+    restic-fleet::hook::run phase::prereq || exit 1
+    restic-fleet::hook::run phase::setup copy || exit 1
 
     _host_name="$(restic-fleet::common::host_name)"
     _RF_JOB_LABEL="Restic Copy: ${RESTIC_FLEET_FROM_ENV_NAME}->${RESTIC_FLEET_ENV_NAME}@${_host_name}"
@@ -4786,9 +4968,10 @@ _prune::on_exit() {
     _runner::report_exit --clear-running \
         "${_RF_JOB_LABEL}" "Repository prune" skip "${_exit_code}" \
         --signal "${_signal_name}" \
-        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" \
+        --command prune \
+        --scope repo_prune \
         --lock-acquired "${_RF_LOCK_ACQUIRED:-0}" \
-        --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" \
+        --state-running "${_RF_STATE_RUNNING:-0}" \
         --reason "${_RF_FAIL_REASON:-}"
 }
 
@@ -4830,10 +5013,7 @@ _prune::run() {
     fi
 
     _RF_LOCK_ACQUIRED=1
-    _runner::publish_running_state \
-        "${HASS_REPO_CONFIG_TOPIC:-}" \
-        "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" \
-        "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
+    _runner::emit_running_state prune repo_prune || return $?
 
     _lock::arm_unlock
     restic-fleet::common::log_verbose --scope restic "Running restic prune for ${_RF_JOB_LABEL}..."
@@ -4856,7 +5036,7 @@ _prune::run() {
         _runner::run_internal_stats --env-file "${RESTIC_FLEET_ENV_FILE}" || return $?
     fi
 
-    _runner::publish_state_idle "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || return $?
+    _runner::emit_state_idle prune repo_prune || return $?
     restic-fleet::common::log_verbose "Finished prune for ${_RF_JOB_LABEL}."
     return 0
 }
@@ -4916,19 +5096,14 @@ _prune::cmd() {
     restic-fleet::common::require_array REPO_ARGS_PRUNE || exit 1
     _RF_PRUNE_EXTRA_ARGS=(${REPO_ARGS_PRUNE[@]+"${REPO_ARGS_PRUNE[@]}"})
 
-    _common::load_optional_libs "${EXT_DIR}" --with-post-verify
-    if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
-        REPO_MQTT_ENABLED="false"
-        REPO_NOTIFY_BACKENDS=""
-    elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        restic-fleet::mqtt::init || exit 1
-        restic-fleet::mqtt::build_repo_discovery || exit 1
-    fi
+    _common::load_optional_libs "${EXT_DIR}" --with-post-verify || exit 1
+    restic-fleet::hook::run phase::prereq || exit 1
+    restic-fleet::hook::run phase::setup prune || exit 1
 
     _host_name="$(restic-fleet::common::host_name)"
     _RF_JOB_LABEL="Restic Prune: ${RESTIC_FLEET_ENV_NAME}@${_host_name}"
     _common::run_preflight "${_RF_JOB_LABEL}" \
-        --state-topic "${HASS_REPO_PRUNE_STATE_TOPIC:-}" || exit $?
+        --command prune --scope repo_prune || exit $?
 
     _runner::run_locked "_prune::on_exit" "_prune::run"
 }
@@ -5080,27 +5255,25 @@ _stats::format_human() {
     fi
 }
 
-# Publish retained Failure state (when enabled) and send an error notification.
+# Emit a Failure state event (when active) and send an error notification.
 _stats::fail() {
     local _label="$1"
     local _message="$2"
     _RF_STATS_FAILURE_REPORTED=1
-    _RF_MQTT_STATE_RUNNING=0
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_REPO_STATS_STATE_TOPIC:-}" ]]; then
-        restic-fleet::mqtt::publish -r "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Failure"}' || true
-    fi
+    _RF_STATE_RUNNING=0
+    _common::emit_event state stats '{"state":"Failure","phase":"exit","scope":"repo_stats"}' 1 || true
     restic-fleet::common::notify err "${_label}" "${_message}"
 }
 
-# Publish a retained MQTT payload, or report failure and exit with the publish status.
-_stats::publish_or_fail() {
+# Emit a stats lifecycle event, or report failure and exit with the event status.
+_stats::emit_or_fail() {
     local _label="$1"
-    local _topic="$2"
-    local _payload="$3"
-    local _error_message="$4"
+    local _error_message="$2"
+    local _type="$3"
+    local _data_json="$4"
     local _exit_code=0
 
-    restic-fleet::mqtt::publish -r "${_topic}" "${_payload}" || _exit_code=$?
+    _common::emit_event "${_type}" stats "${_data_json}" || _exit_code=$?
     if [[ "${_exit_code}" -ne 0 ]]; then
         if _common::is_graceful_stop "${_exit_code}"; then
             exit "${_exit_code}"
@@ -5141,10 +5314,11 @@ _stats::on_exit() {
         _common::report_job_exit \
             "${_RF_JOB_LABEL}" "Repository stats" fail "${_exit_code}" \
             --signal "${_signal_name}" \
-            --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" \
-            --lock-acquired "${_RF_MQTT_STATE_RUNNING:-0}" \
-            --mqtt-running "${_RF_MQTT_STATE_RUNNING:-0}" || true
-        _RF_MQTT_STATE_RUNNING=0
+            --command stats \
+            --scope repo_stats \
+            --lock-acquired "${_RF_STATE_RUNNING:-0}" \
+            --state-running "${_RF_STATE_RUNNING:-0}" || true
+        _RF_STATE_RUNNING=0
     fi
 
     _config::cleanup_temp_files || true
@@ -5213,14 +5387,9 @@ _stats::cmd() {
     _common::check_prereqs --jq || exit 1
     _common::rotate_logs || exit 1
 
-    _common::load_optional_libs "${EXT_DIR}"
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        restic-fleet::mqtt::init || exit 1
-        restic-fleet::mqtt::build_repo_discovery || exit 1
-        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
-            restic-fleet::mqtt::build_backup_discovery || exit 1
-        fi
-    fi
+    _common::load_optional_libs "${EXT_DIR}" || exit 1
+    restic-fleet::hook::run phase::prereq || exit 1
+    restic-fleet::hook::run phase::setup stats || exit 1
 
     _host_name="$(restic-fleet::common::host_name)"
     if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
@@ -5230,20 +5399,15 @@ _stats::cmd() {
     fi
 
     _common::run_preflight "${_RF_JOB_LABEL}" \
-        --state-topic "${HASS_REPO_STATS_STATE_TOPIC:-}" || exit $?
+        --command stats --scope repo_stats || exit $?
 
     _stats::install_exit_trap
 
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_CONFIG_TOPIC}" \
-            "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" "Failed to publish repository discovery payload"
-        if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
-            _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_BACKUP_CONFIG_TOPIC}" \
-                "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" "Failed to publish backup discovery payload"
-        fi
-        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Running"}' \
-            "Failed to publish repository stats Running state to MQTT"
-        _RF_MQTT_STATE_RUNNING=1
+    if restic-fleet::hook::has on::event; then
+        _stats::emit_or_fail "${_RF_JOB_LABEL}" \
+            "Failed to publish repository stats Running state" \
+            state '{"state":"Running","phase":"job","scope":"repo_stats"}'
+        _RF_STATE_RUNNING=1
     fi
 
     if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
@@ -5271,12 +5435,16 @@ _stats::cmd() {
             restic-fleet::common::log_verbose --scope scheduler \
                 "queried next run for ${_instance_name}: ${_next_run:-none}"
 
-            if [[ "${REPO_MQTT_ENABLED:-false}" == "true" && -n "${HASS_BACKUP_NEXT_START_TOPIC:-}" ]]; then
-                _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_BACKUP_NEXT_START_TOPIC}" "${_next_run:-null}" \
-                    "Failed to publish next backup start to MQTT"
+            if restic-fleet::hook::has on::event; then
+                local _next_run_json=""
+                _next_run_json="$(jq -nc --arg nr "${_next_run:-}" \
+                    '{next_run: (if $nr == "" then null else $nr end)}')" || exit 1
+                _stats::emit_or_fail "${_RF_JOB_LABEL}" \
+                    "Failed to publish next backup start event" \
+                    next_run "${_next_run_json}"
             fi
-        elif [[ "${REPO_MQTT_ENABLED:-false}" == "true" &&
-            "$(restic-fleet::common::detect_platform)" == "linux" ]]; then
+        elif restic-fleet::hook::has on::event &&
+            [[ "$(restic-fleet::common::detect_platform)" == "linux" ]]; then
             restic-fleet::common::warn \
                 "Extension 'scheduler' is not installed; skipping next_start discovery."
         fi
@@ -5304,12 +5472,14 @@ _stats::cmd() {
         exit 1
     fi
 
-    if [[ "${REPO_MQTT_ENABLED:-false}" == "true" ]]; then
-        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_TOPIC}" "${_stats_json}" \
-            "Failed to publish repository stats to MQTT"
-        _stats::publish_or_fail "${_RF_JOB_LABEL}" "${HASS_REPO_STATS_STATE_TOPIC}" '{"state":"Idle"}' \
-            "Failed to publish repository stats Idle state to MQTT"
-        _RF_MQTT_STATE_RUNNING=0
+    if restic-fleet::hook::has on::event; then
+        _stats::emit_or_fail "${_RF_JOB_LABEL}" \
+            "Failed to publish repository stats event" \
+            repo_stats "${_stats_json}"
+        _stats::emit_or_fail "${_RF_JOB_LABEL}" \
+            "Failed to publish repository stats Idle state" \
+            state '{"state":"Idle","phase":"job","scope":"repo_stats"}'
+        _RF_STATE_RUNNING=0
     fi
 
     if [[ "${_RF_OUTPUT_MODE}" == "json" ]]; then
@@ -5420,7 +5590,7 @@ _doctor::check_perms() {
 _doctor::ext_path() {
     local _ext="$1"
     case "${_ext}" in
-        hooks | mqtt | notify | scheduler)
+        hooks | mqtt | nm-online | notify | scheduler)
             if [[ -n "${EXT_DIR}" && -f "${EXT_DIR}/${_ext}.sh" && -r "${EXT_DIR}/${_ext}.sh" ]]; then
                 printf '%s\n' "${EXT_DIR}/${_ext}.sh"
                 return 0
@@ -5552,18 +5722,24 @@ _doctor::check_config_extensions() {
                     _need_notify=0
                     _need_notify_mqtt=0
                     if [[ -n "${_val}" && "${_val}" != "none" ]]; then
-                        _need_notify=1
-                        case " ${_val} " in
-                            *[[:space:]]mqtt[[:space:]]*) _need_notify_mqtt=1 ;;
-                        esac
+                        local _nb=""
+                        for _nb in ${_val}; do
+                            if [[ "${_nb}" == "mqtt" ]]; then
+                                _need_notify_mqtt=1
+                            elif [[ "${_nb}" != "none" ]]; then
+                                _need_notify=1
+                            fi
+                        done
                     fi
                     ;;
             esac
         done <"${_file}"
 
         _missing=""
-        if [[ "${_need_pf_nm}" -eq 1 || "${_need_pf_mqtt}" -eq 1 ||
-            "${_need_pf_cmd}" -eq 1 || "${_need_pv_cmd}" -eq 1 ]] &&
+        if [[ "${_need_pf_nm}" -eq 1 ]] && ! _doctor::ext_path "nm-online" >/dev/null; then
+            _missing="${_missing:+${_missing} }nm-online"
+        fi
+        if [[ "${_need_pf_cmd}" -eq 1 || "${_need_pv_cmd}" -eq 1 ]] &&
             ! _doctor::ext_path "hooks" >/dev/null; then
             _missing="${_missing:+${_missing} }hooks"
         fi
@@ -5579,6 +5755,25 @@ _doctor::check_config_extensions() {
             restic-fleet::common::err "Config ${_file} enables missing extension '${_ext}'."
             _failures=$((_failures + 1))
             _cfg_ok=0
+        done
+
+        # Run read-only restic-fleet::<ext>::inspect callbacks for installed extensions.
+        for _ext in nm-online mqtt hooks notify; do
+            local _inspect_path="" _inspect_fn="restic-fleet::${_ext//-/_}::inspect"
+            if _inspect_path="$(_doctor::ext_path "${_ext}")"; then
+                # shellcheck source=/dev/null
+                source "${_inspect_path}" || {
+                    _failures=$((_failures + 1))
+                    _cfg_ok=0
+                    continue
+                }
+                if declare -F "${_inspect_fn}" >/dev/null 2>&1; then
+                    if ! "${_inspect_fn}" "${_file}"; then
+                        _failures=$((_failures + 1))
+                        _cfg_ok=0
+                    fi
+                fi
+            fi
         done
     done
 }
@@ -5636,7 +5831,7 @@ _doctor::cmd() {
     fi
 
     printf 'OK: core runtime (self-contained)\n'
-    _extensions=(hooks mqtt notify scheduler)
+    _extensions=(hooks mqtt nm-online notify scheduler)
     for _ext in "${_extensions[@]}"; do
         if _ext_path="$(_doctor::ext_path "${_ext}")"; then
             printf 'OK: extension installed: %s (%s)\n' "${_ext}" "${_ext_path}"

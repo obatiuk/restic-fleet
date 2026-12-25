@@ -1408,7 +1408,7 @@ EOF
     assert_success
     assert_stderr --partial "Running pre-flight checks"
     assert_stderr --partial "nm-online"
-    assert_stderr --partial "custom pre-flight command"
+    assert_stderr --partial "hooks: running pre-flight command"
     assert_stderr --partial "Running restic stats"
     assert_stderr --partial "Finished stats"
     assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
@@ -1467,7 +1467,7 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
-@test "stats-schedulers: Verify verbose stats emits flat [scope] tags for core, hooks, mqtt, scheduler, and restic" {
+@test "stats-schedulers: Verify verbose stats emits flat [scope] tags for core, slots, mqtt, scheduler, and restic" {
     _setup_stats_case
     local _nm_bin="${CASE_DIR}/nm-scope-bin"
     mkdir -p "${_nm_bin}"
@@ -1489,10 +1489,13 @@ EOF
         --output=json \
         -v
     assert_success
-    assert_stderr --partial "[core] extensions loaded: hooks, mqtt"
+    assert_stderr --partial "[core] extensions loaded: nm-online, mqtt"
+    assert_stderr --partial "[phase::prereq] nm-online: ok"
+    assert_stderr --partial "[phase::prereq] mqtt: ok"
+    assert_stderr --partial "[phase::setup] mqtt: discovery config ready"
     assert_stderr --partial "[core] extension loaded: scheduler"
-    assert_stderr --partial "[hooks] Checking network connectivity (nm-online -q)..."
-    assert_stderr --partial "[hooks] nm-online ok ("
+    assert_stderr --partial "[gate::host] nm-online: checking (-q)..."
+    assert_stderr --partial "[gate::host] nm-online: online ("
     assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/config (retained,"
     assert_stderr --partial "[mqtt] published homeassistant/device/restic-repo-primary-infra/stats_state (retained, Running)"
     assert_stderr --partial "[scheduler] Querying scheduler next run for srv-primary-infra..."

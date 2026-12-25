@@ -13,7 +13,7 @@ exported to child processes, and whether it belongs to an upstream tool:
 | :----------------------------------------- | :--------------------------------------- | :------- | :------------------------------------------------------------------------------------- |
 | `RESTIC_*`, `RCLONE_*`, `AWS_*`, `B2_*`    | `.env.restic.<env>` / unit env           | Yes      | Native upstream `restic`, `rclone`, and cloud SDK variables (`RESTIC_CACHE_DIR`, etc.) |
 | `XDG_*`, `PATH`, `NO_COLOR`                | Unit env / OS session                    | Yes      | Standard freedesktop and POSIX environment variables                                   |
-| `REPO_*` (`25` variables)                  | `.env.restic.<env>`                      | Yes*     | Per-repository locking, `restic` command/args, hooks, notifications, and `MQTT` toggle |
+| `REPO_*` (`26` variables)                  | `.env.restic.<env>`                      | Yes*     | Per-repository locking, `restic` command/args, extensions, hooks, alerts, and `MQTT`   |
 | `MQTT_*` (`11` variables)                  | `.env.mqtt.<env>` (`REPO_MQTT_ENV_FILE`) | Yes*     | Shared `MQTT` broker connection, origin override, and uplink pre-flight check          |
 | `BACKUP_*` (`9` variables)                 | `.conf.backup.<conf>`                    | No       | Per-backup-set `Bash` argument arrays, retention mode, OS/extra tags, and temp paths   |
 | `SCHED_*`, `SYSTEMD_*`, `LAUNCHD_*` (`41`) | `.conf.restic-fleet`                     | No       | Cross-platform and dialect-specific scheduler unit generator directives                |
@@ -52,13 +52,15 @@ Agents load configuration in five deterministic stages:
   `restic-fleet` falls back to `RESTIC_FLEET_CONFIG_DIR`, `${XDG_CONFIG_HOME}/restic-fleet` (or
   `${HOME}/.config/restic-fleet` when `XDG_CONFIG_HOME` is unset), then `/etc/restic-fleet`.
 - `restic-fleet doctor [--config <path>]` runs read-only checks on `Bash`, self-contained core runtime, optional
-  extension installation status, required and optional tools, and optional manifest/secret permissions without sourcing
-  files or printing values. When `--config` is omitted, both `doctor` and `units` fall back to `RESTIC_FLEET_CONFIG`,
-  `${XDG_CONFIG_HOME}/restic-fleet/.conf.restic-fleet` (or `${HOME}/.config/restic-fleet/.conf.restic-fleet` when
-  `XDG_CONFIG_HOME` is unset), then `/etc/restic-fleet/.conf.restic-fleet` (`doctor` stays green if none exist, while
-  `units` errors). Absent optional extensions print `Info:` only; `doctor` fails only when required tools are missing
-  or decrypted `.env.*` / `.conf.backup.*` files enable an extension that is not installed (comments and `*.example`
-  files are skipped).
+  extension installation status (`hooks`, `mqtt`, `nm-online`, `notify`, `scheduler`), required and optional tools, and
+  optional manifest/secret permissions without sourcing `.env.*` / `.conf.backup.*` files or printing values. When
+  installed, `doctor` invokes each extension's read-only `restic-fleet::<ext>::inspect` callback to verify required
+  runtime binaries for enabled features without executing user configs. When `--config` is omitted, both `doctor` and
+  `units` fall back to `RESTIC_FLEET_CONFIG`, `${XDG_CONFIG_HOME}/restic-fleet/.conf.restic-fleet` (or
+  `${HOME}/.config/restic-fleet/.conf.restic-fleet` when `XDG_CONFIG_HOME` is unset), then
+  `/etc/restic-fleet/.conf.restic-fleet` (`doctor` stays green if none exist, while `units` errors). Absent optional
+  extensions print `Info:` only; `doctor` fails only when required tools are missing or decrypted `.env.*` /
+  `.conf.backup.*` files enable an extension that is not installed (comments and `*.example` files are skipped).
 - **Longest-prefix `--instance` matching**: `src/bin/restic-fleet` (folded config API) lists all `.conf.backup.*` files
   in `<dir>` sorted by descending short-name length (lexicographic tie-breaker) and picks the first `<conf>` where
   `<instance>` starts with `<conf>-` and `<dir>/.env.restic.<rest>` exists on disk. Both `<conf>` and `<env>` may
@@ -88,7 +90,7 @@ Keep your configuration directory `0700` or `0755` and restrict secret environme
 
 ## 1. Repository Environment (`.env.restic.<env>`)
 
-Store upstream `restic` / `rclone` credentials and all `25` per-repository `REPO_*` settings in `.env.restic.<env>`:
+Store upstream `restic` / `rclone` credentials and all `26` per-repository `REPO_*` settings in `.env.restic.<env>`:
 
 | Variable                        | Default                                                         | Description                                                                                             |
 | :------------------------------ | :-------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
@@ -99,6 +101,7 @@ Store upstream `restic` / `rclone` credentials and all `25` per-repository `REPO
 | `RESTIC_KEY_HINT`               | empty                                                           | Preferred repository key ID (mapped to `RESTIC_FROM_KEY_HINT` via `--from-env-file`)                    |
 | `RESTIC_PROGRESS_FPS`           | empty (suppressed)                                              | Positive FPS prints live `backup` progress to `stderr` (for example `0.016666` for 1/min; `-q` hides)   |
 | `RCLONE_CONFIG`                 | empty                                                           | Optional `rclone` config path; standard backend vars (`AWS_*`, `B2_*`, `RESTIC_REST_*`) also export     |
+| `REPO_EXTENSIONS`               | auto-selected (`nm-online mqtt hooks notify`)                   | Explicit whitespace-delimited extension names loaded in order (`^[a-z0-9][a-z0-9_-]*$`)                 |
 | `REPO_RESTIC_CMD`               | `restic`                                                        | Executable or multi-word wrapper command (such as `sudo ... restic`), split on whitespace into an array |
 | `REPO_RETRY_LOCK`               | `30m`                                                           | Duration passed to `restic --retry-lock` by `backup`, `check`, `prune`, and `copy`                      |
 | `REPO_LOCK_FILE`                | `$XDG_RUNTIME_DIR`, `$RUNTIME_DIRECTORY`, `/run*`, or cache     | Explicit per-repository local `flock` path (defaults to `<dir>/restic-fleet-<env>.lock`)                |
@@ -454,25 +457,45 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
 
 ## Pre-Flight & Post-Upload Hooks
 
-All hooks are opt-in and run in a secret-scoped subshell that keeps target `RESTIC_*` and backend credentials exported
+All lifecycle extensions stay opt-in and disabled by default even when installed on disk. Extensions register callbacks
+in core's 8-slot FIFO deduplicated hook registry (`phase::prereq`, `phase::setup`, `gate::host`, `gate::online`,
+`gate::custom`, `phase::verify`, `on::event`, `on::alert`); `REPO_EXTENSIONS` overrides auto-selection order while gate
+slots always run in fixed `gate::host` -> `gate::online` -> `gate::custom` order (`--dry-run` skips every slot except
+`phase::prereq`).
+
+Extension ownership is cleanly partitioned:
+
+- `src/lib/extensions/nm-online.sh` owns `REPO_PREFLIGHT_NM_ONLINE` and `REPO_PREFLIGHT_NM_ONLINE_ARGS`
+  (`phase::prereq`, `gate::host`, and `restic-fleet::nm_online::inspect`).
+- `src/lib/extensions/mqtt.sh` owns `REPO_MQTT_ENABLED`, `REPO_PREFLIGHT_MQTT`, `MQTT_PREFLIGHT_*`, and
+  `REPO_NOTIFY_MQTT_*` (`phase::prereq`, `phase::setup`, `gate::online`, `on::event`, `on::alert`, and
+  `restic-fleet::mqtt::inspect`).
+- `src/lib/extensions/hooks.sh` owns strictly custom shell commands: `REPO_PREFLIGHT_CMD` (`gate::custom`),
+  `REPO_POST_VERIFY_CMD` (`phase::verify`), and `restic-fleet::hooks::inspect`.
+- `src/lib/extensions/notify.sh` owns `notify-send`, `synology`, and `exec` alerts (`on::alert` and
+  `restic-fleet::notify::inspect`), ignoring `mqtt` silently because `mqtt.sh` handles broker alerts directly.
+
+All shell hook commands run in a secret-scoped subshell that keeps target `RESTIC_*` and backend credentials exported
 (so mount checks and `rclone` post-upload checks can inspect the target repository) while unsetting `MQTT_PASSWORD`,
 `RESTIC_FROM_PASSWORD`, `RESTIC_FROM_PASSWORD_FILE`, `RESTIC_FROM_PASSWORD_COMMAND`, and `RESTIC_FROM_KEY_HINT`:
 
-1. **Pre-flight sequence** (before local `flock` acquisition and before publishing `Running` to `MQTT`):
-   `REPO_PREFLIGHT_NM_ONLINE` -> `REPO_PREFLIGHT_MQTT` -> `REPO_PREFLIGHT_CMD`. On failure, repository agents publish
-   retained `{"state":"Skipped"}` to their `check_state`, `stats_state`, or `prune_state` topic when `REPO_MQTT_ENABLED`
-   is `true`, emit a notification, and exit with the failing gate's code.
+1. **Pre-flight sequence** (before local `flock` acquisition and before emitting `Running`):
+   `gate::host` (`REPO_PREFLIGHT_NM_ONLINE`) -> `gate::online` (`REPO_PREFLIGHT_MQTT`) -> `gate::custom`
+   (`REPO_PREFLIGHT_CMD`). On failure, repository agents emit `state=Skipped` (`phase=preflight`) to their
+   `check_state`, `stats_state`, or `prune_state` topic when an `on::event` listener such as `mqtt.sh` is active,
+   dispatch `on::alert`, and exit with the failing gate's code.
 2. **Fail-closed `MQTT` uplink gate**: `MQTT_PREFLIGHT_TOPIC`, `MQTT_PREFLIGHT_CMD`, and `MQTT_PREFLIGHT_TIMEOUT` in
    `REPO_MQTT_ENV_FILE` define the check once without gating anything on their own. Setting
-   `REPO_PREFLIGHT_MQTT="true"` in a cloud repository's `.env.restic.<env>` activates the gate for all agents using
-   that file and fails closed with a clear error if either `MQTT_PREFLIGHT_TOPIC` or `MQTT_PREFLIGHT_CMD` is missing.
-   `mosquitto_sub` captures one non-empty retained message within the timeout and feeds the free-form payload body
-   (plain text, multi-line `key=value`, or `JSON`) on `stdin` to `MQTT_PREFLIGHT_CMD` in a secret-scoped `bash -c`
-   subshell (`MQTT_PASSWORD` and `RESTIC_FROM_*` unset), discarding `stdout`, treating exit `0` as pass, and aborting
-   on non-zero with that exact exit code. `jq` is only required when `MQTT_PREFLIGHT_CMD` itself invokes `jq` (for
-   example `jq -e '.wire_connected == true'` for `JSON` payloads or `grep -Fx 'online'` for plain text).
-3. **Post-upload verification**: `REPO_POST_VERIFY_CMD` runs via `bash -c` after `forget`/`prune` in
-   `restic-fleet backup` (and after `restic prune` or `restic copy`) strictly before publishing `Idle` or `Partial`.
+   `REPO_PREFLIGHT_MQTT="true"` in a cloud repository's `.env.restic.<env>` activates `mqtt.sh` on `gate::online` for
+   all agents using that file and fails closed with a clear error if either `MQTT_PREFLIGHT_TOPIC` or
+   `MQTT_PREFLIGHT_CMD` is missing. `mosquitto_sub` captures one non-empty retained message within the timeout and feeds
+   the free-form payload body (plain text, multi-line `key=value`, or `JSON`) on `stdin` to `MQTT_PREFLIGHT_CMD` in a
+   secret-scoped `bash -c` subshell (`MQTT_PASSWORD` and `RESTIC_FROM_*` unset), discarding `stdout`, treating exit `0`
+   as pass, and aborting on non-zero with that exact exit code. `jq` is only required when `MQTT_PREFLIGHT_CMD` itself
+   invokes `jq` (for example `jq -e '.wire_connected == true'` for `JSON` payloads or `grep -Fx 'online'` for plain
+   text).
+3. **Post-upload verification**: `REPO_POST_VERIFY_CMD` runs via `bash -c` on `phase::verify` after `forget`/`prune` in
+   `restic-fleet backup` (and after `restic prune` or `restic copy`) strictly before emitting `Idle` or `Partial`.
 
 ## Composable Notification Backends
 

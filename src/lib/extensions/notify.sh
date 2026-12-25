@@ -3,29 +3,25 @@
 # Opt-in multi-backend notification dispatcher for restic-fleet.
 #
 # Role:
-#   Dispatches info, warn, and err events across notify-send, Synology DSM
-#   (synologset1 + synonotify), MQTT, and custom command (exec) backends. Every
-#   backend is opt-in (REPO_NOTIFY_BACKENDS defaults to "none") and
-#   fault-isolated so one failing backend never blocks the rest or fails the
-#   caller.
+#   Dispatches info, warn, and err alerts across notify-send, Synology DSM
+#   (synologset1 + synonotify), and custom command (exec) backends via the
+#   on::alert hook. MQTT alerts are owned directly by mqtt.sh on on::alert, so
+#   "mqtt" in REPO_NOTIFY_BACKENDS is ignored silently here. Every backend is
+#   opt-in (REPO_NOTIFY_BACKENDS defaults to "none") and fault-isolated.
 #
 # Sourcing and idempotency:
 #   Sourced library (0644, no shebang, no set -euo pipefail). Protected by
 #   _RESTIC_FLEET_NOTIFY_LOADED so repeated sourcing is a no-op. Resolves its
 #   canonical directory into _RESTIC_FLEET_NOTIFY_DIR (cd -P / pwd -P) so
-#   bin/restic-fleet (loaded eagerly if core helpers are absent) and mqtt.sh
-#   (lazy-loaded only when the mqtt backend actually publishes) resolve
-#   regardless of caller cwd or symlinks.
+#   bin/restic-fleet loads reliably regardless of caller cwd or symlinks.
 #
 # Globals initialized (preserving caller-set values when already defined):
-#   REPO_NOTIFY_BACKENDS         Whitespace-delimited backend list (default "none").
-#   REPO_NOTIFY_SEND_APP         App name passed to notify-send -a ("restic backup").
-#   REPO_NOTIFY_SEND_ID          Numeric replacement ID tracked across notify-send
-#                                calls in the same shell.
-#   REPO_NOTIFY_MQTT_TOPIC       MQTT topic receiving notification JSON payloads.
-#   REPO_NOTIFY_MQTT_SEVERITIES  Severities forwarded to MQTT (default "err").
-#   REPO_NOTIFY_CMD              Whitespace-delimited command prefix for exec backend.
-#   _RESTIC_FLEET_NOTIFY_DIR     Canonical directory containing notify.sh.
+#   REPO_NOTIFY_BACKENDS      Whitespace-delimited backend list (default "none").
+#   REPO_NOTIFY_SEND_APP      App name passed to notify-send -a ("restic backup").
+#   REPO_NOTIFY_SEND_ID       Numeric replacement ID tracked across notify-send
+#                             calls in the same shell.
+#   REPO_NOTIFY_CMD           Whitespace-delimited command prefix for exec backend.
+#   _RESTIC_FLEET_NOTIFY_DIR  Canonical directory containing notify.sh.
 #
 # Compatibility:
 #   Encodes JSON exclusively with jq (never string interpolation), avoids
@@ -66,9 +62,44 @@ fi
 REPO_NOTIFY_BACKENDS="${REPO_NOTIFY_BACKENDS:-none}"
 REPO_NOTIFY_SEND_APP="${REPO_NOTIFY_SEND_APP:-restic backup}"
 REPO_NOTIFY_SEND_ID="${REPO_NOTIFY_SEND_ID:-}"
-REPO_NOTIFY_MQTT_TOPIC="${REPO_NOTIFY_MQTT_TOPIC:-}"
-REPO_NOTIFY_MQTT_SEVERITIES="${REPO_NOTIFY_MQTT_SEVERITIES:-err}"
 REPO_NOTIFY_CMD="${REPO_NOTIFY_CMD:-}"
+
+# Read-only doctor inspector for a single env file (never sources or executes it).
+# Arguments:
+#   $1  Path to an .env.* config file to inspect.
+# Returns:
+#   0 always (reports configured non-MQTT backends).
+restic-fleet::notify::inspect() {
+    local _file="${1:-}"
+    [[ -n "${_file}" && -r "${_file}" ]] || return 0
+
+    local _backends="" _line="" _val=""
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _line="${_line%$'\r'}"
+        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        case "${_line}" in
+            "" | "#"*) continue ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+        esac
+        case "${_line}" in
+            REPO_NOTIFY_BACKENDS=*) ;;
+            *) continue ;;
+        esac
+        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="${_val%%[[:space:]]#*}"
+        _val="$(restic-fleet::common::trim_ws "${_val}")"
+        if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
+            _val="${_val:1:${#_val}-2}"
+        elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
+            _val="${_val:1:${#_val}-2}"
+        fi
+        _backends="${_val}"
+    done <"${_file}"
+
+    if [[ -n "${_backends}" && "${_backends}" != "none" ]]; then
+        printf 'OK: notify: %s (backends=%s)\n' "${_file##*/}" "${_backends}"
+    fi
+}
 
 # Dispatch a notification across REPO_NOTIFY_BACKENDS with per-backend isolation.
 # Validates that at least severity and title are supplied (message defaults to
@@ -80,17 +111,13 @@ REPO_NOTIFY_CMD="${REPO_NOTIFY_CMD:-}"
 # continue.
 #
 # Runs backend helpers in the current shell (no subshell) so _notify::desktop can
-# update REPO_NOTIFY_SEND_ID across repeated calls and _notify::mqtt can
-# lazy-source mqtt.sh once.
+# update REPO_NOTIFY_SEND_ID across repeated calls. MQTT alerts are handled
+# independently by mqtt.sh on the on::alert hook.
 # Globals:
 #   REPO_NOTIFY_BACKENDS     Whitespace-delimited backends (default "none").
 #   REPO_NOTIFY_SEND_APP, REPO_NOTIFY_SEND_ID
 #                            Used by notify-send; REPO_NOTIFY_SEND_ID may be updated.
-#   REPO_MQTT_ENABLED, REPO_NOTIFY_MQTT_TOPIC, REPO_NOTIFY_MQTT_SEVERITIES
-#                            Used by mqtt (lazy-sources mqtt.sh; needs jq).
 #   REPO_NOTIFY_CMD          Used by exec.
-#   _RESTIC_FLEET_MQTT_LOADED, _MQTT_LOADED_ENV_FILE, MQTT_ARGS
-#                            May be populated when the mqtt backend runs.
 # Arguments:
 #   $1  Severity: "info", "warn", or "err".
 #   $2  Notification title.
@@ -129,10 +156,9 @@ restic-fleet::notify::send() {
     local _backend
     for _backend in "${_backends[@]}"; do
         case "${_backend}" in
-            "" | none) ;;
+            "" | none | mqtt) ;;
             notify-send) _notify::desktop "${_severity}" "${_title}" "${_message}" || true ;;
             synology) _notify::synology "${_severity}" "${_title}" "${_message}" || true ;;
-            mqtt) _notify::mqtt "${_severity}" "${_title}" "${_message}" || true ;;
             exec) _notify::exec "${_severity}" "${_title}" "${_message}" || true ;;
             *) restic-fleet::common::warn "Unknown notification backend: ${_backend}" ;;
         esac
@@ -243,51 +269,6 @@ _notify::synology() {
     return "${_failed}"
 }
 
-# Publish {"title", "message"} JSON to REPO_NOTIFY_MQTT_TOPIC when
-# REPO_MQTT_ENABLED=true and the severity is listed in
-# REPO_NOTIFY_MQTT_SEVERITIES (lazy-loading mqtt.sh).
-_notify::mqtt() {
-    local _severity="$1"
-    local _title="$2"
-    local _message="$3"
-
-    if [[ "${REPO_MQTT_ENABLED:-false}" != "true" || -z "${REPO_NOTIFY_MQTT_TOPIC:-}" ]]; then
-        return 0
-    fi
-
-    local -a _severities=()
-    local IFS=$' \t\n'
-    read -r -d '' -a _severities <<<"${REPO_NOTIFY_MQTT_SEVERITIES:-err}" || true
-    local _matched=0
-    local _sev
-    for _sev in ${_severities[@]+"${_severities[@]}"}; do
-        if [[ "${_sev}" == "${_severity}" ]]; then
-            _matched=1
-            break
-        fi
-    done
-    ((_matched)) || return 0
-
-    if [[ -z "${_RESTIC_FLEET_MQTT_LOADED:-}" ]]; then
-        if [[ ! -f "${_RESTIC_FLEET_NOTIFY_DIR}/mqtt.sh" ]]; then
-            restic-fleet::common::err \
-                "Extension 'mqtt' is not installed (expected ${_RESTIC_FLEET_NOTIFY_DIR}/mqtt.sh)."
-            return 1
-        fi
-        # shellcheck source=src/lib/extensions/mqtt.sh
-        source "${_RESTIC_FLEET_NOTIFY_DIR}/mqtt.sh" || return $?
-    fi
-
-    local _payload=""
-    _payload="$(_notify::build_kv_json "title" "${_title}" "message" "${_message}")" || return $?
-    local _rc=0
-    restic-fleet::mqtt::publish "${REPO_NOTIFY_MQTT_TOPIC}" "${_payload}" || _rc=$?
-    if [[ "${_rc}" -ne 0 ]]; then
-        restic-fleet::common::warn "MQTT notification publish failed (exit ${_rc})."
-        return "${_rc}"
-    fi
-}
-
 # Run REPO_NOTIFY_CMD with (severity, title, message) as an argv array in a
 # subshell with MQTT_PASSWORD and RESTIC_FROM_* credentials unset.
 _notify::exec() {
@@ -317,3 +298,10 @@ _notify::exec() {
         return "${_rc}"
     fi
 }
+
+# on::alert callback delegating to restic-fleet::notify::send.
+_notify::on_alert() {
+    restic-fleet::notify::send "$@" || true
+}
+
+restic-fleet::hook::register on::alert _notify::on_alert

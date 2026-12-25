@@ -16,10 +16,18 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 - `_cli::resolve_exec_dirs` resolves `LIB_DIR` non-fatally across `RESTIC_FLEET_LIB_DIR` (if non-empty and a directory),
   `${SCRIPT_DIR}/../lib` (in-tree), and `${SCRIPT_DIR}/../lib/restic-fleet` (installed), deriving
   `EXT_DIR="${LIB_DIR}/extensions"` and `CMD_DIR="${LIB_DIR}/commands"` (leaving all three `""` when absent).
-- `_common::load_optional_libs` receives `EXT_DIR` and fails explicitly (`Extension '<name>' is not installed (expected
-  ...).`, exit `1`) when config enables `hooks.sh`, `mqtt.sh`, or `notify.sh` without installing it.
-- `_stats::cmd` skips `next_start` cleanly when `${EXT_DIR}/scheduler.sh` is absent (warning only when
-  `REPO_MQTT_ENABLED="true"` on `Linux`).
+- `_common::load_optional_libs` receives `EXT_DIR`, loads `REPO_EXTENSIONS` when explicitly set (otherwise auto-selects
+  enabled extensions in canonical `nm-online`, `mqtt`, `hooks`, `notify` order), validates each name against
+  `^[a-z0-9][a-z0-9_-]*$`, and fails explicitly (`Extension '<name>' is not installed (expected ...).`, exit `1`) when
+  an enabled extension is absent.
+- Core exposes an 8-slot FIFO deduplicated lifecycle-hook registry (`restic-fleet::hook::{register,has,run,clear}`):
+  `phase::prereq`, `phase::setup`, `gate::host`, `gate::online`, `gate::custom`, `phase::verify`, `on::event`, and
+  `on::alert`. `--dry-run` skips every slot except `phase::prereq`; `gate::*` redirects callback `stdout` to `stderr`
+  (or `/dev/null` under `RESTIC_FLEET_QUIET=1`); `on::alert` isolates failures and returns `0`.
+- Read-only `restic-fleet::<ext>::inspect` callbacks are invoked solely by `restic-fleet doctor` to inspect config
+  files without sourcing or executing them; backup agents never invoke `inspect`.
+- `_stats::cmd` skips `next_start` cleanly when `${EXT_DIR}/scheduler.sh` is absent (warning only when an `on::event`
+  handler is registered on `Linux`).
 - `_cli::cmd_units` sources `${CMD_DIR}/units/manage.sh` inside a subshell, reusing in-memory core helpers with no
   `exec` or second `bootstrap_platform`, checks `declare -F restic-fleet::units::main`, and names
   `make install-commands COMMANDS="units"` when missing.
@@ -39,25 +47,27 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
                                     ├── Commands ────────► backup | check | copy | exec | prune | stats | doctor | units
                                     ├── User-sourced ────► .env.restic.<env> (RESTIC_*, RCLONE_*, REPO_*)
                                     │                      .conf.backup.<conf> (BACKUP_*, built-in helpers)
-                                    ├── Extensions ──────► hooks.sh ────────► nm-online / mosquitto_sub / bash -c
-                                    │   (extensions/)      mqtt.sh ─────────► mosquitto_pub / mosquitto_sub / jq
-                                    │                      notify.sh ───────► notify-send / synology / mqtt / exec
+                                    ├── Extensions ──────► nm-online.sh ────► nm-online (phase::prereq, gate::host)
+                                    │   (extensions/)      mqtt.sh ─────────► mosquitto_{pub,sub} / jq (5 slots)
+                                    │                      hooks.sh ────────► bash -c (gate::custom, phase::verify)
+                                    │                      notify.sh ───────► notify-send / synology / exec (on::alert)
                                     │                      scheduler.sh ────► systemctl [--user] list-timers
                                     └── CLI commands ────► units/manage.sh ─► systemd / launchd units (in-process)
                                         (commands/)
 ```
 
-| Module                                        | Role & Lazy-Load Trigger                                                                        |
-| :-------------------------------------------- | :---------------------------------------------------------------------------------------------- |
-| `src/bin/restic-fleet`                        | Standalone CLI (`backup`, `check`, `copy`, `exec`, `prune`, `stats`, `doctor`, `units`) + core  |
-| `src/lib/extensions/hooks.sh` (`309` lines)   | Loaded by `load_optional_libs` when `REPO_PREFLIGHT_*` or `REPO_POST_VERIFY_CMD` is active      |
-| `src/lib/extensions/mqtt.sh` (`940` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
-| `src/lib/extensions/notify.sh` (`319` lines)  | Loaded when `REPO_NOTIFY_BACKENDS` is non-empty and not `none`; fault-isolates each backend     |
-| `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)       |
-| `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
-| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`      |
-| `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`              |
-| `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)    |
+| Module                                        | Role & Lazy-Load Trigger                                                                                                                 |
+| :-------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/bin/restic-fleet` (`6230` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry (`restic-fleet::hook::*`)                                                    |
+| `src/lib/extensions/nm-online.sh` (`154`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm_online::inspect`)                                                 |
+| `src/lib/extensions/mqtt.sh` (`1314` lines)   | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::inspect`)   |
+| `src/lib/extensions/hooks.sh` (`166` lines)   | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::inspect`)                               |
+| `src/lib/extensions/notify.sh` (`307` lines)  | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::inspect`; ignores `mqtt`)                                            |
+| `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)                                                |
+| `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                          |
+| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                               |
+| `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                       |
+| `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                             |
 
 ## 2. Configuration Layering & Prefix Namespace Design
 
@@ -96,14 +106,14 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
   bootstrap_platform (PATH + macOS Bash 4.1+ re-exec)
     └─► _config::install_temp_cleanup_trap ──► _config::init (assert_not_binary + check_file_perms + source)
           └─► _common::check_prereqs ──► _common::rotate_logs (gzip copytruncate) ──► _common::load_optional_libs
-                └─► mqtt::init + mqtt::build_{repo,backup}_discovery (when REPO_MQTT_ENABLED=true)
-                      └─► _common::run_preflight (nm-online ──► preflight_mqtt ──► preflight_cmd)
-                            ├── non-zero ──► publish retained {"state":"Skipped"} on repo state topic, notify, exit
+                └─► phase::prereq (runs on normal & --dry-run) ──► phase::setup (skipped on --dry-run)
+                      └─► _common::run_preflight (gate::host → gate::online → gate::custom)
+                            ├── non-zero ──► emit state=Skipped (phase=preflight), on::alert, exit
                             └─► _lock::run_with_lock --disarmed (defers parent INT/TERM/HUP; acquires flock FD)
-                                  ├── publish discovery + retained {"state":"Running"}
+                                  ├── emit state=Running (on::event → discovery + retained Running)
                                   ├── _lock::arm_unlock ──► mutating restic (--retry-lock) ──► _lock::disarm_unlock
-                                  ├── stream-filter / buffer JSON + follow-up steps (diff, forget, verify, stats)
-                                  ├── publish stats + retained {"state":"Idle"} (or {"state":"Partial"} on exit 3)
+                                  ├── stream-filter / buffer JSON + follow-up steps (diff, forget, phase::verify, stats)
+                                  ├── emit stats event + state=Idle (or state=Partial on exit 3)
                                   └── _lock::on_exit trap: bounded `restic unlock`, report_job_exit, temp/flock cleanup
 ```
 
@@ -161,10 +171,10 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
   child subshell clears `RESTIC_*`, sets `RESTIC_FLEET_ENV_{NAME,FILE}` to the source repository, sources
   `--from-env-file`, and writes NUL-framed `RESTIC_{REPOSITORY,PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}` values
   mapped into `RESTIC_FROM_*` in the parent process.
-- **Child hook & notification scrubbing**: `hooks.sh` (`_hooks::exec_scoped_cmd`) and `notify.sh` (`_notify::exec`)
-  delegate to `restic-fleet::common::run_with_scrubbed_env`, which closes any inherited lock FD and explicitly unsets
-  `MQTT_PASSWORD` and `RESTIC_FROM_{PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}` while keeping target `RESTIC_*`
-  variables available for repository verification.
+- **Child hook & notification scrubbing**: `hooks.sh` (`_hooks::exec_scoped_cmd`), `mqtt.sh` (`_mqtt::preflight`), and
+  `notify.sh` (`_notify::exec`) delegate to `restic-fleet::common::run_with_scrubbed_env`, which closes any inherited
+  lock FD and explicitly unsets `MQTT_PASSWORD` and `RESTIC_FROM_{PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}`
+  while keeping target `RESTIC_*` variables available for repository verification.
 - **Safe temporary path cleanup**: `_config::cleanup_temp_files` strips trailing slashes and refuses `""`, `"/"`, `"."`,
   and `".."` before removing registered `BACKUP_TEMP_FILES` on `EXIT` or fatal signals.
 
@@ -211,8 +221,9 @@ single-message device discovery payloads under `homeassistant/device/`:
 - **Constant-memory vs buffered JSON pipelines**: `restic-fleet backup` pipes `restic backup --json` through a
   line-oriented `jq` filter so multi-hour verbose progress streams consume constant memory while preserving `restic`'s
   pipeline exit status, then merges the final `summary` record with `restic --no-lock stats latest --json`.
-  `restic-fleet stats` and `restic-fleet check` buffer and validate single-object JSON in memory before opening a
-  `mosquitto_pub` connection so slow remote scans never time out mid-publish.
+  `_common::emit_event` feeds event `data` payloads over `stdin` (`< <(printf '%s' ...)`) so payloads larger than
+  `ARG_MAX` never fail `execve`. `restic-fleet stats` and `restic-fleet check` buffer and validate single-object JSON
+  in memory before opening a `mosquitto_pub` connection so slow remote scans never time out mid-publish.
 - **Cross-manager `next_start` discovery**: `scheduler::next_run` queries both system and `--user` `systemd` managers
   for `restic-backup-*@<conf>-<env>.timer` (using `--output=json` on modern `Linux` with text fallback, and text
   `list-timers` on `Synology DSM`), returning the earliest upcoming UTC timestamp or empty output (published as JSON

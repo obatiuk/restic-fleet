@@ -255,6 +255,207 @@ EOF
         "${_solo}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
     assert_failure 1
     assert_stderr --partial "Extension 'hooks' is not installed"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR \
+        PATH="${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        REPO_LOCK_FILE="${_lock}" \
+        REPO_PREFLIGHT_NM_ONLINE="true" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${BATS_TEST_TMPDIR}/no-dsm" \
+        RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+        "${_solo}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+    assert_failure 1
+    assert_stderr --partial "Extension 'nm-online' is not installed"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR \
+        PATH="${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        REPO_LOCK_FILE="${_lock}" \
+        REPO_POST_VERIFY_CMD="true" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${BATS_TEST_TMPDIR}/no-dsm" \
+        RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+        "${_solo}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+    assert_failure 1
+    assert_stderr --partial "Extension 'hooks' is not installed"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR \
+        PATH="${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        REPO_LOCK_FILE="${_lock}" \
+        REPO_PREFLIGHT_MQTT="true" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${BATS_TEST_TMPDIR}/no-dsm" \
+        RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+        "${_solo}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+    assert_failure 1
+    assert_stderr --partial "Extension 'mqtt' is not installed"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR \
+        PATH="${MOCK_BIN}:${PATH}" \
+        RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+        REPO_LOCK_FILE="${_lock}" \
+        REPO_NOTIFY_BACKENDS="mqtt" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${BATS_TEST_TMPDIR}/no-dsm" \
+        RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+        "${_solo}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+    assert_failure 1
+    assert_stderr --partial "Extension 'mqtt' is not installed"
+}
+
+@test "cli-dispatch: Verify matrix when each extension is missing one by one while the other 4 stay active" {
+    local _cfg="${BATS_TEST_TMPDIR}/ext-matrix-cfg"
+    local _mock_dir="${BATS_TEST_TMPDIR}/ext-matrix-mocks"
+    local _os_rel="${BATS_TEST_TMPDIR}/ext-matrix-os-release"
+    local _lock="${BATS_TEST_TMPDIR}/ext-matrix.lock"
+    local _no_dsm="${BATS_TEST_TMPDIR}/no-dsm"
+    local _all_exts="nm-online mqtt hooks notify scheduler"
+    local _missing="" _ext="" _prefix="" _ext_dir="" _pre_mark="" _post_mark=""
+    mkdir -p "${_cfg}"
+    printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
+
+    mock_init "${_mock_dir}"
+    mock_install_all
+
+    cat >"${_cfg}/.env.restic.primary" <<'EOF'
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/restic/primary"
+RESTIC_PASSWORD="synthetic-test-password"
+EOF
+    chmod 0600 "${_cfg}/.env.restic.primary"
+    cat >"${_cfg}/.conf.backup.srv" <<'EOF'
+BACKUP_ARGS_BACKUP=(--host myhost --tag srv /srv/app)
+EOF
+    chmod 0644 "${_cfg}/.conf.backup.srv"
+
+    for _missing in ${_all_exts}; do
+        _prefix="${BATS_TEST_TMPDIR}/matrix-no-${_missing}"
+        _ext_dir="${_prefix}/lib/restic-fleet/extensions"
+        mkdir -p "${_prefix}/bin" "${_ext_dir}"
+        cp "${FLEET_BIN}" "${_prefix}/bin/restic-fleet"
+        chmod 0755 "${_prefix}/bin/restic-fleet"
+        for _ext in ${_all_exts}; do
+            [[ "${_ext}" == "${_missing}" ]] && continue
+            cp "${REPO_ROOT}/src/lib/extensions/${_ext}.sh" "${_ext_dir}/${_ext}.sh"
+        done
+        mock_reset_logs
+        _pre_mark="${BATS_TEST_TMPDIR}/matrix-pre-${_missing}"
+        _post_mark="${BATS_TEST_TMPDIR}/matrix-post-${_missing}"
+        rm -f "${_pre_mark}" "${_post_mark}"
+
+        # 1. Doctor stays green and reports only the omitted extension as Info
+        run --separate-stderr env \
+            -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+            HOME="${BATS_TEST_TMPDIR}/empty-home-${_missing}" \
+            PATH="${MOCK_BIN}:${PATH}" \
+            MOCK_UNAME_S="Linux" \
+            RESTIC_FLEET_DSM_VERSION_FILE="${_no_dsm}" \
+            "${_prefix}/bin/restic-fleet" doctor
+        assert_success
+        assert_output --partial "Info: extension not installed: ${_missing}"
+        for _ext in ${_all_exts}; do
+            [[ "${_ext}" == "${_missing}" ]] && continue
+            assert_output --partial "OK: extension installed: ${_ext}"
+        done
+
+        # 2. The other 4 extensions run together cleanly without the missing one
+        local -a _feat_env=()
+        [[ "${_missing}" != "nm-online" ]] && _feat_env+=(REPO_PREFLIGHT_NM_ONLINE="true")
+        if [[ "${_missing}" != "mqtt" ]]; then
+            _feat_env+=(
+                REPO_MQTT_ENABLED="true"
+                MQTT_HOST="broker.example.com"
+                REPO_NOTIFY_MQTT_TOPIC="alerts/backups"
+            )
+            if [[ "${_missing}" != "notify" ]]; then
+                _feat_env+=(REPO_NOTIFY_BACKENDS="notify-send mqtt")
+            else
+                _feat_env+=(REPO_NOTIFY_BACKENDS="mqtt")
+            fi
+        elif [[ "${_missing}" != "notify" ]]; then
+            _feat_env+=(REPO_NOTIFY_BACKENDS="notify-send")
+        fi
+        if [[ "${_missing}" != "hooks" ]]; then
+            _feat_env+=(
+                REPO_PREFLIGHT_CMD="printf 'pre\n' >'${_pre_mark}'"
+                REPO_POST_VERIFY_CMD="printf 'post\n' >'${_post_mark}'"
+            )
+        fi
+
+        run --separate-stderr env \
+            -u RESTIC_FLEET_LIB_DIR \
+            PATH="${MOCK_BIN}:${PATH}" \
+            RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+            MOCK_UNAME_S="Linux" \
+            REPO_LOCK_FILE="${_lock}" \
+            RESTIC_FLEET_DSM_VERSION_FILE="${_no_dsm}" \
+            RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+            "${_feat_env[@]}" \
+            "${_prefix}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+        assert_success
+        [[ "${_missing}" == "hooks" ]] || {
+            assert [ -f "${_pre_mark}" ]
+            assert [ -f "${_post_mark}" ]
+        }
+        if [[ "${_missing}" != "nm-online" ]]; then
+            run cat "${MOCK_LOG}"
+            assert_output --partial "NM_ONLINE:"
+        fi
+        if [[ "${_missing}" != "notify" ]]; then
+            run cat "${MOCK_LOG}"
+            assert_output --partial "NOTIFY_SEND:"
+        fi
+        if [[ "${_missing}" != "mqtt" ]]; then
+            assert [ "$(mock_mqtt_count)" -gt 0 ]
+        else
+            assert_equal "$(mock_mqtt_count)" "0"
+        fi
+
+        # 3. Stats works cleanly across all 5 single-missing cases (scheduler warns once when MQTT active)
+        mock_reset_logs
+        local -a _stats_env=()
+        [[ "${_missing}" != "mqtt" ]] && _stats_env+=(REPO_MQTT_ENABLED="true" MQTT_HOST="broker.example.com")
+        run --separate-stderr env \
+            -u RESTIC_FLEET_LIB_DIR \
+            PATH="${MOCK_BIN}:${PATH}" \
+            RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+            MOCK_UNAME_S="Linux" \
+            RESTIC_FLEET_DSM_VERSION_FILE="${_no_dsm}" \
+            ${_stats_env[@]+"${_stats_env[@]}"} \
+            "${_prefix}/bin/restic-fleet" stats --config-dir "${_cfg}" --instance srv-primary
+        assert_success
+        if [[ "${_missing}" == "scheduler" ]]; then
+            assert_stderr --partial "scheduler"
+            run mock_mqtt_topics
+            refute_output --partial "next_start"
+        elif [[ "${_missing}" != "mqtt" ]]; then
+            run mock_mqtt_topics
+            assert_output --partial "next_start"
+        fi
+
+        # 4. Enabling the missing extension fails loudly naming it (scheduler degrades gracefully)
+        local -a _fail_env=()
+        case "${_missing}" in
+            nm-online) _fail_env=(REPO_PREFLIGHT_NM_ONLINE="true") ;;
+            mqtt) _fail_env=(REPO_MQTT_ENABLED="true") ;;
+            hooks) _fail_env=(REPO_PREFLIGHT_CMD="true") ;;
+            notify) _fail_env=(REPO_NOTIFY_BACKENDS="notify-send") ;;
+            scheduler) continue ;;
+        esac
+        run --separate-stderr env \
+            -u RESTIC_FLEET_LIB_DIR \
+            PATH="${MOCK_BIN}:${PATH}" \
+            RESTIC_FLEET_BIN_PATH="${MOCK_BIN}" \
+            MOCK_UNAME_S="Linux" \
+            REPO_LOCK_FILE="${_lock}" \
+            RESTIC_FLEET_DSM_VERSION_FILE="${_no_dsm}" \
+            RESTIC_FLEET_OS_RELEASE_FILE="${_os_rel}" \
+            "${_fail_env[@]}" \
+            "${_prefix}/bin/restic-fleet" backup --config-dir "${_cfg}" --instance srv-primary
+        assert_failure 1
+        assert_stderr --partial "Extension '${_missing}' is not installed"
+    done
 }
 
 @test "cli-dispatch: Verify stats skips next_start cleanly when scheduler extension is absent" {
@@ -289,8 +490,8 @@ EOF
         "${_prefix}/bin/restic-fleet" stats --config-dir "${_cfg}" --instance srv-primary
     assert_success
     assert_stderr --partial "scheduler"
-    run grep 'next_start' "${MOCK_MQTT_LOG}"
-    assert_failure
+    run mock_mqtt_topics
+    refute_output --partial "next_start"
 
     # With MQTT disabled and scheduler.sh absent: succeeds silently
     mock_reset_logs

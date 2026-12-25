@@ -2121,7 +2121,7 @@ EOF
     refute_output --partial "RESTIC(unlock|"
     refute_output --partial "NOTIFY_SEND:"
 
-    # Case 6: --dry-run pre-flight failure skips MQTT and notifications
+    # Case 6: --dry-run runs phase::prereq while skipping gate::host, MQTT, and notifications
     mock_reset_logs
     run --separate-stderr _run_backup \
         REPO_MQTT_ENABLED="true" \
@@ -2130,11 +2130,13 @@ EOF
         MOCK_NM_ONLINE_EXIT=4 \
         --config-dir "${CASE_CFG}" \
         --instance "srv-primary-infra" \
-        --dry-run
-    assert_failure 4
+        --dry-run \
+        -v
+    assert_success
+    assert_stderr --partial "[phase::prereq] nm-online: ok"
     assert_equal "$(mock_mqtt_count)" "0"
     run cat "${MOCK_LOG}"
-    refute_output --partial "RESTIC("
+    refute_output --partial "NM_ONLINE:"
     refute_output --partial "NOTIFY_SEND:"
 }
 

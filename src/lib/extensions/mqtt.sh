@@ -17,22 +17,28 @@
 #   bin/restic-fleet when core helpers are not already loaded.
 #
 # Globals initialized (preserving caller-set values when already defined):
-#   REPO_MQTT_ENABLED       Master telemetry enable switch (default "false").
-#   REPO_MQTT_ENV_FILE      Optional env file sourced once via mqtt::load_env.
-#   MQTT_HOST               Broker hostname or IP.
-#   MQTT_PORT               Broker port.
-#   MQTT_USERNAME           Broker username.
-#   MQTT_PASSWORD           Broker password (kept off argv via 0600 temp config).
-#   MQTT_CAFILE             CA bundle path.
-#   MQTT_CLIENT_ID          Client identifier passed via -i.
-#   MQTT_INSECURE           When "true", appends --insecure.
-#   REPO_HOST_NAME          Host identity reserved for callers/discovery.
-#   MQTT_ORIGIN_NAME        MQTT origin identity reserved for callers/discovery.
-#   MQTT_ARGS               Indexed array of resolved mosquitto client flags.
-#   MQTT_STDOUT             Captured stdout when run_client uses --capture-stdout.
-#   _MQTT_LOADED_ENV_FILE   Private cache of the last sourced REPO_MQTT_ENV_FILE.
-#   _MQTT_TLS_WARNED_KEY    Private deduplication key for TLS warnings.
-#   _RESTIC_MQTT_TEMP_PATHS Private list of active temp dirs for standalone traps.
+#   REPO_MQTT_ENABLED            Master telemetry enable switch (default "false").
+#   REPO_MQTT_ENV_FILE           Optional env file sourced once via _mqtt::load_env.
+#   REPO_PREFLIGHT_MQTT          Enable MQTT pre-flight gate (default "false").
+#   MQTT_PREFLIGHT_TOPIC         Retained MQTT topic subscribed on gate::online.
+#   MQTT_PREFLIGHT_CMD           Shell command run via "bash -c" on stdin payload.
+#   MQTT_PREFLIGHT_TIMEOUT       mosquitto_sub -W timeout seconds (default 5).
+#   REPO_NOTIFY_MQTT_TOPIC       MQTT topic receiving alert JSON payloads.
+#   REPO_NOTIFY_MQTT_SEVERITIES  Severities forwarded to MQTT (default "err").
+#   MQTT_HOST                    Broker hostname or IP.
+#   MQTT_PORT                    Broker port.
+#   MQTT_USERNAME                Broker username.
+#   MQTT_PASSWORD                Broker password (kept off argv via 0600 temp config).
+#   MQTT_CAFILE                  CA bundle path.
+#   MQTT_CLIENT_ID               Client identifier passed via -i.
+#   MQTT_INSECURE                When "true", appends --insecure.
+#   REPO_HOST_NAME               Host identity reserved for callers/discovery.
+#   MQTT_ORIGIN_NAME             MQTT origin identity reserved for callers/discovery.
+#   MQTT_ARGS                    Indexed array of resolved mosquitto client flags.
+#   MQTT_STDOUT                  Captured stdout when run_client uses --capture-stdout.
+#   _MQTT_LOADED_ENV_FILE        Private cache of the last sourced REPO_MQTT_ENV_FILE.
+#   _MQTT_TLS_WARNED_KEY         Private deduplication key for TLS warnings.
+#   _RESTIC_MQTT_TEMP_PATHS      Private list of active temp dirs for standalone traps.
 #
 # Compatibility:
 #   Avoids local -n namerefs (Bash 4.0-4.2) and guards empty array expansions
@@ -70,6 +76,12 @@ fi
 
 REPO_MQTT_ENABLED="${REPO_MQTT_ENABLED:-false}"
 REPO_MQTT_ENV_FILE="${REPO_MQTT_ENV_FILE:-}"
+REPO_PREFLIGHT_MQTT="${REPO_PREFLIGHT_MQTT:-false}"
+MQTT_PREFLIGHT_TOPIC="${MQTT_PREFLIGHT_TOPIC:-}"
+MQTT_PREFLIGHT_CMD="${MQTT_PREFLIGHT_CMD:-}"
+MQTT_PREFLIGHT_TIMEOUT="${MQTT_PREFLIGHT_TIMEOUT:-5}"
+REPO_NOTIFY_MQTT_TOPIC="${REPO_NOTIFY_MQTT_TOPIC:-}"
+REPO_NOTIFY_MQTT_SEVERITIES="${REPO_NOTIFY_MQTT_SEVERITIES:-err}"
 MQTT_HOST="${MQTT_HOST:-}"
 MQTT_PORT="${MQTT_PORT:-}"
 MQTT_USERNAME="${MQTT_USERNAME:-}"
@@ -827,6 +839,77 @@ restic-fleet::mqtt::build_backup_discovery() {
     export HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD
 }
 
+# Read-only doctor inspector for a single env file (never sources or connects).
+# Arguments:
+#   $1  Path to an .env.* config file to inspect.
+# Returns:
+#   0 when inactive or required binaries exist; 1 when an enabled feature lacks its binary.
+restic-fleet::mqtt::inspect() {
+    local _file="${1:-}"
+    [[ -n "${_file}" && -r "${_file}" ]] || return 0
+
+    local _enabled=0 _preflight=0 _notify_mqtt=0 _line="" _key="" _val=""
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _line="${_line%$'\r'}"
+        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        case "${_line}" in
+            "" | "#"*) continue ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+        esac
+        case "${_line}" in
+            REPO_MQTT_ENABLED=* | REPO_PREFLIGHT_MQTT=* | REPO_NOTIFY_BACKENDS=*) ;;
+            *) continue ;;
+        esac
+        _key="${_line%%=*}"
+        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="${_val%%[[:space:]]#*}"
+        _val="$(restic-fleet::common::trim_ws "${_val}")"
+        if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
+            _val="${_val:1:${#_val}-2}"
+        elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
+            _val="${_val:1:${#_val}-2}"
+        fi
+        case "${_key}" in
+            REPO_MQTT_ENABLED) [[ "${_val}" == "true" ]] && _enabled=1 || _enabled=0 ;;
+            REPO_PREFLIGHT_MQTT) [[ "${_val}" == "true" ]] && _preflight=1 || _preflight=0 ;;
+            REPO_NOTIFY_BACKENDS)
+                _notify_mqtt=0
+                case " ${_val} " in
+                    *[[:space:]]mqtt[[:space:]]*) _notify_mqtt=1 ;;
+                esac
+                ;;
+        esac
+    done <"${_file}"
+
+    if [[ "${_enabled}" -ne 1 && "${_preflight}" -ne 1 && "${_notify_mqtt}" -ne 1 ]]; then
+        return 0
+    fi
+    local _rc=0
+    if [[ "${_enabled}" -eq 1 || "${_notify_mqtt}" -eq 1 ]]; then
+        if ! command -v mosquitto_pub >/dev/null 2>&1; then
+            restic-fleet::common::err "MQTT is enabled, but mosquitto_pub was not found in PATH."
+            _rc=1
+        fi
+    fi
+    if [[ "${_notify_mqtt}" -eq 1 ]]; then
+        if ! command -v jq >/dev/null 2>&1; then
+            restic-fleet::common::err "jq executable not found in PATH."
+            _rc=1
+        fi
+    fi
+    if [[ "${_preflight}" -eq 1 ]]; then
+        if ! command -v mosquitto_sub >/dev/null 2>&1; then
+            restic-fleet::common::err "Pre-flight MQTT check requires mosquitto_sub, but it was not found in PATH."
+            _rc=1
+        fi
+    fi
+    if [[ "${_rc}" -eq 0 ]]; then
+        printf 'OK: mqtt: %s (enabled=%d, preflight=%d, alert=%d)\n' \
+            "${_file##*/}" "${_enabled}" "${_preflight}" "${_notify_mqtt}"
+    fi
+    return "${_rc}"
+}
+
 # Return 0 when MQTT pre-flight gating is enabled.
 _mqtt::preflight_enabled() {
     [[ "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]
@@ -938,3 +1021,294 @@ _mqtt::escape_jinja_single_quoted() {
     _val="${_val//"${_ob}${_h}"/"${_ob}${_bs}x23"}"
     printf '%s' "${_val}"
 }
+
+# Verify MQTT client binaries on phase::prereq (runs on normal and --dry-run).
+_mqtt::prereq() {
+    local -a _checked=()
+    if _mqtt::pub_enabled; then
+        restic-fleet::common::require_cmd mosquitto_pub || return 1
+        _checked+=("mosquitto_pub")
+        if [[ " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
+            restic-fleet::common::require_cmd jq || return 1
+            _checked+=("jq")
+        fi
+    fi
+    if _mqtt::preflight_enabled; then
+        restic-fleet::common::require_cmd mosquitto_sub || return 1
+        _checked+=("mosquitto_sub")
+    fi
+    if [[ "${#_checked[@]}" -gt 0 ]]; then
+        local _list=""
+        local _item=""
+        for _item in "${_checked[@]}"; do
+            _list="${_list:+${_list}, }${_item}"
+        done
+        restic-fleet::common::log_verbose --scope "phase::prereq" "mqtt: ok (${_list})"
+    fi
+}
+
+# Initialize MQTT connection args and build discovery payloads on phase::setup.
+# Arguments:
+#   $1  Active subcommand: backup, check, copy, prune, or stats.
+_mqtt::setup() {
+    local _subcmd="${1:-}"
+    if [[ "${REPO_MQTT_ENABLED:-false}" != "true" ]]; then
+        return 0
+    fi
+    restic-fleet::mqtt::init || return $?
+    if [[ "${REPO_MQTT_ENABLED:-false}" != "true" ]]; then
+        return 0
+    fi
+    case "${_subcmd}" in
+        backup)
+            restic-fleet::mqtt::build_backup_discovery || return $?
+            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            ;;
+        check | prune)
+            restic-fleet::mqtt::build_repo_discovery || return $?
+            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            ;;
+        stats)
+            restic-fleet::mqtt::build_repo_discovery || return $?
+            if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+                restic-fleet::mqtt::build_backup_discovery || return $?
+            fi
+            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            ;;
+        copy | "") ;;
+    esac
+}
+
+# Run the opt-in retained MQTT topic pre-flight gate on gate::online.
+_mqtt::preflight() {
+    if [[ "${REPO_PREFLIGHT_MQTT:-false}" != "true" ]]; then
+        return 0
+    fi
+
+    restic-fleet::mqtt::resolve_args || return 1
+
+    local _t0="${SECONDS}"
+    restic-fleet::common::log_verbose --scope "gate::online" "mqtt: checking pre-flight topic..."
+    local _topic="${MQTT_PREFLIGHT_TOPIC:-}"
+    local _check_cmd="${MQTT_PREFLIGHT_CMD:-}"
+
+    if [[ -z "${_topic}" && -z "${_check_cmd}" ]]; then
+        restic-fleet::common::err \
+            "REPO_PREFLIGHT_MQTT=true requires MQTT_PREFLIGHT_TOPIC and MQTT_PREFLIGHT_CMD."
+        return 1
+    fi
+    if [[ -z "${_topic}" ]]; then
+        restic-fleet::common::err "REPO_PREFLIGHT_MQTT=true requires MQTT_PREFLIGHT_TOPIC."
+        return 1
+    fi
+    if [[ -z "${_check_cmd}" ]]; then
+        restic-fleet::common::err "REPO_PREFLIGHT_MQTT=true requires MQTT_PREFLIGHT_CMD."
+        return 1
+    fi
+
+    local _timeout="${MQTT_PREFLIGHT_TIMEOUT:-5}"
+    if [[ ! "${_timeout}" =~ ^[0-9]+$ ]]; then
+        restic-fleet::common::err "MQTT_PREFLIGHT_TIMEOUT must be a positive integer: ${_timeout}"
+        return 1
+    fi
+    _timeout=$((10#${_timeout}))
+    if ((_timeout <= 0)); then
+        restic-fleet::common::err "MQTT_PREFLIGHT_TIMEOUT must be a positive integer: ${_timeout}"
+        return 1
+    fi
+
+    if ! command -v mosquitto_sub >/dev/null 2>&1; then
+        restic-fleet::common::err "Pre-flight MQTT check requires mosquitto_sub, but it was not found in PATH."
+        return 1
+    fi
+
+    local _sub_rc=0
+    restic-fleet::mqtt::run_client --capture-stdout mosquitto_sub \
+        ${MQTT_ARGS[@]+"${MQTT_ARGS[@]}"} \
+        -N -t "${_topic}" -C 1 -W "${_timeout}" || _sub_rc=$?
+    local _payload="${MQTT_STDOUT}"
+    MQTT_STDOUT=""
+    if [[ "${_sub_rc}" -ne 0 ]]; then
+        restic-fleet::common::err "Pre-flight MQTT subscribe failed for topic '${_topic}' (exit ${_sub_rc})."
+        return "${_sub_rc}"
+    fi
+    if [[ -z "${_payload}" ]]; then
+        restic-fleet::common::err "Pre-flight MQTT subscribe returned empty payload for topic '${_topic}'."
+        return 1
+    fi
+
+    local _cmd_rc=0
+    restic-fleet::common::run_with_scrubbed_env "${BASH:-bash}" -c "${_check_cmd}" \
+        >/dev/null <<<"${_payload}" || _cmd_rc=$?
+    if [[ "${_cmd_rc}" -ne 0 ]]; then
+        restic-fleet::common::err "Pre-flight MQTT check failed for topic '${_topic}' (exit ${_cmd_rc})."
+        return "${_cmd_rc}"
+    fi
+    restic-fleet::common::log_verbose --scope "gate::online" "mqtt: broker reachable ($((SECONDS - _t0))s)"
+}
+
+# Publish a structured lifecycle JSON event to Home Assistant MQTT topics.
+# Sets _RF_EVENT_FAIL_REASON="MQTT publish failed" on publish failure so core
+# preserves user-visible error context without naming MQTT directly.
+_mqtt::on_event() {
+    local _event_json="${1:-}"
+    if [[ "${REPO_MQTT_ENABLED:-false}" != "true" || -z "${_event_json}" ]]; then
+        return 0
+    fi
+
+    local _type="" _scope="" _phase="" _state="" _data=""
+    if ! _type="$(jq -r '.type // empty' <<<"${_event_json}" 2>/dev/null)" || [[ -z "${_type}" ]]; then
+        return 0
+    fi
+
+    local _rc=0
+    case "${_type}" in
+        state)
+            _scope="$(jq -r '.data.scope // empty' <<<"${_event_json}" 2>/dev/null)" || return 0
+            _phase="$(jq -r '.data.phase // empty' <<<"${_event_json}" 2>/dev/null)" || return 0
+            _state="$(jq -r '.data.state // empty' <<<"${_event_json}" 2>/dev/null)" || return 0
+            case "${_state}" in
+                Running | Idle | Partial | Failure | Skipped) ;;
+                *) return 0 ;;
+            esac
+
+            local _state_topic=""
+            case "${_scope}" in
+                backup) _state_topic="${HASS_BACKUP_STATE_TOPIC:-}" ;;
+                repo_check) _state_topic="${HASS_REPO_CHECK_STATE_TOPIC:-}" ;;
+                repo_stats) _state_topic="${HASS_REPO_STATS_STATE_TOPIC:-}" ;;
+                repo_prune) _state_topic="${HASS_REPO_PRUNE_STATE_TOPIC:-}" ;;
+                *) return 0 ;;
+            esac
+            [[ -n "${_state_topic}" ]] || return 0
+
+            if [[ "${_state}" == "Running" || ("${_phase}" == "preflight" && "${_state}" == "Skipped") ]]; then
+                case "${_scope}" in
+                    backup)
+                        if [[ -n "${HASS_BACKUP_CONFIG_TOPIC:-}" && -n "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD:-}" ]]; then
+                            restic-fleet::mqtt::publish -r "${HASS_BACKUP_CONFIG_TOPIC}" \
+                                "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" || _rc=$?
+                        fi
+                        ;;
+                    repo_check | repo_prune)
+                        if [[ -n "${HASS_REPO_CONFIG_TOPIC:-}" && -n "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" ]]; then
+                            restic-fleet::mqtt::publish -r "${HASS_REPO_CONFIG_TOPIC}" \
+                                "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" || _rc=$?
+                        fi
+                        ;;
+                    repo_stats)
+                        if [[ -n "${HASS_REPO_CONFIG_TOPIC:-}" && -n "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD:-}" ]]; then
+                            restic-fleet::mqtt::publish -r "${HASS_REPO_CONFIG_TOPIC}" \
+                                "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" || _rc=$?
+                        fi
+                        if [[ "${_rc}" -eq 0 && "${_state}" == "Running" && -n "${RESTIC_FLEET_CONF_NAME:-}" &&
+                            -n "${HASS_BACKUP_CONFIG_TOPIC:-}" && -n "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD:-}" ]]; then
+                            restic-fleet::mqtt::publish -r "${HASS_BACKUP_CONFIG_TOPIC}" \
+                                "${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" || _rc=$?
+                        fi
+                        ;;
+                esac
+                if [[ "${_rc}" -ne 0 ]]; then
+                    _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                    return "${_rc}"
+                fi
+            fi
+
+            restic-fleet::mqtt::publish -r "${_state_topic}" "{\"state\":\"${_state}\"}" || _rc=$?
+            if [[ "${_rc}" -ne 0 ]]; then
+                _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                return "${_rc}"
+            fi
+            ;;
+        backup_stats)
+            [[ -n "${HASS_BACKUP_STATS_TOPIC:-}" ]] || return 0
+            _data="$(jq -c '.data' <<<"${_event_json}" 2>/dev/null)" || return 1
+            restic-fleet::mqtt::publish -r "${HASS_BACKUP_STATS_TOPIC}" "${_data}" || _rc=$?
+            if [[ "${_rc}" -ne 0 ]]; then
+                _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                return "${_rc}"
+            fi
+            ;;
+        repo_stats)
+            [[ -n "${HASS_REPO_STATS_TOPIC:-}" ]] || return 0
+            _data="$(jq -c '.data' <<<"${_event_json}" 2>/dev/null)" || return 1
+            restic-fleet::mqtt::publish -r "${HASS_REPO_STATS_TOPIC}" "${_data}" || _rc=$?
+            if [[ "${_rc}" -ne 0 ]]; then
+                _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                return "${_rc}"
+            fi
+            ;;
+        check_summary)
+            [[ -n "${HASS_REPO_STATE_TOPIC:-}" ]] || return 0
+            _data="$(jq -c '.data' <<<"${_event_json}" 2>/dev/null)" || return 1
+            restic-fleet::mqtt::publish -r "${HASS_REPO_STATE_TOPIC}" "${_data}" || _rc=$?
+            if [[ "${_rc}" -ne 0 ]]; then
+                _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                return "${_rc}"
+            fi
+            ;;
+        next_run)
+            [[ -n "${HASS_BACKUP_NEXT_START_TOPIC:-}" ]] || return 0
+            _data="$(jq -r '.data.next_run // "null"' <<<"${_event_json}" 2>/dev/null)" || return 1
+            restic-fleet::mqtt::publish -r "${HASS_BACKUP_NEXT_START_TOPIC}" "${_data}" || _rc=$?
+            if [[ "${_rc}" -ne 0 ]]; then
+                _RF_EVENT_FAIL_REASON="MQTT publish failed"
+                return "${_rc}"
+            fi
+            ;;
+    esac
+    return 0
+}
+
+# Publish {"title", "message"} JSON alerts on on::alert when mqtt is listed in
+# REPO_NOTIFY_BACKENDS, REPO_MQTT_ENABLED=true, and REPO_NOTIFY_MQTT_TOPIC is set.
+_mqtt::on_alert() {
+    if [[ $# -lt 2 ]]; then
+        return 0
+    fi
+    local _severity="$1"
+    local _title="$2"
+    local _message="${3:-}"
+
+    case "${_severity}" in
+        info | warn | err) ;;
+        *) return 0 ;;
+    esac
+    if [[ "${REPO_MQTT_ENABLED:-false}" != "true" ||
+        " ${REPO_NOTIFY_BACKENDS:-none} " != *[[:space:]]mqtt[[:space:]]* ||
+        -z "${REPO_NOTIFY_MQTT_TOPIC:-}" ]]; then
+        return 0
+    fi
+
+    local -a _severities=()
+    local IFS=$' \t\n'
+    read -r -d '' -a _severities <<<"${REPO_NOTIFY_MQTT_SEVERITIES:-err}" || true
+    local _matched=0 _sev=""
+    for _sev in ${_severities[@]+"${_severities[@]}"}; do
+        if [[ "${_sev}" == "${_severity}" ]]; then
+            _matched=1
+            break
+        fi
+    done
+    ((_matched)) || return 0
+
+    if ! command -v jq >/dev/null 2>&1; then
+        restic-fleet::common::err "jq executable not found in PATH."
+        return 1
+    fi
+    local _payload=""
+    _payload="$(jq -nc --arg title "${_title}" --arg message "${_message}" \
+        '{title: $title, message: $message}')" || return $?
+    local _rc=0
+    restic-fleet::mqtt::publish "${REPO_NOTIFY_MQTT_TOPIC}" "${_payload}" || _rc=$?
+    if [[ "${_rc}" -ne 0 ]]; then
+        restic-fleet::common::warn "MQTT notification publish failed (exit ${_rc})."
+        return "${_rc}"
+    fi
+}
+
+restic-fleet::hook::register phase::prereq _mqtt::prereq
+restic-fleet::hook::register phase::setup _mqtt::setup
+restic-fleet::hook::register gate::online _mqtt::preflight
+restic-fleet::hook::register on::event _mqtt::on_event
+restic-fleet::hook::register on::alert _mqtt::on_alert

@@ -4,7 +4,10 @@ setup() {
     load 'helpers/bats_common'
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
+    FLEET_BIN="${REPO_ROOT}/src/bin/restic-fleet"
     HOOKS_LIB="${REPO_ROOT}/src/lib/extensions/hooks.sh"
+    MQTT_LIB="${REPO_ROOT}/src/lib/extensions/mqtt.sh"
+    NM_ONLINE_LIB="${REPO_ROOT}/src/lib/extensions/nm-online.sh"
 }
 
 _make_hook_mocks() {
@@ -36,9 +39,10 @@ fi
 EOF
 }
 
-_run_hook() {
-    local _fn="$1"
-    shift
+_run_lib_fn() {
+    local _lib="$1"
+    local _fn="$2"
+    shift 2
     run --separate-stderr env \
         -u BACKUP_PREFLIGHT_NM_ONLINE -u BACKUP_PREFLIGHT_NM_ONLINE_ARGS \
         -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_MQTT_TOPIC \
@@ -46,10 +50,24 @@ _run_hook() {
         -u BACKUP_PREFLIGHT_CMD -u BACKUP_POST_VERIFY_CMD \
         -u MQTT_ENV_FILE -u MQTT_ENABLED \
         "$@" \
-        "${BASH}" -euo pipefail -c 'source "$1"; "$2"' _ "${HOOKS_LIB}" "${_fn}"
+        "${BASH}" -euo pipefail -c 'source "$1"; "$2"' _ "${_lib}" "${_fn}"
 }
 
-@test "hooks: Verify extensions/hooks.sh auto-sources restic-fleet, is idempotent, and defaults hooks to no-ops" {
+_run_lib_slot() {
+    local _lib="$1"
+    local _slot="$2"
+    shift 2
+    run --separate-stderr env \
+        -u BACKUP_PREFLIGHT_NM_ONLINE -u BACKUP_PREFLIGHT_NM_ONLINE_ARGS \
+        -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_MQTT_TOPIC \
+        -u BACKUP_PREFLIGHT_MQTT_CMD -u BACKUP_PREFLIGHT_MQTT_TIMEOUT \
+        -u BACKUP_PREFLIGHT_CMD -u BACKUP_POST_VERIFY_CMD \
+        -u MQTT_ENV_FILE -u MQTT_ENABLED \
+        "$@" \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::hook::run "$2"' _ "${_lib}" "${_slot}"
+}
+
+@test "hooks: Verify extensions/hooks.sh owns strictly gate::custom and phase::verify and defaults to no-ops" {
     local _empty_bin="${BATS_TEST_TMPDIR}/empty-bin"
     mkdir -p "${_empty_bin}"
 
@@ -57,33 +75,36 @@ _run_hook() {
         PATH="${_empty_bin}" \
         "${BASH}" -euo pipefail -c '
             unset REPO_PREFLIGHT_NM_ONLINE REPO_PREFLIGHT_NM_ONLINE_ARGS \
-                REPO_PREFLIGHT_MQTT \
-                MQTT_PREFLIGHT_TOPIC MQTT_PREFLIGHT_CMD \
-                MQTT_PREFLIGHT_TIMEOUT REPO_PREFLIGHT_CMD REPO_POST_VERIFY_CMD \
-                BACKUP_PREFLIGHT_NM_ONLINE BACKUP_PREFLIGHT_NM_ONLINE_ARGS \
-                BACKUP_PREFLIGHT_MQTT BACKUP_PREFLIGHT_MQTT_TOPIC \
-                BACKUP_PREFLIGHT_MQTT_CMD BACKUP_PREFLIGHT_MQTT_TIMEOUT \
-                BACKUP_PREFLIGHT_CMD BACKUP_POST_VERIFY_CMD
+                REPO_PREFLIGHT_MQTT MQTT_PREFLIGHT_TOPIC MQTT_PREFLIGHT_CMD \
+                MQTT_PREFLIGHT_TIMEOUT REPO_PREFLIGHT_CMD REPO_POST_VERIFY_CMD
             source "$1"
             source "$1"
             declare -F restic-fleet::common::err >/dev/null
-            declare -F _hooks::preflight_nm_online >/dev/null
-            declare -F _hooks::preflight_mqtt >/dev/null
+            declare -F restic-fleet::hooks::inspect >/dev/null
             declare -F _hooks::preflight_cmd >/dev/null
-            declare -F restic-fleet::hooks::run_preflight >/dev/null
-            declare -F restic-fleet::hooks::run_post_verify >/dev/null
-            printf "DEFAULTS=%s|%s|%s\n" \
-                "${REPO_PREFLIGHT_NM_ONLINE}" "${REPO_PREFLIGHT_MQTT}" "${MQTT_PREFLIGHT_TIMEOUT}"
-            restic-fleet::hooks::run_preflight
-            _hooks::preflight_nm_online
-            _hooks::preflight_mqtt
-            _hooks::preflight_cmd
-            restic-fleet::hooks::run_post_verify
+            declare -F _hooks::post_verify >/dev/null
+            ! declare -F _hooks::preflight_nm_online >/dev/null
+            ! declare -F _hooks::preflight_mqtt >/dev/null
+            ! declare -F restic-fleet::hooks::run_preflight >/dev/null
+            ! declare -F restic-fleet::hooks::run_post_verify >/dev/null
+            restic-fleet::hook::has gate::custom
+            restic-fleet::hook::has phase::verify
+            ! restic-fleet::hook::has phase::prereq
+            ! restic-fleet::hook::has phase::setup
+            ! restic-fleet::hook::has gate::host
+            ! restic-fleet::hook::has gate::online
+            ! restic-fleet::hook::has on::event
+            ! restic-fleet::hook::has on::alert
+            [[ -z "${REPO_PREFLIGHT_NM_ONLINE+x}" ]]
+            [[ -z "${REPO_PREFLIGHT_MQTT+x}" ]]
+            printf "DEFAULTS=%s|%s\n" "${REPO_PREFLIGHT_CMD}" "${REPO_POST_VERIFY_CMD}"
+            restic-fleet::hook::run gate::custom
+            restic-fleet::hook::run phase::verify
             printf "ALL_NOOP_OK\n"
         ' _ "${HOOKS_LIB}"
 
     assert_success
-    assert_output $'DEFAULTS=false|false|5\nALL_NOOP_OK'
+    assert_output $'DEFAULTS=|\nALL_NOOP_OK'
     refute_stderr
 }
 
@@ -93,35 +114,35 @@ _run_hook() {
     _make_hook_mocks "${_mock_bin}" "${_log}"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true"
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" "NM_ONLINE:[-q]"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true" REPO_PREFLIGHT_NM_ONLINE_ARGS=""
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" "NM_ONLINE:"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true" REPO_PREFLIGHT_NM_ONLINE_ARGS="-q -t 30"
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" "NM_ONLINE:[-q][-t][30]"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_mock_bin}:${PATH}" REPO_PREFLIGHT_NM_ONLINE="true" MOCK_NM_EXIT="2"
     assert_failure 2
     assert_stderr --partial "ERROR:"
 
     local _empty_bin="${BATS_TEST_TMPDIR}/no-nm-bin"
     mkdir -p "${_empty_bin}"
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_empty_bin}" REPO_PREFLIGHT_NM_ONLINE="true"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -134,7 +155,7 @@ _run_hook() {
 
     # JSON payload inspected via jq -e (command stdout is discarded so agent stdout stays clean)
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/network/primary" \
@@ -149,7 +170,7 @@ _run_hook() {
         "MOSQUITTO_SUB:[-h][mqtt.example.com][-p][8883][-N][-t][status/network/primary][-C][1][-W][5]"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/network/primary" \
@@ -164,7 +185,7 @@ _run_hook() {
 
     # Free-form non-JSON plain-text and multi-line payloads (propagating exact non-zero exit code)
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/mode" \
@@ -175,7 +196,7 @@ _run_hook() {
     refute_stderr
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/mode" \
@@ -186,7 +207,7 @@ _run_hook() {
     assert_stderr --partial "Pre-flight MQTT check failed for topic 'status/wan/mode' (exit 19)."
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/network/primary" \
@@ -196,7 +217,7 @@ _run_hook() {
     assert_stderr --partial "ERROR:"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/network/primary" \
@@ -208,7 +229,7 @@ _run_hook() {
 
     # Triggered via REPO_PREFLIGHT_MQTT=true when topic and cmd are configured
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/state" \
@@ -221,7 +242,7 @@ _run_hook() {
 
     # Fails closed when REPO_PREFLIGHT_MQTT=true lacks topic+cmd
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="" \
@@ -233,7 +254,7 @@ _run_hook() {
 
     # Config errors: missing topic, missing cmd, invalid timeout
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="" \
@@ -243,7 +264,7 @@ _run_hook() {
     assert_equal "$(cat "${_log}")" ""
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/state" \
@@ -252,7 +273,7 @@ _run_hook() {
     assert_stderr --partial "MQTT_PREFLIGHT_CMD"
     assert_equal "$(cat "${_log}")" ""
 
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/state" \
@@ -268,7 +289,7 @@ _run_hook() {
     _make_hook_mocks "${_mock_bin}" "${_log}"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
@@ -283,12 +304,12 @@ _run_hook() {
     _exp+="[-N][-t][status/wan][-C][1][-W][5]"
     assert_equal "$(cat "${_log}")" "${_exp}"
 
-    # Standalone structured auth, client ID, and --insecure flags without mqtt.sh
+    # Structured auth, client ID, and --insecure flags without hooks.sh
     local _xdg_report="${BATS_TEST_TMPDIR}/mqtt-ca.xdg"
     local _xdg_body="${BATS_TEST_TMPDIR}/mqtt-ca.body"
     : >"${_log}"
     : >"${_xdg_report}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
@@ -312,7 +333,7 @@ _run_hook() {
 
     # Ignores removed MQTT_PUB_ARGS (including embedded --cafile flags)
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
@@ -327,7 +348,7 @@ _run_hook() {
         "MOSQUITTO_SUB:[-h][mqtt.example.com][--cafile][/etc/ssl/other.pem][-N][-t][status/wan][-C][1][-W][5]"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         -u MQTT_HOST -u MQTT_PORT -u MQTT_CAFILE \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
@@ -342,7 +363,7 @@ _run_hook() {
 
     # Propagates REPO_MQTT_ENV_FILE load errors without running mosquitto_sub
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         REPO_MQTT_ENV_FILE="${BATS_TEST_TMPDIR}/missing-preflight.env" \
@@ -355,7 +376,7 @@ _run_hook() {
     local _jq_only_bin="${BATS_TEST_TMPDIR}/jq-only-bin"
     mkdir -p "${_jq_only_bin}"
     ln -s "$(command -v jq)" "${_jq_only_bin}/jq"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_jq_only_bin}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
@@ -366,7 +387,7 @@ _run_hook() {
     # Free-form command works with only mosquitto_sub on PATH (no jq binary required)
     local _sub_only_bin="${BATS_TEST_TMPDIR}/sub-only-bin"
     _make_hook_mocks "${_sub_only_bin}" "${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         -u MQTT_PASSWORD \
         PATH="${_sub_only_bin}" \
         REPO_PREFLIGHT_MQTT="true" \
@@ -384,61 +405,75 @@ _run_hook() {
         MQTT_PREFLIGHT_TOPIC="status/wan" \
         MQTT_PREFLIGHT_CMD="jq -e '.ok == true'" \
         MOCK_MQTT_PAYLOAD='{"ok":true}' \
-        "${BASH}" -euo pipefail -c 'source "$1"; "$2"' _ "${HOOKS_LIB}" _hooks::preflight_mqtt
+        "${BASH}" -euo pipefail -c 'source "$1"; "$2"' _ "${MQTT_LIB}" _mqtt::preflight
     assert_failure 127
     assert_stderr --partial "ERROR:"
 }
 
-@test "hooks: Verify custom pre-flight commands and run_preflight execution ordering and short-circuiting" {
+@test "hooks: Verify pre-flight gate order is nm-online -> mqtt -> hooks even when REPO_EXTENSIONS is reversed" {
     local _mock_bin="${BATS_TEST_TMPDIR}/orch-bin"
     local _log="${BATS_TEST_TMPDIR}/orch.log"
     _make_hook_mocks "${_mock_bin}" "${_log}"
 
     : >"${_log}"
-    _run_hook restic-fleet::hooks::run_preflight \
+    run --separate-stderr env \
+        -u BACKUP_PREFLIGHT_NM_ONLINE -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_CMD \
         PATH="${_mock_bin}:${PATH}" \
         RESTIC_FLEET_ENV_NAME="primary-infra" \
+        REPO_EXTENSIONS="hooks mqtt nm-online" \
         REPO_PREFLIGHT_NM_ONLINE="true" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
         MQTT_PREFLIGHT_CMD="jq -e '.ok == true'" \
         MOCK_MQTT_PAYLOAD='{"ok":true}' \
-        REPO_PREFLIGHT_CMD="printf 'CUSTOM_CMD:%s\n' \"\${RESTIC_FLEET_ENV_NAME}\" >>\"${_log}\""
+        REPO_PREFLIGHT_CMD="printf 'CUSTOM_CMD:%s\n' \"\${RESTIC_FLEET_ENV_NAME}\" >>\"${_log}\"" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            _common::load_optional_libs "$2"
+            _common::run_preflight "Restic Backup: srv/primary-infra@myhost"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
     assert_equal "$(cat "${_log}")" \
         $'NM_ONLINE:[-q]\nMOSQUITTO_SUB:[-N][-t][status/wan][-C][1][-W][5]\nCUSTOM_CMD:primary-infra'
 
     : >"${_log}"
-    _run_hook restic-fleet::hooks::run_preflight \
+    run --separate-stderr env \
+        -u BACKUP_PREFLIGHT_NM_ONLINE -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_CMD \
         PATH="${_mock_bin}:${PATH}" \
+        REPO_EXTENSIONS="hooks mqtt nm-online" \
         REPO_PREFLIGHT_NM_ONLINE="true" \
         MOCK_NM_EXIT="1" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan" \
         MQTT_PREFLIGHT_CMD="jq -e '.ok == true'" \
         MOCK_MQTT_PAYLOAD='{"ok":true}' \
-        REPO_PREFLIGHT_CMD="printf 'CUSTOM_CMD\n' >>\"${_log}\""
+        REPO_PREFLIGHT_CMD="printf 'CUSTOM_CMD\n' >>\"${_log}\"" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            _common::load_optional_libs "$2"
+            _common::run_preflight "Restic Backup: srv/primary-infra@myhost"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "ERROR:"
     run cat "${_log}"
     refute_output --partial "MOSQUITTO_SUB"
     refute_output --partial "CUSTOM_CMD"
 
-    _run_hook _hooks::preflight_cmd REPO_PREFLIGHT_CMD="exit 42"
+    _run_lib_fn "${HOOKS_LIB}" _hooks::preflight_cmd REPO_PREFLIGHT_CMD="exit 42"
     assert_failure 42
     assert_stderr --partial "ERROR:"
 }
 
 @test "hooks: Verify post-upload verification hook handles empty, passing, and failing commands" {
-    _run_hook restic-fleet::hooks::run_post_verify REPO_POST_VERIFY_CMD=""
+    _run_lib_slot "${HOOKS_LIB}" phase::verify REPO_POST_VERIFY_CMD=""
     assert_success
     refute_stderr
 
     local _verify_marker="${BATS_TEST_TMPDIR}/post-verify.out"
     local _verify_cmd="printf '%s|%s\n' \"\${RESTIC_FLEET_ENV_NAME}\""
     _verify_cmd+=" \"\${RESTIC_REPOSITORY}\" >\"${_verify_marker}\""
-    _run_hook restic-fleet::hooks::run_post_verify \
+    _run_lib_slot "${HOOKS_LIB}" phase::verify \
         RESTIC_REPOSITORY="s3:https://example.com/bucket" \
         RESTIC_FLEET_ENV_NAME="cloud-infra" \
         REPO_POST_VERIFY_CMD="${_verify_cmd}"
@@ -446,12 +481,12 @@ _run_hook() {
     refute_stderr
     assert_equal "$(cat "${_verify_marker}")" "cloud-infra|s3:https://example.com/bucket"
 
-    _run_hook restic-fleet::hooks::run_post_verify REPO_POST_VERIFY_CMD="exit 7"
+    _run_lib_slot "${HOOKS_LIB}" phase::verify REPO_POST_VERIFY_CMD="exit 7"
     assert_failure 7
     assert_stderr --partial "ERROR:"
 }
 
-@test "hooks: Verify preflight_cmd and run_post_verify reject positional arguments" {
+@test "hooks: Verify preflight_cmd and post_verify reject positional arguments" {
     local _marker="${BATS_TEST_TMPDIR}/unexpected-hook.ran"
 
     local _arg
@@ -464,7 +499,7 @@ _run_hook() {
         [[ ! -e "${_marker}" ]]
 
         run --separate-stderr env -u BACKUP_POST_VERIFY_CMD REPO_POST_VERIFY_CMD="printf 'ENV\n' >\"${_marker}\"" \
-            "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::hooks::run_post_verify "$2"' \
+            "${BASH}" -euo pipefail -c 'source "$1"; _hooks::post_verify "$2"' \
             _ "${HOOKS_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -478,7 +513,7 @@ _run_hook() {
     _make_hook_mocks "${_mock_bin}" "${_log}"
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="" \
@@ -490,7 +525,7 @@ _run_hook() {
     assert_equal "$(cat "${_log}")" ""
 
     : >"${_log}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/wan/state" \
@@ -512,7 +547,7 @@ _run_hook() {
             source "$1"
             _common::load_optional_libs "$2"
             _common::run_preflight "Restic Backup: srv/cloud@myhost"
-        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "MQTT_PREFLIGHT_TOPIC"
     assert_stderr --partial "MQTT_PREFLIGHT_CMD"
@@ -534,7 +569,7 @@ EOF
     done
 
     : >"${_log}"
-    _run_hook restic-fleet::hooks::run_preflight \
+    _run_lib_slot "${MQTT_LIB}" gate::online \
         -u REPO_PREFLIGHT_MQTT \
         PATH="${_mock_bin}:${PATH}" \
         MQTT_PREFLIGHT_TOPIC="status/wan/state" \
@@ -554,8 +589,9 @@ EOF
             _common::check_prereqs
             _common::load_optional_libs "$2"
             [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]
+            [[ -z "${_RESTIC_FLEET_NM_ONLINE_LOADED:-}" ]]
             [[ -z "${_RESTIC_FLEET_MQTT_LOADED:-}" ]]
-        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_success
     refute_stderr
 }
@@ -577,7 +613,7 @@ MQTT_PREFLIGHT_CMD="jq -e '.wire_connected == true'"
 MQTT_PREFLIGHT_TIMEOUT="9"
 EOF
 
-    # Standalone hooks.sh (without mqtt.sh) loads REPO_MQTT_ENV_FILE before reading topic/cmd/timeout
+    # Standalone mqtt.sh (without hooks.sh) loads REPO_MQTT_ENV_FILE before reading topic/cmd/timeout
     local _xdg_report="${BATS_TEST_TMPDIR}/shared-env.xdg"
     local _xdg_body="${BATS_TEST_TMPDIR}/shared-env.body"
     : >"${_log}"
@@ -596,9 +632,9 @@ EOF
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            [[ -z "${_RESTIC_FLEET_MQTT_LOADED:-}" ]]
-            _hooks::preflight_mqtt
-        ' _ "${HOOKS_LIB}"
+            [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]
+            _mqtt::preflight
+        ' _ "${MQTT_LIB}"
     assert_success
     refute_stderr
     local _exp="MOSQUITTO_SUB:[-h][mqtt.example.com][-p][8883][-u][alice]"
@@ -623,8 +659,9 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _common::load_optional_libs "$2"
+            [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]
             _common::run_preflight "Restic Backup: srv/cloud@myhost"
-        ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_failure
     assert_stderr --partial "Pre-flight MQTT check failed for topic 'status/wan/state'"
     assert_equal "$(cat "${_log}")" "${_exp}"
@@ -661,10 +698,10 @@ EOF
         MOCK_XDG_BODY_FILE="${_xdg_body}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            [[ -z "${_RESTIC_FLEET_MQTT_LOADED:-}" ]]
-            _hooks::preflight_mqtt
+            [[ -z "${_RESTIC_FLEET_HOOKS_LOADED:-}" ]]
+            _mqtt::preflight
             printf "CALLER_XDG=%s\n" "${XDG_CONFIG_HOME}"
-        ' _ "${HOOKS_LIB}"
+        ' _ "${MQTT_LIB}"
     assert_success
     assert_output "CALLER_XDG=${_caller_xdg}"
     assert_stderr --partial "Warning:"
@@ -679,7 +716,7 @@ EOF
     # Empty MQTT_PASSWORD leaves caller XDG_CONFIG_HOME intact for mosquitto_sub
     : >"${_log}"
     : >"${_xdg_report}"
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         -u REPO_MQTT_ENV_FILE -u MQTT_USERNAME -u MQTT_PORT -u MQTT_CAFILE -u MQTT_CLIENT_ID -u MQTT_INSECURE \
         PATH="${_mock_bin}:${PATH}" \
         XDG_CONFIG_HOME="${_caller_xdg}" \
@@ -698,7 +735,7 @@ EOF
     : >"${_log}"
     local _bad_pw
     for _bad_pw in $'gate-secret-token\n-h evil.example.com' $'gate-secret-token\r-h evil.example.com'; do
-        _run_hook _hooks::preflight_mqtt \
+        _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
             -u REPO_MQTT_ENV_FILE \
             PATH="${_mock_bin}:${PATH}" \
             REPO_PREFLIGHT_MQTT="true" \
@@ -746,8 +783,8 @@ EOF
         "${BASH}" -euo pipefail -c '
             umask 0000
             source "$1"
-            _hooks::preflight_mqtt
-        ' _ "${HOOKS_LIB}"
+            _mqtt::preflight
+        ' _ "${MQTT_LIB}"
     assert_success
     assert_stderr --partial "Warning:"
 
@@ -778,8 +815,8 @@ EOF
         "${BASH}" -euo pipefail -c '
             umask 0000
             source "$1"
-            _hooks::preflight_mqtt
-        ' _ "${HOOKS_LIB}"
+            _mqtt::preflight
+        ' _ "${MQTT_LIB}"
     assert_failure 5
     assert_stderr --partial "ERROR:"
 
@@ -816,7 +853,7 @@ EOF
     _probe_cmd+="\"\${RESTIC_FROM_PASSWORD_FILE+set}\" \"\${RESTIC_FROM_PASSWORD_COMMAND+set}\" "
     _probe_cmd+="\"\${RESTIC_FROM_KEY_HINT+set}\" >>\"${_report}\""
 
-    # 1. Env files sourced via source_env_file and mqtt::load_env keep MQTT_PASSWORD out of hooks
+    # 1. Env files sourced via source_env_file and _mqtt::load_env keep MQTT_PASSWORD out of hooks
     : >"${_report}"
     run --separate-stderr env -u MQTT_PASSWORD -u MQTT_ENABLED -u MQTT_ENV_FILE \
         -u BACKUP_PREFLIGHT_CMD -u BACKUP_POST_VERIFY_CMD \
@@ -828,9 +865,9 @@ EOF
             restic-fleet::common::source_env_file "$3/.env.restic.primary"
             _mqtt::load_env
             _hooks::preflight_cmd
-            restic-fleet::hooks::run_post_verify
+            _hooks::post_verify
             printf "IN_PROC=%s\n" "${MQTT_PASSWORD}"
-        ' _ "${HOOKS_LIB}" "${REPO_ROOT}/src/lib/extensions/mqtt.sh" "${_cfg_dir}"
+        ' _ "${HOOKS_LIB}" "${MQTT_LIB}" "${_cfg_dir}"
     assert_success
     assert_output "IN_PROC=shared-mqtt-secret"
     refute_stderr
@@ -848,8 +885,8 @@ EOF
         REPO_POST_VERIFY_CMD="${_probe_cmd}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::hooks::run_preflight
-            restic-fleet::hooks::run_post_verify
+            restic-fleet::hook::run gate::custom
+            restic-fleet::hook::run phase::verify
             printf "%s|%s|%s|%s|%s\n" \
                 "${MQTT_PASSWORD}" "${RESTIC_FROM_PASSWORD}" "${RESTIC_FROM_PASSWORD_FILE}" \
                 "${RESTIC_FROM_PASSWORD_COMMAND}" "${RESTIC_FROM_KEY_HINT}"
@@ -882,8 +919,8 @@ EOF
         MOCK_MQTT_PAYLOAD="uplink=wired" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            _hooks::preflight_mqtt
-        ' _ "${HOOKS_LIB}"
+            _mqtt::preflight
+        ' _ "${MQTT_LIB}"
     assert_success
     assert_output ""
     assert_stderr --partial "Warning:"
@@ -926,7 +963,7 @@ EOF
             source "$1"
             restic-fleet::common::source_env_file "$2/.env.restic.cloud"
             _hooks::preflight_cmd
-            restic-fleet::hooks::run_post_verify
+            _hooks::post_verify
         ' _ "${HOOKS_LIB}" "${_cfg_dir}"
     assert_success
     refute_stderr
@@ -1012,8 +1049,8 @@ EOF
                     _config::install_temp_cleanup_trap
                 fi
                 source "$2"
-                _hooks::preflight_mqtt
-            ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${HOOKS_LIB}" "${_mode}"
+                _mqtt::preflight
+            ' _ "${FLEET_BIN}" "${MQTT_LIB}" "${_mode}"
 
         if [[ ! -f "${_staged_body}" ]]; then
             kill "${_signaller_pid}" 2>/dev/null || true
@@ -1033,7 +1070,7 @@ EOF
     _make_hook_mocks "${_mock_bin}" "${_log}"
     : >"${_log}"
 
-    _run_hook _hooks::preflight_mqtt \
+    _run_lib_fn "${MQTT_LIB}" _mqtt::preflight \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_MQTT="true" \
         MQTT_PREFLIGHT_TOPIC="status/uplink" \
@@ -1055,7 +1092,7 @@ printf 'Connecting...............   30s [online]\n'
 exit 0
 EOF
 
-    _run_hook _hooks::preflight_nm_online \
+    _run_lib_fn "${NM_ONLINE_LIB}" _nm_online::run \
         PATH="${_mock_bin}:${PATH}" \
         REPO_PREFLIGHT_NM_ONLINE="true"
     assert_success
@@ -1063,12 +1100,13 @@ EOF
     assert_stderr --partial "Connecting...............   30s [online]"
 }
 
-@test "hooks: Verify verbose mode emits [hooks] scope and ok durations without leaking MQTT payload" {
+@test "hooks: Verify verbose mode emits slot scopes and ok durations without leaking MQTT payload" {
     local _mock_bin="${BATS_TEST_TMPDIR}/verbose-hooks-bin"
     local _log="${BATS_TEST_TMPDIR}/verbose-hooks.log"
     _make_hook_mocks "${_mock_bin}" "${_log}"
 
-    _run_hook restic-fleet::hooks::run_preflight \
+    run --separate-stderr env \
+        -u BACKUP_PREFLIGHT_NM_ONLINE -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_CMD \
         PATH="${_mock_bin}:${PATH}" \
         RESTIC_FLEET_VERBOSE="1" \
         REPO_PREFLIGHT_NM_ONLINE="true" \
@@ -1076,20 +1114,25 @@ EOF
         MQTT_PREFLIGHT_TOPIC="status/uplink" \
         MQTT_PREFLIGHT_CMD="cat >/dev/null" \
         MOCK_MQTT_PAYLOAD="secret-payload-value" \
-        REPO_PREFLIGHT_CMD="true"
+        REPO_PREFLIGHT_CMD="true" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            _common::load_optional_libs "$2"
+            _common::run_preflight "Restic Backup: srv/primary@myhost"
+        ' _ "${FLEET_BIN}" "${REPO_ROOT}/src/lib/extensions"
     assert_success
-    assert_stderr --partial "[hooks] Checking network connectivity (nm-online -q)..."
-    assert_stderr --partial "[hooks] nm-online ok ("
-    assert_stderr --partial "[hooks] Checking MQTT pre-flight topic..."
-    assert_stderr --partial "[hooks] MQTT pre-flight ok ("
-    assert_stderr --partial "[hooks] Running custom pre-flight command..."
-    assert_stderr --partial "[hooks] custom pre-flight command ok ("
+    assert_stderr --partial "[gate::host] nm-online: checking (-q)..."
+    assert_stderr --partial "[gate::host] nm-online: online ("
+    assert_stderr --partial "[gate::online] mqtt: checking pre-flight topic..."
+    assert_stderr --partial "[gate::online] mqtt: broker reachable ("
+    assert_stderr --partial "[gate::custom] hooks: running pre-flight command..."
+    assert_stderr --partial "[gate::custom] hooks: exit 0 ("
     refute_stderr --partial "secret-payload-value"
 
-    _run_hook restic-fleet::hooks::run_post_verify \
+    _run_lib_slot "${HOOKS_LIB}" phase::verify \
         RESTIC_FLEET_VERBOSE="1" \
         REPO_POST_VERIFY_CMD="true"
     assert_success
-    assert_stderr --partial "[hooks] Running post-upload verification command..."
-    assert_stderr --partial "[hooks] post-upload verification command ok ("
+    assert_stderr --partial "[phase::verify] hooks: running post-verify command..."
+    assert_stderr --partial "[phase::verify] hooks: post-verify exit 0 ("
 }
