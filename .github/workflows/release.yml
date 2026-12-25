@@ -139,7 +139,7 @@ jobs:
             | gzip -n -9 >"${dist_dir}/${tarball}"
 
           (
-            cd "${dist_dir}"
+            cd "${dist_dir}" || exit 1
             sha256sum "${tarball}" >SHA256SUMS
             sha256sum -c SHA256SUMS
           )
@@ -149,42 +149,56 @@ jobs:
           core_stage="${smoke_dir}/core-stage"
           stage_dir="${smoke_dir}/stage"
 
+          check_doctor() {
+            local fleet_bin="$1"
+            local expected_ok="$2"
+            local doctor_out=""
+            local doctor_rc=0
+            local error_lines=""
+            local err_line=""
+
+            doctor_out="$("${fleet_bin}" doctor 2>&1)" || doctor_rc=$?
+            if ! grep -Fq -- "${expected_ok}" <<<"${doctor_out}"; then
+              printf '%s\n' "${doctor_out}" >&2
+              exit 1
+            fi
+            if [[ "${doctor_rc}" -ne 0 ]]; then
+              if command -v restic >/dev/null 2>&1; then
+                printf '%s\n' "${doctor_out}" >&2
+                exit "${doctor_rc}"
+              fi
+              error_lines="$(grep '^ERROR:' <<<"${doctor_out}" || true)"
+              if [[ -z "${error_lines}" ]]; then
+                printf '%s\n' "${doctor_out}" >&2
+                exit "${doctor_rc}"
+              fi
+              while IFS= read -r err_line; do
+                if [[ "${err_line}" != "ERROR: Missing required tool: restic" ]]; then
+                  printf '%s\n' "${doctor_out}" >&2
+                  exit "${doctor_rc}"
+                fi
+              done <<<"${error_lines}"
+            fi
+          }
+
           # Verify standalone core-only install (no lib/restic-fleet directory)
           make -C "${extract_dir}" install-core DESTDIR="${core_stage}" PREFIX="/usr/local"
           test -x "${core_stage}/usr/local/bin/restic-fleet"
           test ! -e "${core_stage}/usr/local/lib/restic-fleet"
           "${core_stage}/usr/local/bin/restic-fleet" --help >/dev/null
-          doctor_out=""
-          doctor_rc=0
-          doctor_out="$("${core_stage}/usr/local/bin/restic-fleet" doctor 2>&1)" || doctor_rc=$?
-          printf '%s\n' "${doctor_out}" | grep -Fq 'OK: core runtime (self-contained)'
-          if [[ "${doctor_rc}" -ne 0 ]]; then
-            if command -v restic >/dev/null 2>&1; then
-              printf '%s\n' "${doctor_out}" >&2
-              exit "${doctor_rc}"
-            fi
-            error_lines="$(printf '%s\n' "${doctor_out}" | grep '^ERROR:' || true)"
-            if [[ -z "${error_lines}" ]]; then
-              printf '%s\n' "${doctor_out}" >&2
-              exit "${doctor_rc}"
-            fi
-            while IFS= read -r err_line; do
-              if [[ "${err_line}" != "ERROR: Missing required tool: restic" ]]; then
-                printf '%s\n' "${doctor_out}" >&2
-                exit "${doctor_rc}"
-              fi
-            done <<<"${error_lines}"
-          fi
+          check_doctor "${core_stage}/usr/local/bin/restic-fleet" "OK: core runtime (self-contained)"
 
           # Verify selective extension install (hooks + mqtt only, no commands/)
           ext_stage="${smoke_dir}/ext-stage"
           make -C "${extract_dir}" install-core install-extensions \
             EXTENSIONS="hooks mqtt" DESTDIR="${ext_stage}" PREFIX="/usr/local"
           test -x "${ext_stage}/usr/local/bin/restic-fleet"
-          test -r "${ext_stage}/usr/local/lib/restic-fleet/extensions/hooks.sh"
-          test -r "${ext_stage}/usr/local/lib/restic-fleet/extensions/mqtt.sh"
-          test ! -e "${ext_stage}/usr/local/lib/restic-fleet/extensions/notify.sh"
-          test ! -e "${ext_stage}/usr/local/lib/restic-fleet/extensions/scheduler.sh"
+          for ext_name in hooks.sh mqtt.sh; do
+            test -r "${ext_stage}/usr/local/lib/restic-fleet/extensions/${ext_name}"
+          done
+          for ext_name in nm-online.sh notify.sh scheduler.sh; do
+            test ! -e "${ext_stage}/usr/local/lib/restic-fleet/extensions/${ext_name}"
+          done
           test ! -e "${ext_stage}/usr/local/lib/restic-fleet/commands"
 
           # Verify selective command install (units only, no extensions/)
@@ -229,30 +243,7 @@ jobs:
               "${actual_version}" "${RELEASE_TAG}" >&2
             exit 1
           fi
-          doctor_out=""
-          doctor_rc=0
-          doctor_out="$("${stage_dir}/usr/local/bin/restic-fleet" doctor 2>&1)" || doctor_rc=$?
-          if [[ "${doctor_rc}" -ne 0 ]]; then
-            if command -v restic >/dev/null 2>&1; then
-              printf '%s\n' "${doctor_out}" >&2
-              exit "${doctor_rc}"
-            fi
-            error_lines="$(grep '^ERROR:' <<<"${doctor_out}" || true)"
-            if [[ -z "${error_lines}" ]]; then
-              printf '%s\n' "${doctor_out}" >&2
-              exit "${doctor_rc}"
-            fi
-            while IFS= read -r err_line; do
-              if [[ "${err_line}" != "ERROR: Missing required tool: restic" ]]; then
-                printf '%s\n' "${doctor_out}" >&2
-                exit "${doctor_rc}"
-              fi
-            done <<<"${error_lines}"
-          fi
-          if ! grep -Fq "OK: restic-fleet ${RELEASE_TAG} (" <<<"${doctor_out}"; then
-            printf '%s\n' "${doctor_out}" >&2
-            exit 1
-          fi
+          check_doctor "${stage_dir}/usr/local/bin/restic-fleet" "OK: restic-fleet ${RELEASE_TAG} ("
           "${stage_dir}/usr/local/bin/restic-fleet" units --help >/dev/null
           "${extract_dir}/build/check-pii.sh" "${extract_dir}"
 

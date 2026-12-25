@@ -512,13 +512,13 @@ EOF
     for _flag in --version -V; do
         run --separate-stderr "${FLEET_BIN}" "${_flag}"
         assert_success
-        assert_output "restic-fleet v0.0.1"
+        assert_output "restic-fleet dev"
         refute_stderr
     done
 
     run --separate-stderr "${FLEET_BIN}" --help
     assert_success
-    assert_output --partial "restic-fleet v0.0.1"
+    assert_output --partial "restic-fleet dev"
     assert_output --partial "-q, --quiet"
     assert_output --partial "-v, --verbose"
     assert_output --partial "-V, --version"

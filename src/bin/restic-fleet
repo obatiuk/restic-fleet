@@ -78,7 +78,7 @@ _cli::resolve_exec_dirs() {
 ###############################################################################
 if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     _RESTIC_FLEET_COMMON_LOADED=1
-    readonly RESTIC_FLEET_VERSION="v0.0.1"
+    readonly RESTIC_FLEET_VERSION="dev"
 
     RESTIC_FLEET_PLATFORM="${RESTIC_FLEET_PLATFORM:-}"
     RESTIC_FLEET_LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"

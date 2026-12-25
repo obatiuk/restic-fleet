@@ -540,7 +540,7 @@ EOF
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         "${_prefix}/bin/restic-fleet" doctor
     assert_success
-    assert_output --partial "OK: restic-fleet v0.0.1 (${_prefix}/bin/restic-fleet)"
+    assert_output --partial "OK: restic-fleet dev (${_prefix}/bin/restic-fleet)"
 }
 
 @test "doctor: Verify doctor runs read-only inspect callbacks without executing env files" {
