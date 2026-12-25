@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Summary: MQTT pre-flight gate, telemetry, HA discovery, and alerts
 #
 # Consolidated MQTT env loading, client execution, publishing, and HA discovery.
 #
@@ -120,6 +121,52 @@ def total_size_sensor:
             "if value_json is defined and value_json.total_size is defined else none }}")
     };
 '
+
+# Print concise configuration help for the mqtt extension.
+restic-fleet::mqtt::help() {
+    cat <<'EOF'
+Extension: mqtt
+  Opt-in MQTT uplink gate, telemetry, Home Assistant discovery, and alerts.
+
+Hooks:
+  phase::prereq, phase::setup, gate::online, on::event, on::alert
+
+Requirements:
+  mosquitto_pub, jq (plus mosquitto_sub when REPO_PREFLIGHT_MQTT="true")
+
+Variables - Activation and identity (.env.restic.<env>):
+  REPO_MQTT_ENABLED            Enable telemetry and HA discovery [default: "false"]
+  REPO_MQTT_ENV_FILE           Optional env file sourced once for MQTT_* [default: empty]
+  REPO_HOST_NAME               Override host label in HA discovery [default: short hostname]
+
+Variables - Pre-flight uplink gate (.env.restic.<env> or .env.mqtt):
+  REPO_PREFLIGHT_MQTT          Enable retained-topic uplink gate [default: "false"]
+  MQTT_PREFLIGHT_TOPIC         Retained topic subscribed on gate::online [default: empty]
+  MQTT_PREFLIGHT_CMD           Command checking payload on stdin via bash -c [default: empty]
+  MQTT_PREFLIGHT_TIMEOUT       mosquitto_sub -W timeout seconds [default: 5]
+
+Variables - Alert forwarding (.env.restic.<env>):
+  REPO_NOTIFY_MQTT_TOPIC       Topic receiving alert JSON payloads [default: empty]
+  REPO_NOTIFY_MQTT_SEVERITIES  Severities forwarded ("info", "warn", "err") [default: "err"]
+
+Variables - Broker connection (.env.mqtt or environment):
+  MQTT_HOST                    Broker hostname or IP [default: empty]
+  MQTT_PORT                    Broker port [default: empty]
+  MQTT_USERNAME                Broker username [default: empty]
+  MQTT_PASSWORD                Broker password (0600 temp config, never argv) [default: empty]
+  MQTT_CAFILE                  CA bundle path [default: empty]
+  MQTT_CLIENT_ID               Client identifier passed via -i [default: empty]
+  MQTT_INSECURE                Pass --insecure when "true" [default: "false"]
+  MQTT_ORIGIN_NAME             Override origin.name in HA discovery [default: auto]
+
+Example (.env.restic.<env>):
+  REPO_MQTT_ENABLED="true"
+  REPO_MQTT_ENV_FILE="${HOME}/.config/restic-fleet/.env.mqtt"
+  REPO_NOTIFY_MQTT_TOPIC="alerts/backups"
+
+See docs/configuration.md for full details.
+EOF
+}
 
 # Build MQTT_ARGS from structured MQTT_* connection variables.
 # Takes no arguments. Sources REPO_MQTT_ENV_FILE once first via mqtt::load_env

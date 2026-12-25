@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Summary: Desktop, Synology DSM, and custom command alerts
 #
 # Opt-in multi-backend notification dispatcher for restic-fleet.
 #
@@ -63,6 +64,33 @@ REPO_NOTIFY_BACKENDS="${REPO_NOTIFY_BACKENDS:-none}"
 REPO_NOTIFY_SEND_APP="${REPO_NOTIFY_SEND_APP:-restic backup}"
 REPO_NOTIFY_SEND_ID="${REPO_NOTIFY_SEND_ID:-}"
 REPO_NOTIFY_CMD="${REPO_NOTIFY_CMD:-}"
+
+# Print concise configuration help for the notify extension.
+restic-fleet::notify::help() {
+    cat <<'EOF'
+Extension: notify
+  Opt-in alert dispatcher for desktop, Synology DSM, and custom commands.
+  MQTT alerts are handled by the mqtt extension; "mqtt" is ignored here.
+
+Hooks:
+  on::alert
+
+Requirements:
+  notify-send (desktop), synologset1/synonotify (synology), or custom command (exec)
+
+Variables (.env.restic.<env>):
+  REPO_NOTIFY_BACKENDS  Backends: none, notify-send, synology, exec [default: "none"]
+  REPO_NOTIFY_SEND_APP  App name passed to notify-send -a [default: "restic backup"]
+  REPO_NOTIFY_SEND_ID   Numeric replacement ID for notify-send [default: empty]
+  REPO_NOTIFY_CMD       Whitespace-delimited command prefix for exec [default: empty]
+
+Example:
+  REPO_NOTIFY_BACKENDS="notify-send"
+  REPO_NOTIFY_SEND_APP="restic-fleet"
+
+See docs/configuration.md for full details.
+EOF
+}
 
 # Read-only doctor inspector for a single env file (never sources or executes it).
 # Arguments:

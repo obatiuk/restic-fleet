@@ -26,6 +26,9 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
   (or `/dev/null` under `RESTIC_FLEET_QUIET=1`); `on::alert` isolates failures and returns `0`.
 - Read-only `restic-fleet::<ext>::inspect` callbacks are invoked solely by `restic-fleet doctor` to inspect config
   files without sourcing or executing them; backup agents never invoke `inspect`.
+- Optional `restic-fleet::<ext>::help` callbacks are invoked inside an isolated subshell solely by
+  `restic-fleet help <ext>`. Top-level `restic-fleet help` lists installed extensions by reading optional `# Summary:`
+  header comments without sourcing any extension file.
 - `_stats::cmd` skips `next_start` cleanly when `${EXT_DIR}/scheduler.sh` is absent (warning only when an `on::event`
   handler is registered on `Linux`).
 - `_cli::cmd_units` sources `${CMD_DIR}/units/manage.sh` inside a subshell, reusing in-memory core helpers with no
@@ -56,18 +59,18 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
                                         (commands/)
 ```
 
-| Module                                        | Role & Lazy-Load Trigger                                                                                                                 |
-| :-------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/bin/restic-fleet` (`6230` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry (`restic-fleet::hook::*`)                                                    |
-| `src/lib/extensions/nm-online.sh` (`154`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm_online::inspect`)                                                 |
-| `src/lib/extensions/mqtt.sh` (`1314` lines)   | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::inspect`)   |
-| `src/lib/extensions/hooks.sh` (`166` lines)   | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::inspect`)                               |
-| `src/lib/extensions/notify.sh` (`307` lines)  | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::inspect`; ignores `mqtt`)                                            |
-| `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)                                                |
-| `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                          |
-| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                               |
-| `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                       |
-| `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                             |
+| Module                                        | Role & Lazy-Load Trigger                                                                                                                        |
+| :-------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/bin/restic-fleet` (`6322` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                   |
+| `src/lib/extensions/nm-online.sh` (`179`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm_online::{help,inspect}`)                                                 |
+| `src/lib/extensions/mqtt.sh` (`1361` lines)   | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::{help,inspect}`)   |
+| `src/lib/extensions/hooks.sh` (`192` lines)   | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::{help,inspect}`)                               |
+| `src/lib/extensions/notify.sh` (`335` lines)  | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::{help,inspect}`; ignores `mqtt`)                                            |
+| `src/lib/extensions/scheduler.sh` (`328`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection, `scheduler::help`)                                    |
+| `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                                 |
+| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                                      |
+| `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                              |
+| `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                                    |
 
 ## 2. Configuration Layering & Prefix Namespace Design
 

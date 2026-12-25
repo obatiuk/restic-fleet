@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Summary: Automatic systemd timer next-run discovery
 #
 # Automatic backup timer discovery and next-run queries for restic-fleet.
 #
@@ -51,6 +52,31 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     }
     unset _rf_sched_dir _rf_sched_bin
 fi
+
+# Print concise configuration help for the scheduler extension.
+restic-fleet::scheduler::help() {
+    cat <<'EOF'
+Extension: scheduler
+  Automatic backup timer next-run discovery for "restic-fleet stats".
+  Lazy-loaded when linked to a backup configuration; requires zero configuration.
+
+Hooks:
+  none (invoked directly by restic-fleet stats)
+
+Requirements:
+  systemctl (plus jq on Linux for JSON parsing; falls back to text mode)
+
+Variables:
+  none
+
+Platform behavior:
+  linux     Queries system and user timers with --output=json (text fallback)
+  synology  Queries system and user timers in text list-timers mode
+  darwin    Emits empty output (launchd exposes no next-run CLI)
+
+See docs/configuration.md for full details.
+EOF
+}
 
 # Discover the earliest next scheduled backup run for an instance in ISO-8601 UTC.
 # Selects the discovery strategy from the detected host platform:

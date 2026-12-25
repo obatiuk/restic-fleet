@@ -4,6 +4,8 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- List installed extensions in top-level help from header summaries without sourcing them and display per-extension
+  variable references through help callbacks in isolated subshells
 - Add an 8-slot lifecycle-hook registry with explicit extension ordering, path-traversal rejection, and read-only
   doctor inspection callbacks
 - Split NetworkManager readiness checks into a dedicated opt-in extension and keep custom command hooks isolated from

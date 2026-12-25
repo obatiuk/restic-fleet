@@ -3753,6 +3753,88 @@ _runner::run_internal_stats() {
     fi
 }
 
+# Read an optional "# Summary: ..." header comment without sourcing the file.
+# Stops at the first non-comment, non-blank line or after 25 lines.
+_cli::ext_summary() {
+    local _path="$1"
+    local _line="" _count=0
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _count=$((_count + 1))
+        ((_count <= 25)) || break
+        _line="${_line%$'\r'}"
+        case "${_line}" in
+            "") continue ;;
+            "# Summary:"*)
+                restic-fleet::common::trim_ws "${_line#\# Summary:}"
+                return 0
+                ;;
+            "#"*) continue ;;
+            *) break ;;
+        esac
+    done <"${_path}"
+}
+
+# Print an Extensions: section listing installed extensions and optional summaries.
+# Returns 0 when at least one extension was printed, 1 when none are installed.
+_cli::list_extensions() {
+    [[ -n "${EXT_DIR}" && -d "${EXT_DIR}" ]] || return 1
+
+    local LC_ALL=C
+    local _path="" _name="" _summary="" _max_len=0
+    local -a _names=() _summaries=()
+    for _path in "${EXT_DIR}"/*.sh; do
+        [[ -f "${_path}" && -r "${_path}" ]] || continue
+        _name="${_path##*/}"
+        _name="${_name%.sh}"
+        [[ "${_name}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || continue
+        _summary="$(_cli::ext_summary "${_path}")"
+        _names+=("${_name}")
+        _summaries+=("${_summary}")
+        if ((${#_name} > _max_len)); then
+            _max_len=${#_name}
+        fi
+    done
+
+    [[ "${#_names[@]}" -gt 0 ]] || return 1
+    if ((_max_len < 9)); then
+        _max_len=9
+    fi
+
+    printf '\nExtensions:\n'
+    local _i=0
+    for ((_i = 0; _i < ${#_names[@]}; _i++)); do
+        if [[ -n "${_summaries[_i]}" ]]; then
+            printf '  %-*s  %s\n' "${_max_len}" "${_names[_i]}" "${_summaries[_i]}"
+        else
+            printf '  %s\n' "${_names[_i]}"
+        fi
+    done
+    return 0
+}
+
+# Source an optional extension in a subshell and invoke its ::help callback.
+# Mirrors _cli::cmd_units so hook registrations and globals never leak.
+_cli::cmd_help_ext() {
+    local _name="$1"
+    if [[ ! "${_name}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
+        [[ -z "${EXT_DIR}" || ! -f "${EXT_DIR}/${_name}.sh" || ! -r "${EXT_DIR}/${_name}.sh" ]]; then
+        restic-fleet::common::err "Unknown command: ${_name}"
+        return 1
+    fi
+
+    local _ext_path="${EXT_DIR}/${_name}.sh"
+    local _help_fn="restic-fleet::${_name//-/_}::help"
+    (
+        # shellcheck source=/dev/null
+        source "${_ext_path}" || exit 1
+        if ! declare -F "${_help_fn}" >/dev/null 2>&1; then
+            restic-fleet::common::err "Extension '${_name}' does not provide help (${_help_fn})."
+            exit 1
+        fi
+        "${_help_fn}"
+    )
+}
+
 # Print top-level CLI usage text to stdout.
 _cli::usage_main() {
     printf 'restic-fleet %s\n' "${RESTIC_FLEET_VERSION}"
@@ -3771,15 +3853,28 @@ Commands:
   prune    Run a locked Restic repository prune with optional verification/stats
   stats    Collect buffered raw-data repository statistics and next-run telemetry
   units    Manage cross-platform systemd and launchd scheduler units
+EOF
+    local _has_exts=0
+    if _cli::list_extensions; then
+        _has_exts=1
+    fi
+    cat <<'EOF'
 
 Options:
   -q, --quiet    Suppress informational output, warnings, and human summaries (keep errors and JSON)
   -v, --verbose  Print timestamped progress lines to stderr
   -V, --version  Show version information and exit
   -h, --help     Show this help message and exit
-
-Run 'restic-fleet <command> --help' for command-specific options.
 EOF
+    if [[ "${_has_exts}" -eq 1 ]]; then
+        cat <<'EOF'
+
+Run 'restic-fleet <command> --help' for command options,
+or 'restic-fleet help <extension>' for extension variables.
+EOF
+    else
+        printf "\nRun 'restic-fleet <command> --help' for command-specific options.\n"
+    fi
 }
 
 ###############################################################################
@@ -6203,10 +6298,7 @@ main() {
                 prune) _prune::usage ;;
                 stats) _stats::usage ;;
                 units) _cli::cmd_units --help ;;
-                *)
-                    restic-fleet::common::err "Unknown command: $1"
-                    exit 1
-                    ;;
+                *) _cli::cmd_help_ext "$1" || exit $? ;;
             esac
             exit 0
             ;;

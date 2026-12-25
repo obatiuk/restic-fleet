@@ -466,14 +466,16 @@ slots always run in fixed `gate::host` -> `gate::online` -> `gate::custom` order
 Extension ownership is cleanly partitioned:
 
 - `src/lib/extensions/nm-online.sh` owns `REPO_PREFLIGHT_NM_ONLINE` and `REPO_PREFLIGHT_NM_ONLINE_ARGS`
-  (`phase::prereq`, `gate::host`, and `restic-fleet::nm_online::inspect`).
+  (`phase::prereq`, `gate::host`, and `restic-fleet::nm_online::{help,inspect}`).
 - `src/lib/extensions/mqtt.sh` owns `REPO_MQTT_ENABLED`, `REPO_PREFLIGHT_MQTT`, `MQTT_PREFLIGHT_*`, and
-  `REPO_NOTIFY_MQTT_*` (`phase::prereq`, `phase::setup`, `gate::online`, `on::event`, `on::alert`, and
-  `restic-fleet::mqtt::inspect`).
+  `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, and
+  `restic-fleet::mqtt::{help,inspect}`).
 - `src/lib/extensions/hooks.sh` owns strictly custom shell commands: `REPO_PREFLIGHT_CMD` (`gate::custom`),
-  `REPO_POST_VERIFY_CMD` (`phase::verify`), and `restic-fleet::hooks::inspect`.
+  `REPO_POST_VERIFY_CMD` (`phase::verify`), and `restic-fleet::hooks::{help,inspect}`.
 - `src/lib/extensions/notify.sh` owns `notify-send`, `synology`, and `exec` alerts (`on::alert` and
-  `restic-fleet::notify::inspect`), ignoring `mqtt` silently because `mqtt.sh` handles broker alerts directly.
+  `restic-fleet::notify::{help,inspect}`), ignoring `mqtt` silently because `mqtt.sh` handles broker alerts directly.
+- Run `restic-fleet help` to list installed extensions and `restic-fleet help <extension>` to print each extension's
+  concise variable reference and example snippet directly from its `::help` callback.
 
 All shell hook commands run in a secret-scoped subshell that keeps target `RESTIC_*` and backend credentials exported
 (so mount checks and `rclone` post-upload checks can inspect the target repository) while unsetting `MQTT_PASSWORD`,

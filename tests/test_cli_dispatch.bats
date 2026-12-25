@@ -707,3 +707,150 @@ EOF
     assert_output "CUSTOM_TOOL_OK:sftp:alice@backup.example.com:/srv/custom"
     refute_stderr
 }
+
+@test "cli-dispatch: Verify restic-fleet help lists installed extensions without sourcing them and omits empty section" {
+    local _flag
+    for _flag in --help -h help; do
+        run --separate-stderr "${FLEET_BIN}" "${_flag}"
+        assert_success
+        assert_output --partial "Extensions:"
+        assert_output --partial "  hooks"
+        assert_output --partial "  mqtt"
+        assert_output --partial "  nm-online"
+        assert_output --partial "  notify"
+        assert_output --partial "  scheduler"
+        assert_output --partial "restic-fleet help <extension>"
+        refute_stderr
+    done
+
+    # Empty prefix (no lib/extensions) omits the Extensions: section cleanly
+    local _solo="${BATS_TEST_TMPDIR}/help-solo"
+    mkdir -p "${_solo}/bin"
+    cp "${FLEET_BIN}" "${_solo}/bin/restic-fleet"
+    chmod 0755 "${_solo}/bin/restic-fleet"
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_solo}/bin/restic-fleet" help
+    assert_success
+    refute_output --partial "Extensions:"
+    assert_output --partial "Run 'restic-fleet <command> --help' for command-specific options."
+    refute_stderr
+
+    # Custom extension summary is read from header comment without sourcing the file
+    local _prefix="${BATS_TEST_TMPDIR}/help-custom-list"
+    local _sentinel="${BATS_TEST_TMPDIR}/sourced-sentinel"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
+    mkdir -p "${_prefix}/lib/restic-fleet/extensions"
+    cat >"${_prefix}/lib/restic-fleet/extensions/my-ext.sh" <<EOF
+# shellcheck shell=bash
+# Summary: Custom synthetic test extension
+touch "${_sentinel}"
+EOF
+    cat >"${_prefix}/lib/restic-fleet/extensions/no-summary.sh" <<EOF
+# shellcheck shell=bash
+touch "${_sentinel}"
+EOF
+    chmod 0644 "${_prefix}/lib/restic-fleet/extensions/my-ext.sh" "${_prefix}/lib/restic-fleet/extensions/no-summary.sh"
+
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help
+    assert_success
+    assert_output --partial "Extensions:"
+    assert_output --partial "  my-ext"
+    assert_output --partial "Custom synthetic test extension"
+    assert_output --partial "  no-summary"
+    refute [ -e "${_sentinel}" ]
+    refute_stderr
+}
+
+@test "cli-dispatch: Verify restic-fleet help <ext> prints configuration help for all built-in extensions" {
+    run --separate-stderr "${FLEET_BIN}" help nm-online
+    assert_success
+    assert_output --partial "Extension: nm-online"
+    assert_output --partial "REPO_PREFLIGHT_NM_ONLINE"
+    assert_output --partial "REPO_PREFLIGHT_NM_ONLINE_ARGS"
+    assert_output --partial "phase::prereq"
+    assert_output --partial "gate::host"
+    refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" help hooks
+    assert_success
+    assert_output --partial "Extension: hooks"
+    assert_output --partial "REPO_PREFLIGHT_CMD"
+    assert_output --partial "REPO_POST_VERIFY_CMD"
+    assert_output --partial "gate::custom"
+    assert_output --partial "phase::verify"
+    refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" help mqtt
+    assert_success
+    assert_output --partial "Extension: mqtt"
+    assert_output --partial "REPO_MQTT_ENABLED"
+    assert_output --partial "REPO_MQTT_ENV_FILE"
+    assert_output --partial "REPO_PREFLIGHT_MQTT"
+    assert_output --partial "MQTT_PREFLIGHT_TOPIC"
+    assert_output --partial "MQTT_PREFLIGHT_CMD"
+    assert_output --partial "MQTT_PREFLIGHT_TIMEOUT"
+    assert_output --partial "REPO_NOTIFY_MQTT_TOPIC"
+    assert_output --partial "REPO_NOTIFY_MQTT_SEVERITIES"
+    assert_output --partial "MQTT_HOST"
+    assert_output --partial "MQTT_PASSWORD"
+    assert_output --partial "MQTT_INSECURE"
+    assert_output --partial "gate::online"
+    assert_output --partial "on::event"
+    assert_output --partial "on::alert"
+    refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" help notify
+    assert_success
+    assert_output --partial "Extension: notify"
+    assert_output --partial "REPO_NOTIFY_BACKENDS"
+    assert_output --partial "REPO_NOTIFY_SEND_APP"
+    assert_output --partial "REPO_NOTIFY_CMD"
+    assert_output --partial "on::alert"
+    refute_stderr
+
+    run --separate-stderr "${FLEET_BIN}" help scheduler
+    assert_success
+    assert_output --partial "Extension: scheduler"
+    assert_output --partial "restic-fleet stats"
+    assert_output --partial "darwin"
+    assert_output --partial "synology"
+    assert_output --partial "linux"
+    refute_stderr
+}
+
+@test "cli-dispatch: Verify restic-fleet help <ext> dispatches custom callbacks and rejects invalid or incomplete extensions" {
+    local _prefix="${BATS_TEST_TMPDIR}/help-custom-ext"
+    setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
+    mkdir -p "${_prefix}/lib/restic-fleet/extensions"
+
+    cat >"${_prefix}/lib/restic-fleet/extensions/custom-ext.sh" <<'EOF'
+# shellcheck shell=bash
+# Summary: Custom test extension
+restic-fleet::custom_ext::help() {
+    printf 'Extension: custom-ext\n  Custom callback invoked.\n'
+}
+EOF
+    cat >"${_prefix}/lib/restic-fleet/extensions/bare-ext.sh" <<'EOF'
+# shellcheck shell=bash
+# Missing ::help callback intentionally
+EOF
+    chmod 0644 "${_prefix}/lib/restic-fleet/extensions/custom-ext.sh" "${_prefix}/lib/restic-fleet/extensions/bare-ext.sh"
+
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help custom-ext
+    assert_success
+    assert_output --partial "Extension: custom-ext"
+    assert_output --partial "Custom callback invoked."
+    refute_stderr
+
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help bare-ext
+    assert_failure 1
+    assert_stderr --partial "does not provide help"
+    assert_stderr --partial "restic-fleet::bare_ext::help"
+
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help ../escape
+    assert_failure 1
+    assert_stderr --partial "ERROR: Unknown command: ../escape"
+
+    run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help -bad
+    assert_failure 1
+    assert_stderr --partial "ERROR: Unknown command: -bad"
+}

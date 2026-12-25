@@ -940,6 +940,7 @@ Synology DSM 6 Task Scheduler entries:
 | `restic-fleet exec`   | Sources an env file with helpers loaded and runs a command         | `--env-file`, `--env <name\|path>`, `--config-dir`, `-- <cmd> [args...]`                                      |
 | `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                                             |
 | `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`                          |
+| `restic-fleet help`   | Lists commands and installed extensions, or prints extension vars  | `<command>`, `<extension>`                                                                                    |
 
 To browse snapshots or restore files interactively, run commands through `restic-fleet exec` with an env name or file
 path instead of running `source` directly in your shell, and follow Restic's

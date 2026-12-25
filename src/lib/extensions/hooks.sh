@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Summary: Custom pre-flight and post-verify shell commands
 #
 # Opt-in custom pre-lock and post-run shell hooks for restic-fleet.
 #
@@ -55,6 +56,31 @@ fi
 
 REPO_PREFLIGHT_CMD="${REPO_PREFLIGHT_CMD:-}"
 REPO_POST_VERIFY_CMD="${REPO_POST_VERIFY_CMD:-}"
+
+# Print concise configuration help for the hooks extension.
+restic-fleet::hooks::help() {
+    cat <<'EOF'
+Extension: hooks
+  Opt-in custom shell commands executed via "bash -c" in a secret-scoped
+  subshell (MQTT_PASSWORD and RESTIC_FROM_* are unset).
+
+Hooks:
+  gate::custom, phase::verify
+
+Requirements:
+  bash
+
+Variables (.env.restic.<env>):
+  REPO_PREFLIGHT_CMD    Command run before locking; non-zero aborts [default: empty]
+  REPO_POST_VERIFY_CMD  Command run after backup, copy, or prune [default: empty]
+
+Example:
+  REPO_PREFLIGHT_CMD="mountpoint -q /mnt/backup"
+  REPO_POST_VERIFY_CMD="rclone hashsum sha256 remote:restic/data >/dev/null"
+
+See docs/configuration.md for full details.
+EOF
+}
 
 # Read-only doctor inspector for a single env file (never sources or executes it).
 # Arguments:

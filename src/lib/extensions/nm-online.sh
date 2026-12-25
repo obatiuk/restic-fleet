@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# Summary: NetworkManager host-readiness gate
 #
 # Opt-in NetworkManager nm-online host-readiness gate for restic-fleet.
 #
@@ -54,6 +55,30 @@ fi
 
 REPO_PREFLIGHT_NM_ONLINE="${REPO_PREFLIGHT_NM_ONLINE:-false}"
 REPO_PREFLIGHT_NM_ONLINE_ARGS="${REPO_PREFLIGHT_NM_ONLINE_ARGS--q}"
+
+# Print concise configuration help for the nm-online extension.
+restic-fleet::nm_online::help() {
+    cat <<'EOF'
+Extension: nm-online
+  Opt-in NetworkManager host-readiness gate run before locking.
+
+Hooks:
+  phase::prereq, gate::host
+
+Requirements:
+  nm-online
+
+Variables (.env.restic.<env>):
+  REPO_PREFLIGHT_NM_ONLINE       Enable gate ("true" or "false") [default: "false"]
+  REPO_PREFLIGHT_NM_ONLINE_ARGS  Args passed to nm-online [default: "-q"; "" omits -q]
+
+Example:
+  REPO_PREFLIGHT_NM_ONLINE="true"
+  REPO_PREFLIGHT_NM_ONLINE_ARGS="-q -t 15"
+
+See docs/configuration.md for full details.
+EOF
+}
 
 # Read-only doctor inspector for a single env file (never sources or executes it).
 # Arguments:
