@@ -59,7 +59,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           packages=()
-          for pkg in bash coreutils flock jq make shellcheck shfmt; do
+          for pkg in bash coreutils flock jq make parallel shellcheck shfmt; do
             if ! brew list --formula "${pkg}" >/dev/null 2>&1; then
               packages+=("${pkg}")
             fi
@@ -71,6 +71,8 @@ jobs:
             printf '%s/libexec/gnubin\n' "$(brew --prefix make)"
             printf '%s/bin\n' "$(brew --prefix)"
           } >>"${GITHUB_PATH}"
+          mkdir -p "${HOME}/.parallel"
+          touch "${HOME}/.parallel/will-cite"
 
       - name: Verify toolchain
         run: |
@@ -85,6 +87,11 @@ jobs:
           printf 'shfmt: %s (%s)\n' "$(command -v shfmt)" "$(shfmt --version || true)"
           jq --version
           printf 'flock: %s\n' "$(command -v flock)"
+          if command -v parallel >/dev/null 2>&1; then
+            printf 'parallel: %s (%s)\n' "$(command -v parallel)" "$(parallel --version | head -n 1 || true)"
+          else
+            printf 'parallel: missing\n'
+          fi
 
       - name: Bootstrap Bats toolchain
         run: make bootstrap-bats
