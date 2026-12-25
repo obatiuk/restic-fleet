@@ -579,3 +579,39 @@ EOF
     assert_output --partial "OK: notify: .env.restic.primary (backends=notify-send)"
     assert [ ! -e "${_marker}" ]
 }
+
+@test "doctor: Regression: REPO_NOTIFY_BACKENDS does not pathname-glob when inspecting configs" {
+    local _prefix="${CASE_DIR}/prefix-glob"
+    local _cfg_dir="${CASE_DIR}/glob-cfg"
+    local _cwd="${CASE_DIR}/glob-cwd"
+    mkdir -p "${_prefix}/bin" "${_cwd}"
+    install -m 0755 "${REPO_ROOT}/src/bin/restic-fleet" "${_prefix}/bin/restic-fleet"
+    mkdir -m 0700 -p "${_cfg_dir}"
+    : >"${_cwd}/mqtt"
+
+    cat >"${_cfg_dir}/.conf.restic-fleet" <<EOF
+SCHED_BACKEND="systemd-system"
+SCHED_CONFIG_DIR="${_cfg_dir}"
+EOF
+    chmod 0644 "${_cfg_dir}/.conf.restic-fleet"
+
+    cat >"${_cfg_dir}/.env.restic.primary" <<'EOF'
+REPO_NOTIFY_BACKENDS="*"
+EOF
+    chmod 0600 "${_cfg_dir}/.env.restic.primary"
+
+    run --separate-stderr bash -c '
+        cd "$1"
+        shift
+        exec "$@"
+    ' _ "${_cwd}" env \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor --config "${_cfg_dir}/.conf.restic-fleet"
+    assert_failure 1
+    assert_stderr --partial "enables missing extension 'notify'"
+    refute_stderr --partial "enables missing extension 'mqtt'"
+}

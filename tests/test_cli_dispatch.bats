@@ -788,6 +788,7 @@ EOF
     assert_output --partial "MQTT_PREFLIGHT_TOPIC"
     assert_output --partial "MQTT_PREFLIGHT_CMD"
     assert_output --partial "MQTT_PREFLIGHT_TIMEOUT"
+    assert_output --partial "REPO_NOTIFY_BACKENDS"
     assert_output --partial "REPO_NOTIFY_MQTT_TOPIC"
     assert_output --partial "REPO_NOTIFY_MQTT_SEVERITIES"
     assert_output --partial "MQTT_HOST"

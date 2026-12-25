@@ -1305,3 +1305,46 @@ EOF
     assert_success
     refute_stderr
 }
+
+@test "notify: Regression: inspect filters out mqtt and none without pathname globbing" {
+    local _work="${BATS_TEST_TMPDIR}/inspect-work"
+    mkdir -p "${_work}"
+    : >"${_work}/decoy-file"
+
+    cat >"${_work}/mqtt-only.env" <<'EOF'
+REPO_NOTIFY_BACKENDS="mqtt"
+EOF
+    cat >"${_work}/mixed.env" <<'EOF'
+REPO_NOTIFY_BACKENDS="none mqtt notify-send exec"
+EOF
+    cat >"${_work}/glob.env" <<'EOF'
+REPO_NOTIFY_BACKENDS="*"
+EOF
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        cd "$2"
+        source "$1"
+        restic-fleet::notify::inspect "$2/mqtt-only.env"
+    ' _ "${NOTIFY_LIB}" "${_work}"
+    assert_success
+    assert_output ""
+    refute_stderr
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        cd "$2"
+        source "$1"
+        restic-fleet::notify::inspect "$2/mixed.env"
+    ' _ "${NOTIFY_LIB}" "${_work}"
+    assert_success
+    assert_output "OK: notify: mixed.env (backends=notify-send exec)"
+    refute_stderr
+
+    run --separate-stderr "${BASH}" -euo pipefail -c '
+        cd "$2"
+        source "$1"
+        restic-fleet::notify::inspect "$2/glob.env"
+    ' _ "${NOTIFY_LIB}" "${_work}"
+    assert_success
+    assert_output "OK: notify: glob.env (backends=*)"
+    refute_stderr
+}

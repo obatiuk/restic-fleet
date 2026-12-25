@@ -146,6 +146,7 @@ Variables - Pre-flight uplink gate (.env.restic.<env> or .env.mqtt):
   MQTT_PREFLIGHT_TIMEOUT       mosquitto_sub -W timeout seconds [default: 5]
 
 Variables - Alert forwarding (.env.restic.<env>):
+  REPO_NOTIFY_BACKENDS         Must include "mqtt" (with REPO_MQTT_ENABLED="true") [default: "none"]
   REPO_NOTIFY_MQTT_TOPIC       Topic receiving alert JSON payloads [default: empty]
   REPO_NOTIFY_MQTT_SEVERITIES  Severities forwarded ("info", "warn", "err") [default: "err"]
 
@@ -162,6 +163,7 @@ Variables - Broker connection (.env.mqtt or environment):
 Example (.env.restic.<env>):
   REPO_MQTT_ENABLED="true"
   REPO_MQTT_ENV_FILE="${HOME}/.config/restic-fleet/.env.mqtt"
+  REPO_NOTIFY_BACKENDS="mqtt"
   REPO_NOTIFY_MQTT_TOPIC="alerts/backups"
 
 See docs/configuration.md for full details.

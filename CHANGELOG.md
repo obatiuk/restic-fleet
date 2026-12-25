@@ -7,25 +7,18 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 - Add project-local AST search and shell inspection tooling with checksum-verified bootstrapping, extensionless file
   mapping, and refactor drift checks
 - List installed extensions in top-level help from header summaries without sourcing them and display per-extension
-  variable references through help callbacks in isolated subshells
+  variable references (including required notification backend settings) through help callbacks in isolated subshells
 - Add an 8-slot lifecycle-hook registry with explicit extension ordering, path-traversal rejection, and read-only
-  doctor inspection callbacks
+  doctor inspection callbacks that filter out ignored backends and avoid pathname globbing
 - Split NetworkManager readiness checks into a dedicated opt-in extension and keep custom command hooks isolated from
   MQTT uplink gating and broker alerts
 - Route MQTT telemetry and alert delivery through lifecycle events and alert hooks while streaming event JSON payloads
-  over stdin to avoid argument-length limits
-- Restore the core command lookup helper, register the NetworkManager extension in doctor and build installs, and
-  keep repository stats pre-flight skips limited to repository discovery and state
+  over stdin to avoid argument-length limits and keeping stats pre-flight skips scoped to repository state
 - Log each verified unit name on stderr when running unit checks in verbose mode
-
-## v0.0.1
-
 - Initialize the public MIT repository with Make install and uninstall targets for standalone core, selective
   extensions, optional commands, and non-mutating verification checks
 - Unify backup, check, copy, prune, stats, exec, doctor, and unit management into a single standalone CLI with
   automatic default config and manifest path resolution and release version reporting
-- Split optional pre-flight and post-verify hooks, desktop and Synology notifications, Home Assistant MQTT
-  autodiscovery and telemetry, and scheduler discovery into opt-in extensions
 - Support Linux, Synology DSM 7, untested Synology DSM 6 task-scheduler guidance, and macOS with automatic Bash 4.1+
   re-execution and portable POSIX template rendering
 - Add backup, integrity check, prune, snapshot copy, and stats workflows with constant-memory JSON filtering,
@@ -50,5 +43,5 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
   assets before publishing tarballs and checksums
 - Add isolated mock-based Bats unit test suites with checksum-verified local toolchain bootstrapping and cross-platform
   Linux and macOS CI
-- Add onboarding, snapshot-recovery, architecture, configuration, and scheduler guides plus starter configs and
-  database, system, keyring, and OpenWrt backup recipes
+- Add onboarding, built-in extensions, snapshot-recovery, architecture, configuration, and scheduler guides plus
+  starter configs and database, system, keyring, and OpenWrt backup recipes

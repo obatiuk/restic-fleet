@@ -1015,12 +1015,6 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         readlink -f -- "${target}"
     }
 
-    # Conditionally source optional libraries enabled by loaded configuration.
-    # Sources hooks.sh when nm-online, custom pre-flight, MQTT pre-flight, or (with
-    # --with-post-verify as $2) REPO_POST_VERIFY_CMD is configured. Sources mqtt.sh
-    # when MQTT publishing, mqtt notification backend, or MQTT pre-flight is enabled.
-    # Sources notify.sh when REPO_NOTIFY_BACKENDS is non-empty and not literally
-    # "none". Call after config::load so all config toggles are populated.
     # Load enabled optional extensions in order and fail closed if missing.
     # When REPO_EXTENSIONS is set, sources those named extensions in order.
     # Otherwise selects extensions from existing opt-in config variables in
@@ -1060,7 +1054,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             fi
             if [[ -n "${REPO_NOTIFY_BACKENDS:-}" && "${REPO_NOTIFY_BACKENDS}" != "none" ]]; then
                 local _nb="" _need_notify=0
-                for _nb in ${REPO_NOTIFY_BACKENDS}; do
+                local -a _nb_list=()
+                local IFS=$' \t\n'
+                read -r -d '' -a _nb_list <<<"${REPO_NOTIFY_BACKENDS}" || true
+                for _nb in ${_nb_list[@]+"${_nb_list[@]}"}; do
                     if [[ "${_nb}" != "none" && "${_nb}" != "mqtt" ]]; then
                         _need_notify=1
                         break
@@ -5818,7 +5815,10 @@ _doctor::check_config_extensions() {
                     _need_notify_mqtt=0
                     if [[ -n "${_val}" && "${_val}" != "none" ]]; then
                         local _nb=""
-                        for _nb in ${_val}; do
+                        local -a _nb_list=()
+                        local IFS=$' \t\n'
+                        read -r -d '' -a _nb_list <<<"${_val}" || true
+                        for _nb in ${_nb_list[@]+"${_nb_list[@]}"}; do
                             if [[ "${_nb}" == "mqtt" ]]; then
                                 _need_notify_mqtt=1
                             elif [[ "${_nb}" != "none" ]]; then

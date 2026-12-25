@@ -125,7 +125,18 @@ restic-fleet::notify::inspect() {
     done <"${_file}"
 
     if [[ -n "${_backends}" && "${_backends}" != "none" ]]; then
-        printf 'OK: notify: %s (backends=%s)\n' "${_file##*/}" "${_backends}"
+        local -a _tokens=()
+        local _nb="" _effective=""
+        local IFS=$' \t\n'
+        read -r -d '' -a _tokens <<<"${_backends}" || true
+        for _nb in ${_tokens[@]+"${_tokens[@]}"}; do
+            if [[ "${_nb}" != "none" && "${_nb}" != "mqtt" ]]; then
+                _effective="${_effective:+${_effective} }${_nb}"
+            fi
+        done
+        if [[ -n "${_effective}" ]]; then
+            printf 'OK: notify: %s (backends=%s)\n' "${_file##*/}" "${_effective}"
+        fi
     fi
 }
 

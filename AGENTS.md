@@ -36,10 +36,14 @@ Before finishing any change or committing, run these read-only checks from the r
   Checkpoint verified slices of `<= 3` production files.
 - **Install Outside Git Trees**: Install binaries and libraries into `$(PREFIX)` (`/usr/local` or `~/.local`) with
   `DESTDIR` support; never write generated artifacts into consumer Git working trees.
-- **AST-First Search & Refactoring**: Use `build/shell-ast.sh` (`symbols`, `calls`, `summary`, `diff`, `json`) and
-  `.tools/bin/ast-grep` (`sgconfig.yml`, `--lang bash`) for shell symbol lookup, call-site searches, and pure-refactor
-  drift checks; reserve `rg`/`grep` for prose, comments, and config keys. Pair touched scripts with `bash -n`,
-  `shellcheck -x -f json` (or `make lint`), and `make fmt-check`. Keep temp AST drift scripts outside `tests/`.
+- **Mandatory Tool-First Analysis & Refactoring**: When analyzing, editing, or refactoring shell code, always run
+  `build/shell-ast.sh` (`symbols`, `calls`, single-file `summary`, `diff`, `json`) for declarations, literal call
+  sites, and pure-refactor drift checks, and `.tools/bin/ast-grep` (`sgconfig.yml`; bootstrap via
+  `make bootstrap-ast-grep` if absent; never `/usr/bin/sg`; pass `--lang bash` and `--no-ignore hidden` for
+  `.env.*`/`.conf.*`) for structural searches and rewrites. Never substitute `grep`/`rg` for shell AST lookups;
+  reserve `grep`/`rg` strictly for prose, comments, config keys, and non-AST literals. Check every edited script with
+  `bash -n`, `shellcheck -x -f json` (or `make lint`), `shfmt -d` (or `make fmt-check`), `build/check-pii.sh`, and
+  targeted `make test` (`.tools/bin/bats`). Keep temp AST snapshots outside `tests/`.
 
 ## Documentation Map
 

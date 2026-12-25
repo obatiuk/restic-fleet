@@ -54,6 +54,7 @@ Read straight through from top to bottom for a first-time setup, or jump directl
 - [Quick Start](#quick-start)
 - [Reviewing Snapshots and Restoring Files with exec](#reviewing-snapshots-and-restoring-files-with-exec)
 - [Growing Your Setup](#growing-your-setup)
+- [Built-In Extensions](#built-in-extensions)
 - [Examples](#examples)
 - [Supported Platforms and Prerequisites](#supported-platforms-and-prerequisites)
 - [Command, Exit Code, and Makefile Reference](#command-exit-code-and-makefile-reference)
@@ -437,8 +438,9 @@ payloads always stay compact `JSON`.
 
 When you pass `--instance` or `--backup-conf-name`, `restic-fleet stats` also checks active `systemd` system and user
 timers matching your backup job so it can publish the earliest upcoming `next_start` timestamp over `MQTT`. If no
-matching timer exists, it prints `none` locally when the scheduler extension is installed and publishes `null` over
-`MQTT` without error.
+matching timer exists, it prints `none` locally when the `scheduler` extension is installed and publishes `null` over
+`MQTT` without error. See [Built-In Extensions](#built-in-extensions) or run `restic-fleet help scheduler` for platform
+behavior and tool requirements.
 
 > **Synology DSM 6 and macOS:** Hosts without `systemctl` skip timer lookup and publish `null` for `next_start`.
 
@@ -706,7 +708,8 @@ cloud repository pauses uploads during metered cellular failover and verifies up
 - **Post-upload verification:** Set `REPO_POST_VERIFY_CMD` to verify remote storage after `backup`, `prune`, or `copy`
   before the job reports success.
 
-Here is how those options look together inside a cloud repository file such as `.env.restic.cloud`:
+Here is how those options look together inside a cloud repository file such as `.env.restic.cloud`, activating the
+`notify`, `nm-online`, `mqtt`, and `hooks` extensions documented in [Built-In Extensions](#built-in-extensions):
 
 ```bash
 REPO_NOTIFY_BACKENDS="notify-send mqtt"
@@ -716,13 +719,17 @@ REPO_MQTT_ENV_FILE="${RESTIC_FLEET_CONFIG_DIR:-${HOME}/.config/restic-fleet}/.en
 REPO_POST_VERIFY_CMD="rclone hashsum sha256 cloud-remote:restic/cloud/data >/dev/null"
 ```
 
-See [Pre-Flight & Post-Upload Hooks](docs/configuration.md#pre-flight--post-upload-hooks) for exact execution order,
+Run `restic-fleet help notify`, `restic-fleet help nm-online`, `restic-fleet help mqtt`, or `restic-fleet help hooks`
+for variable names and defaults, or see
+[Pre-Flight & Post-Upload Hooks](docs/configuration.md#pre-flight--post-upload-hooks) for exact execution order,
 exit codes, and secret scoping rules.
 
 ### Optional Home Assistant Monitoring over `MQTT`
 
 If you already run [Home Assistant](https://www.home-assistant.io/) and an `MQTT` broker, adding two lines to
-`.env.restic.<env>` turns on automatic device setup using retained `MQTT` messages, with zero manual YAML:
+`.env.restic.<env>` activates the `mqtt` extension and turns on automatic device setup using retained `MQTT` messages,
+with zero manual YAML. See [Built-In Extensions](#built-in-extensions) or run `restic-fleet help mqtt` for broker and
+identity variables:
 
 ```bash
 REPO_MQTT_ENABLED="true"
@@ -752,9 +759,8 @@ server install, pass `PREFIX=/usr/local` with `sudo` when required. See
 - **Step 1:** Install only the standalone `restic-fleet` binary for minimal deployments that need core backups, checks,
   pruning, copies, stats, and diagnostics without hooks, notifications, `MQTT`, or unit management.
 - **Step 2:** Optionally add runtime extensions under `lib/restic-fleet/extensions/`. Pass a space-separated
-  `EXTENSIONS` list choosing from `nm-online` for NetworkManager host-readiness checks, `hooks` for custom pre-flight
-  and post-upload commands, `mqtt` for broker reporting, uplink checks, and broker alerts, `notify` for desktop,
-  Synology, and custom alerts, and `scheduler` for next-run timer lookup.
+  `EXTENSIONS` list choosing from `nm-online`, `hooks`, `mqtt`, `notify`, or `scheduler`. See
+  [Built-In Extensions](#built-in-extensions) for what each extension does and how to enable or inspect it.
 - **Step 3:** Optionally add the `units` CLI subcommand under `lib/restic-fleet/commands/units/` to generate and
   manage native background schedules.
 
@@ -772,6 +778,66 @@ make install-extensions EXTENSIONS="notify mqtt" PREFIX="$HOME/.local"
 make install-commands COMMANDS="units" PREFIX="$HOME/.local"
 ```
 
+## Built-In Extensions
+
+Core `restic-fleet` handles backups, integrity checks, pruning, snapshot copies, repository statistics, diagnostics,
+and ad-hoc commands on its own without any extension files installed. Optional built-in extensions add extra features
+such as network readiness checks, custom shell commands, notifications, `MQTT` monitoring, and next-run timer lookup.
+Every extension stays disabled by default even when installed on disk, except `scheduler`, which runs automatically
+during `restic-fleet stats` when the file is installed and linked to a backup configuration.
+
+| Extension   | Purpose                                                                                             | What Turns It On                                                                                             | External Tools                                                           |
+| :---------- | :-------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- |
+| `nm-online` | Waits for NetworkManager to report the host online before locking a repository                      | `REPO_PREFLIGHT_NM_ONLINE="true"`                                                                            | `nm-online`                                                              |
+| `hooks`     | Runs your own shell command before locking a repository or after uploads finish                     | `REPO_PREFLIGHT_CMD` or `REPO_POST_VERIFY_CMD`                                                               | `bash`                                                                   |
+| `mqtt`      | Checks an uplink status topic, publishes Home Assistant discovery and run stats, and sends alerts   | `REPO_MQTT_ENABLED="true"`, `REPO_PREFLIGHT_MQTT="true"`, or `mqtt` in `REPO_NOTIFY_BACKENDS`                | `mosquitto_pub`, `jq`, and `mosquitto_sub` when checking an uplink topic |
+| `notify`    | Sends run alerts through Linux desktop popups, Synology DSM alerts, or a custom command             | `REPO_NOTIFY_BACKENDS` including `notify-send`, `synology`, or `exec`                                        | `notify-send`, `synologset1` and `synonotify`, or your custom command    |
+| `scheduler` | Queries active `systemd` timers to report the next scheduled backup run during `restic-fleet stats` | Installed on disk and linked via `--instance` or `--backup-conf-name`; no configuration variable is required | `systemctl`, plus `jq` on `Linux` for JSON parsing with a text fallback  |
+
+Broker alerts belong to the `mqtt` extension rather than `notify`. To forward alert messages to an `MQTT` topic, set
+`REPO_MQTT_ENABLED="true"`, include `mqtt` in `REPO_NOTIFY_BACKENDS`, and set `REPO_NOTIFY_MQTT_TOPIC` in
+`.env.restic.<env>`. The `notify` extension silently ignores `mqtt` and handles only `notify-send`, `synology`, and
+`exec`.
+
+### How to Enable Extensions
+
+`make install` installs all five built-in extensions automatically. If you chose a minimal install, add only the
+extensions you want with `make install-extensions EXTENSIONS="notify mqtt"`.
+
+In normal use, you do not need to list extension names inside your config file. Setting an extension's activation
+variable from the table above in `.env.restic.<env>` tells `restic-fleet` to load it automatically in fixed order,
+starting with `nm-online`, then `mqtt`, `hooks`, and `notify`. That way, an offline host fails fast before waiting on
+an `MQTT` broker check. If a config enables an extension that is not installed on disk, `restic-fleet` stops with an
+error naming the missing file instead of silently skipping it.
+
+When you want to override automatic selection and load a specific set of extensions in your own order, set
+`REPO_EXTENSIONS` in `.env.restic.<env>` to a space-separated list such as `REPO_EXTENSIONS="nm-online hooks"`. To
+check which extensions are installed and validate every enabled extension without changing files or running a backup,
+run `restic-fleet doctor --config ~/.config/restic-fleet/.env.restic.primary`.
+
+### How to Inspect Extension Details
+
+`restic-fleet` can explain every installed extension directly from the command line. Running `restic-fleet help` lists
+all commands alongside every extension installed on the host by reading a short summary comment from each file without
+running it. Running `restic-fleet help <extension>` prints that extension's plain-text reference in an isolated
+subshell, showing what it does, which lifecycle hooks it attaches to, required external tools, every environment
+variable with its default value, and a short example:
+
+```bash
+# List all commands and installed extensions.
+restic-fleet help
+
+# Show variables, defaults, requirements, and an example for one extension.
+restic-fleet help nm-online
+restic-fleet help hooks
+restic-fleet help mqtt
+restic-fleet help notify
+restic-fleet help scheduler
+```
+
+For full behavior details, execution ordering, secret-isolation rules, and the Home Assistant topic layout, see the
+[Configuration Reference](docs/configuration.md).
+
 ## Examples
 
 Complete, ready-to-adapt starter setups and focused task recipes live under [`docs/examples/`](docs/examples/). Every
@@ -781,18 +847,22 @@ platform starter folder includes matching `.env.restic.*`, `.env.mqtt.default`, 
 
 ### Platform Starters
 
-- [`docs/examples/fedora-desktop/`](docs/examples/fedora-desktop/) - `systemd-user` workstation backups with
-  [`nm-online`](https://networkmanager.dev/docs/api/latest/nm-online.html) checks, `notify-send` alerts,
-  [GNOME session](https://gitlab.gnome.org/GNOME/gnome-session) suspend inhibition, and idle I/O priority.
+- [`docs/examples/fedora-desktop/`](docs/examples/fedora-desktop/) - `systemd-user` workstation backups using the
+  `nm-online` and `notify` extensions with [`nm-online`](https://networkmanager.dev/docs/api/latest/nm-online.html)
+  checks, `notify-send` alerts, [GNOME session](https://gitlab.gnome.org/GNOME/gnome-session) suspend inhibition, and
+  idle I/O priority. See [Built-In Extensions](#built-in-extensions) for extension variables.
 - [`docs/examples/fedora-server/`](docs/examples/fedora-server/) - `systemd-system` server backups with
   `/run/restic-fleet.flock` serialization, checks that backup disks are mounted first, weekly `prune`, a monthly custom
-  job that stops apps for a full backup, and `rclone` post-upload verification.
+  job that stops apps for a full backup, and the `hooks` and `mqtt` extensions for `rclone` post-upload verification
+  and cloud uplink checks. See [Built-In Extensions](#built-in-extensions) for extension variables.
 - [`docs/examples/synology-dsm/`](docs/examples/synology-dsm/) - `systemd-219` schedules for DSM 7, untested DSM 6 Task
-  Scheduler notes, DSM Log Center alerts, `[#]recycle` exclude handling, and live Synology `.dss` configuration exports
-  via `synoconfbkp`.
+  Scheduler notes, the `notify` and `mqtt` extensions for DSM Log Center alerts and cloud uplink checks, `[#]recycle`
+  exclude handling, and live Synology `.dss` configuration exports via `synoconfbkp`. See
+  [Built-In Extensions](#built-in-extensions) for extension variables.
 - [`docs/examples/macos/`](docs/examples/macos/) - `launchd-daemon` plists under `~/.config/restic-fleet` with a lock
   file in `~/Library/Caches` to prevent overlapping jobs, `$HOME` backups, Homebrew `PATH` setup, `~/Library/Logs`
-  rotation limits, and a monthly Homebrew bundle custom job.
+  rotation limits, a monthly Homebrew bundle custom job, and the `mqtt` extension for cloud uplink checks. See
+  [Built-In Extensions](#built-in-extensions) for extension variables.
 
 ### Standalone Task Recipes
 
@@ -844,7 +914,7 @@ When [PostgreSQL](https://www.postgresql.org/) runs inside [Podman](https://podm
 - [`docs/examples/recipes/.conf.backup.postgres-podman-auto`](docs/examples/recipes/.conf.backup.postgres-podman-auto) -
   Queries `psql` dynamically to discover and stage every non-template database without updating the list as databases
   come and go.
-- [`.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) -
+- [`docs/examples/recipes/.conf.backup.postgres-podman-stream`](docs/examples/recipes/.conf.backup.postgres-podman-stream) -
   Streams the cluster dump straight into Restic 0.17+ via `--stdin-from-command` with zero local staging disk.
 
 #### Remote OpenWrt Router Backups
@@ -992,15 +1062,17 @@ Use `make` from your `restic-fleet` checkout to install or remove files and run 
 | `install-commands`   | Install selected `COMMANDS` such as `units` into `PREFIX/lib/restic-fleet/commands`                                                                                           |
 | `uninstall`          | Remove installed `restic-fleet` binary, extensions, commands, and empty directories                                                                                           |
 | `check`              | Run [`shellcheck`](https://www.shellcheck.net/), [`shfmt`](https://github.com/mvdan/sh), `build/check-pii.sh`, and [Bats](https://github.com/bats-core/bats-core) unit tests  |
+| `bootstrap-bats`     | Download and install pinned Bats tooling into `.tools/` for offline unit testing                                                                                              |
+| `bootstrap-ast-grep` | Download and install pinned [`ast-grep`](https://ast-grep.github.io/) into `.tools/bin/` for local and AI-assisted AST analysis                                               |
 | `help`               | Print a grouped summary of available `Makefile` targets                                                                                                                       |
 
 `Makefile` manages only file installation and checks; scheduler lifecycle actions run through `restic-fleet units`.
 When removing an installation that manages live schedules, run `restic-fleet units uninstall` with your manifest
 options before running `make uninstall` so managed units are disabled and removed first. `restic-fleet doctor` reports
 the core runtime as self-contained and lists optional extensions and the `units` command as installed or absent without
-failing when unused; it exits `1` only when required tools are missing or `--config` points to a configuration that
-enables a missing extension. When `units` runs, it loads `commands/units/manage.sh` in the same process so it can reuse
-loaded core helpers directly.
+failing when unused; it exits `1` when required tools are missing or `--config` encounters binary-file, permission,
+missing-extension, or extension-inspection failures. When `units` runs, it loads `commands/units/manage.sh` in the same
+process so it can reuse loaded core helpers directly.
 
 ## How Config and Env Files Are Sourced
 
@@ -1032,38 +1104,6 @@ That single design choice solves three shell scripting problems at once:
   sourcing finishes, newly assigned or modified non-local scalar variables are exported for `restic`, while
   `MQTT_PASSWORD` remains un-exported with `export -n`.
 
-Compare a manual cleanup pattern with plain top-level `local` declarations:
-
-```bash
-# Before: manual wrapper function or repeated cleanup before every early return.
-_setup_router_backup() {
-    local _password=""
-    _password="$(secret-tool lookup device router type password)" || return 1
-    if [[ -z "${_password}" ]]; then
-        printf 'ERROR: secret-tool returned an empty router password.\n' >&2
-        return 1
-    fi
-    BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
-}
-_setup_router_backup || {
-    unset -f _setup_router_backup
-    return 1
-}
-unset -f _setup_router_backup
-```
-
-```bash
-# After: plain top-level local variables inside a restic-fleet-sourced config file.
-# shellcheck shell=bash disable=SC2034,SC2168
-local _password=""
-_password="$(secret-tool lookup device router type password)" || return 1
-if [[ -z "${_password}" ]]; then
-    printf 'ERROR: secret-tool returned an empty router password.\n' >&2
-    return 1
-fi
-BACKUP_ARGS_BACKUP=(--stdin-from-command -- curl -u "admin:${_password}" https://router.example.com/backup)
-```
-
 For a full runnable example using top-level `local` variables across multiple keyring lookups and HTTP calls, see
 [`docs/examples/recipes/.conf.backup.openwrt-luci`](docs/examples/recipes/.conf.backup.openwrt-luci) and
 [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring).
@@ -1094,7 +1134,7 @@ runtime contract that `restic-fleet` provides:
   terminal session, because `set +a` does not un-export variables that were already exported.
 
 Always run ad-hoc commands through `restic-fleet exec`, which resolves either an environment name or an explicit file
-path, enforces decryption and permission checks, preloads `restic-fleet::*` helpers, sources the file inside
+path, enforces binary-file and permission checks, preloads `restic-fleet::*` helpers, sources the file inside
 `_common::source_file`, and keeps `MQTT_PASSWORD` un-exported:
 
 ```bash
@@ -1146,14 +1186,17 @@ When you are ready to dig deeper into internals or look up every variable, these
 
 If your home network uses an LTE modem for internet failover,
 [`netgear-lte2mqtt`](https://github.com/obatiuk/netgear-lte2mqtt) publishes live uplink status to an `MQTT` broker.
-Pair it with `MQTT_PREFLIGHT_TOPIC` and `MQTT_PREFLIGHT_CMD` in `.env.mqtt.<env>` plus `REPO_PREFLIGHT_MQTT="true"` in
-cloud repository files, and offsite cloud uploads pause automatically on metered cellular data while local LAN backups
-carry on uninterrupted.
+Pair it with the `mqtt` extension by setting `MQTT_PREFLIGHT_TOPIC` and `MQTT_PREFLIGHT_CMD` in `.env.mqtt.<env>` plus
+`REPO_PREFLIGHT_MQTT="true"` in cloud repository files, and offsite cloud uploads pause automatically on metered
+cellular data while local LAN backups carry on uninterrupted. See [Built-In Extensions](#built-in-extensions) or run
+`restic-fleet help mqtt` for all uplink-check variables.
 
 ## External Projects and Tools
 
 Every external project, platform, and tool mentioned in this README is listed here with its official upstream link:
 
+- [`ast-grep`](https://ast-grep.github.io/) - optional structural search tool bootstrapped locally for AST-based
+  shell analysis and refactoring.
 - [Bash](https://www.gnu.org/software/bash/) - shell interpreter running `restic-fleet` and its config files.
 - [Bats](https://github.com/bats-core/bats-core) - automated shell testing framework used by `make check`.
 - [Docker](https://www.docker.com/) - container runtime supported by the PostgreSQL container recipes.

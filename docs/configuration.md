@@ -125,7 +125,7 @@ Store upstream `restic` / `rclone` credentials and all `26` per-repository `REPO
 | `REPO_NOTIFY_SEND_APP`          | `restic backup`                                                 | Application name passed to `notify-send -a`                                                             |
 | `REPO_NOTIFY_SEND_ID`           | empty                                                           | Optional numeric desktop notification replacement ID passed to `notify-send -r`                         |
 | `REPO_NOTIFY_CMD`               | empty                                                           | Whitespace-delimited command prefix invoked as `<cmd> <severity> <title> <message>` by `exec`           |
-| `REPO_NOTIFY_MQTT_TOPIC`        | empty                                                           | Topic receiving `{"title","message"}` alerts when `REPO_NOTIFY_BACKENDS` includes `mqtt`                |
+| `REPO_NOTIFY_MQTT_TOPIC`        | empty                                                           | Topic receiving `{"title","message"}` alerts (needs `REPO_MQTT_ENABLED="true"` and `mqtt` backend)      |
 | `REPO_NOTIFY_MQTT_SEVERITIES`   | `err`                                                           | Whitespace-delimited severities (`info`, `warn`, `err`) forwarded by the `mqtt` notification backend    |
 
 Example `.env.restic.cloud-infra`:
@@ -161,7 +161,7 @@ REPO_RESTIC_CMD="sudo --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD,RESTIC_CA
 > For interactive `restic snapshots` or `restic restore` commands, prefer `restic-fleet exec` over manually running
 > `source` in your shell: pass an env name (for example `restic-fleet exec primary -- restic snapshots`) or a direct
 > file path (for example `restic-fleet exec ~/.config/restic-fleet/.env.restic.primary -- restic snapshots`).
-> `restic-fleet exec` preloads `restic-fleet::*` helpers, isolates top-level `local` variables, enforces decryption
+> `restic-fleet exec` preloads `restic-fleet::*` helpers, isolates top-level `local` variables, enforces binary-file
 > and permission checks, and keeps `MQTT_PASSWORD` unexported. If you still `source` a plain-variable file directly,
 > provide a default path fallback such as `"${RESTIC_FLEET_CONFIG_DIR:-/srv/app/restic}/rclone.conf"`; files using
 > top-level `local` or `restic-fleet::*` helpers (such as `docs/examples/recipes/.env.restic.keyring`) must run
@@ -533,7 +533,7 @@ preserving downstream `Home Assistant` and `Telegraf` topic contracts:
   `systemd` manager and `systemctl --user` for active timers matching `restic-backup-*@<conf>-<env>.timer` (using JSON
   output on `Linux` with text fallback, and text `list-timers` on `Synology DSM 7`), publishing the earliest upcoming
   UTC ISO-8601 timestamp to `.../next_start`. If `scheduler.sh` is not installed, `stats` skips `next_start` cleanly
-  (warning on `Linux` when `REPO_MQTT_ENABLED="true"`, silent when `MQTT` is disabled). When no matching timer exists,
+  (warning on `Linux` when an `on::event` listener is active, silent otherwise). When no matching timer exists,
   when `systemctl` is absent (such as on `Synology DSM 6`), or on `macOS` (`launchd` exposes no next-run CLI),
   `restic-fleet stats` publishes literal `null` without error. Repository-only `stats` runs (such as from
   `prune --with-stats` or `copy --with-stats`) skip timer lookup.
