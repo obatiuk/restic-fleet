@@ -5,7 +5,7 @@ setup() {
     # shellcheck source=tests/helpers/mocks.sh
     source "${REPO_ROOT}/tests/helpers/mocks.sh"
     FLEET_BIN="${REPO_ROOT}/src/bin/restic-fleet"
-    CASE_DIR="${BATS_TEST_TMPDIR}/doctor"
+    CASE_DIR="$(cd -P -- "${BATS_TEST_TMPDIR}" && pwd -P)/doctor"
     REQ_BIN="${CASE_DIR}/req-bin"
     mkdir -p "${CASE_DIR}" "${REQ_BIN}"
     _install_required_tools "${REQ_BIN}"

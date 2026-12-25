@@ -86,7 +86,8 @@ setup() {
     refute_stderr
 
     # 2. Installed prefix layout sources ${CMD_DIR}/units/manage.sh reusing in-memory core and LIB_DIR root
-    local _prefix="${BATS_TEST_TMPDIR}/units-prefix"
+    local _prefix
+    _prefix="$(cd -P -- "${BATS_TEST_TMPDIR}" && pwd -P)/units-prefix"
     setup_prefix_layout "${_prefix}" "${FLEET_BIN}"
     write_exec "${_prefix}/lib/restic-fleet/commands/units/manage.sh" <<'EOF'
 #!/usr/bin/env bash
