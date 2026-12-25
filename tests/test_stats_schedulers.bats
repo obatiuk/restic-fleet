@@ -15,7 +15,7 @@ _run_next_run() {
         shift
     done
     run --separate-stderr env ${_env[@]+"${_env[@]}"} \
-        "${BASH}" -euo pipefail -c 'source "$1"; shift; restic-fleet::scheduler::next_run "$@"' \
+        "${BASH}" -euo pipefail -c 'source "$1"; shift; restic-fleet::scheduler::next-run "$@"' \
         _ "${SCHEDULER_LIB}" "$@"
 }
 
@@ -102,7 +102,7 @@ _run_stats() {
             source "$1"
             source "$1"
             declare -F restic-fleet::common::err >/dev/null
-            declare -F restic-fleet::scheduler::next_run >/dev/null
+            declare -F restic-fleet::scheduler::next-run >/dev/null
             printf "loaded=1\n"
         ' _ "${SCHEDULER_LIB}"
     assert_success
@@ -410,7 +410,7 @@ _run_stats() {
         _lib_dir="${1%/*}"
         printf "split_sys=%s\n" "$([[ -e "${_lib_dir}/scheduler-systemd.sh" ]] && echo 1 || echo 0)"
         printf "split_ld=%s\n" "$([[ -e "${_lib_dir}/scheduler-launchd.sh" ]] && echo 1 || echo 0)"
-        printf "fn_next=%s\n" "$(declare -F restic-fleet::scheduler::next_run >/dev/null 2>&1 && echo 1 || echo 0)"
+        printf "fn_next=%s\n" "$(declare -F restic-fleet::scheduler::next-run >/dev/null 2>&1 && echo 1 || echo 0)"
     ' _ "${SCHEDULER_LIB}"
     assert_success
     assert_output - <<'EOF'
@@ -429,12 +429,12 @@ EOF
             source "$1"
             cd "$2"
             MOCK_UNAME_S=Linux RESTIC_FLEET_DSM_VERSION_FILE="$3" MOCK_SYSTEMCTL_STDOUT="$4" \
-                restic-fleet::scheduler::next_run "srv-primary" >"$2/dsm.out"
+                restic-fleet::scheduler::next-run "srv-primary" >"$2/dsm.out"
             MOCK_UNAME_S=Linux RESTIC_FLEET_DSM_VERSION_FILE="/nonexistent/VERSION" \
                 MOCK_SYSTEMCTL_STDOUT="$5" \
-                restic-fleet::scheduler::next_run "srv-primary" >"$2/lnx.out"
+                restic-fleet::scheduler::next-run "srv-primary" >"$2/lnx.out"
             MOCK_UNAME_S=Darwin \
-                restic-fleet::scheduler::next_run "srv-primary" >"$2/mac.out"
+                restic-fleet::scheduler::next-run "srv-primary" >"$2/mac.out"
             printf "dsm=%s\nlnx=%s\nmac=%s\n" \
                 "$(cat "$2/dsm.out")" "$(cat "$2/lnx.out")" "$(cat "$2/mac.out")"
         ' _ "${SCHEDULER_LIB}" "${_case}" "${_dsm_ver}" "${_txt_out}" "${_lnx_json}"

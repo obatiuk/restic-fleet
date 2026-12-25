@@ -60,13 +60,13 @@ _run_parse_args() {
             restic-fleet::common::err \
             restic-fleet::common::warn \
             restic-fleet::common::info \
-            restic-fleet::common::detect_platform \
-            restic-fleet::common::bootstrap_platform \
+            restic-fleet::common::detect-platform \
+            restic-fleet::common::bootstrap-platform \
             _common::parse_restic_command \
             _common::validate_restic_command \
-            restic-fleet::common::assert_not_binary \
+            restic-fleet::common::assert-not-binary \
             _common::rotate_logs \
-            restic-fleet::common::resolve_path \
+            restic-fleet::common::resolve-path \
             _config::reset_state \
             _config::derive_env_name \
             _config::derive_conf_name \
@@ -74,7 +74,7 @@ _run_parse_args() {
             _config::parse_args \
             _config::load \
             _config::init \
-            restic-fleet::config::register_temp_file \
+            restic-fleet::config::register-temp-file \
             _config::cleanup_temp_files \
             _config::install_temp_cleanup_trap; do
             declare -F "${_fn}" >/dev/null
@@ -104,7 +104,7 @@ _run_parse_args() {
         PATH="${_uname_bin}:/usr/bin:/bin" RESTIC_FLEET_BIN_PATH="" \
         MOCK_UNAME_S="Linux" RESTIC_FLEET_DSM_VERSION_FILE="${_missing_dsm}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::bootstrap_platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
+        'source "$1"; restic-fleet::common::bootstrap-platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
         _ "${COMMON_LIB}"
     assert_success
     assert_output "linux|${_uname_bin}:/usr/bin:/bin"
@@ -114,7 +114,7 @@ _run_parse_args() {
         PATH="${_uname_bin}:/usr/bin:/bin" RESTIC_FLEET_BIN_PATH="/custom/restic/bin" \
         MOCK_UNAME_S="Linux" RESTIC_FLEET_DSM_VERSION_FILE="${_missing_dsm}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::bootstrap_platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
+        'source "$1"; restic-fleet::common::bootstrap-platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
         _ "${COMMON_LIB}"
     assert_success
     assert_output "linux|/custom/restic/bin:${_uname_bin}:/usr/bin:/bin"
@@ -126,7 +126,7 @@ _run_parse_args() {
         RESTIC_FLEET_BIN_PATH="/opt/override/bin" \
         MOCK_UNAME_S="Linux" RESTIC_FLEET_DSM_VERSION_FILE="${_dsm_version}" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::bootstrap_platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
+        'source "$1"; restic-fleet::common::bootstrap-platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
         _ "${COMMON_LIB}"
     assert_success
     refute_stderr
@@ -147,7 +147,7 @@ _run_parse_args() {
         PATH="${_uname_bin}:/usr/bin:/bin" RESTIC_FLEET_BIN_PATH="/custom/mac/bin" \
         MOCK_UNAME_S="Darwin" RESTIC_FLEET_BASH_MAJOR_OVERRIDE="5" \
         "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::bootstrap_platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
+        'source "$1"; restic-fleet::common::bootstrap-platform; printf "%s|%s\n" "${RESTIC_FLEET_PLATFORM}" "${PATH}"' \
         _ "${COMMON_LIB}"
     assert_success
     refute_stderr
@@ -174,7 +174,7 @@ EOF
         RESTIC_FLEET_HOMEBREW_BASH="${_mock_brew_bash}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::bootstrap_platform \
+            restic-fleet::common::bootstrap-platform \
                 "/usr/local/bin/restic-fleet" "--config-dir" "/tmp/my dir" "--instance" "srv-primary"
             printf "SHOULD_NOT_REACH\n"
         ' _ "${COMMON_LIB}"
@@ -195,7 +195,7 @@ EOF
         MOCK_UNAME_S="Darwin" RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
         RESTIC_FLEET_HOMEBREW_BASH="${BATS_TEST_TMPDIR}/missing-brew-bash" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-fleet"' \
+            'source "$1"; restic-fleet::common::bootstrap-platform "/usr/local/bin/restic-fleet"' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -206,7 +206,7 @@ EOF
         MOCK_UNAME_S="Darwin" RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
         RESTIC_FLEET_HOMEBREW_BASH="${_mock_brew_bash}" \
         "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::bootstrap_platform "/usr/local/bin/restic-fleet"' \
+            'source "$1"; restic-fleet::common::bootstrap-platform "/usr/local/bin/restic-fleet"' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -292,27 +292,27 @@ EOF
     write_git_crypt_file "${_crypt}"
     printf '%09000d\000tail\n' 0 >"${_late_nul}"
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert-not-binary "$2"' \
         _ "${COMMON_LIB}" "${_plain}"
     assert_success
     refute_stderr
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert-not-binary "$2"' \
         _ "${COMMON_LIB}" "${_empty}"
     assert_success
     refute_stderr
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert-not-binary "$2"' \
         _ "${COMMON_LIB}" "${_crypt}"
     assert_failure
     assert_stderr --partial "binary"
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert-not-binary "$2"' \
         _ "${COMMON_LIB}" "${_late_nul}"
     assert_failure
     assert_stderr --partial "binary"
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert_not_binary "$2"' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::assert-not-binary "$2"' \
         _ "${COMMON_LIB}" "${BATS_TEST_TMPDIR}/missing.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -631,7 +631,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::register_temp_file "$2" "$3"
+        restic-fleet::config::register-temp-file "$2" "$3"
         BACKUP_TEMP_FILES+=("/" "" "$4")
         _config::cleanup_temp_files
         _config::cleanup_temp_files
@@ -644,7 +644,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         _config::install_temp_cleanup_trap
-        restic-fleet::config::register_temp_file "$2"
+        restic-fleet::config::register-temp-file "$2"
         exit 7
     ' _ "${CONFIG_LIB}" "${_f2}"
     assert_failure 7
@@ -869,42 +869,42 @@ EOF
             source "$1"
             printf "PLAT_LINUX=%s\n" "$(
                 MOCK_UNAME_S="Linux" RESTIC_FLEET_OS_OVERRIDE="Darwin" RESTIC_FLEET_DSM_VERSION_FILE="$2" \
-                    restic-fleet::common::detect_platform
+                    restic-fleet::common::detect-platform
             )"
             printf "PLAT_DARWIN=%s\n" "$(
                 MOCK_UNAME_S="Darwin" RESTIC_FLEET_OS_OVERRIDE="Linux" RESTIC_FLEET_DSM_VERSION_FILE="$2" \
-                    restic-fleet::common::detect_platform
+                    restic-fleet::common::detect-platform
             )"
             printf "PLAT_DSM=%s\n" "$(
                 MOCK_UNAME_S="Linux" RESTIC_FLEET_OS_OVERRIDE="Darwin" RESTIC_FLEET_DSM_VERSION_FILE="$3" \
-                    restic-fleet::common::detect_platform
+                    restic-fleet::common::detect-platform
             )"
             printf "PLAT_ERR=%s\n" "$(
                 MOCK_UNAME_EXIT=1 RESTIC_FLEET_OS_OVERRIDE="Linux" RESTIC_FLEET_DSM_VERSION_FILE="$2" \
-                    restic-fleet::common::detect_platform
+                    restic-fleet::common::detect-platform
             )"
             printf "HOST_OVERRIDE=%s\n" "$(
                 unset BACKUP_HOST_NAME
                 REPO_HOST_NAME="explicit-node" MOCK_HOSTNAME="node1.example.com" \
-                    restic-fleet::common::host_name
+                    restic-fleet::common::host-name
             )"
             printf "HOST_PRIMARY=%s\n" "$(
                 unset BACKUP_HOST_NAME
                 REPO_HOST_NAME="" MOCK_HOSTNAME="node1.example.com" \
                     RESTIC_FLEET_HOSTNAME_OVERRIDE="ignored.example.com" \
-                    restic-fleet::common::host_name
+                    restic-fleet::common::host-name
             )"
             printf "HOST_FALLBACK=%s\n" "$(
                 unset BACKUP_HOST_NAME
                 REPO_HOST_NAME="" MOCK_HOSTNAME_EXIT=1 MOCK_UNAME_N="fallback-box.example.org" \
                     RESTIC_FLEET_HOSTNAME_OVERRIDE="ignored.example.com" \
-                    restic-fleet::common::host_name
+                    restic-fleet::common::host-name
             )"
             printf "HOST_EMPTY=%s\n" "$(
                 unset BACKUP_HOST_NAME
                 REPO_HOST_NAME="" MOCK_HOSTNAME_EXIT=1 MOCK_UNAME_EXIT=1 \
                     RESTIC_FLEET_HOSTNAME_OVERRIDE="ignored.example.com" \
-                    restic-fleet::common::host_name
+                    restic-fleet::common::host-name
             )"
         ' _ "${COMMON_LIB}" "${_no_dsm}" "${_dsm_ver}"
 
@@ -931,7 +931,7 @@ EOF
         assert_stderr --partial "ERROR:"
 
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::mqtt::resolve_args "$2"' _ "${MQTT_LIB}" "${_arg}"
+            'source "$1"; restic-fleet::mqtt::resolve-args "$2"' _ "${MQTT_LIB}" "${_arg}"
         assert_failure
         assert_stderr --partial "ERROR:"
     done
@@ -945,7 +945,7 @@ EOF
         MQTT_INSECURE="true" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::mqtt::resolve_args
+            restic-fleet::mqtt::resolve-args
             for _a in "${MQTT_ARGS[@]}"; do printf "[%s]" "${_a}"; done
             printf "\n"
         ' _ "${MQTT_LIB}"
@@ -956,13 +956,13 @@ EOF
     local _bad_client
     for _bad_client in "" "restic" "../mosquitto_pub"; do
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::mqtt::run_client "$2"' _ "${MQTT_LIB}" "${_bad_client}"
+            'source "$1"; restic-fleet::mqtt::run-client "$2"' _ "${MQTT_LIB}" "${_bad_client}"
         assert_failure
         assert_stderr --partial "ERROR:"
     done
 
     run --separate-stderr env -u REPO_MQTT_ENV_FILE -u MQTT_ENV_FILE MQTT_PASSWORD=$'bad\nline' \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::resolve_args' _ "${MQTT_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::mqtt::resolve-args' _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     refute_stderr --partial "bad"
@@ -974,22 +974,22 @@ EOF
         _count_elems() { printf "%d" "$#"; }
 
         unset RESTIC_ARGS_UNSET
-        restic-fleet::common::require_array RESTIC_ARGS_UNSET
+        restic-fleet::common::require-array RESTIC_ARGS_UNSET
         printf "unset=%s\n" "$(_count_elems ${RESTIC_ARGS_UNSET[@]+"${RESTIC_ARGS_UNSET[@]}"})"
 
         declare DECL_UNSET
         export EXP_UNSET
         declare -a ARR_DECL_UNSET
-        restic-fleet::common::require_array DECL_UNSET
-        restic-fleet::common::require_array EXP_UNSET
-        restic-fleet::common::require_array ARR_DECL_UNSET
+        restic-fleet::common::require-array DECL_UNSET
+        restic-fleet::common::require-array EXP_UNSET
+        restic-fleet::common::require-array ARR_DECL_UNSET
         printf "decl=%s|%s|%s\n" \
             "$(_count_elems ${DECL_UNSET[@]+"${DECL_UNSET[@]}"})" \
             "$(_count_elems ${EXP_UNSET[@]+"${EXP_UNSET[@]}"})" \
             "$(_count_elems ${ARR_DECL_UNSET[@]+"${ARR_DECL_UNSET[@]}"})"
 
         RESTIC_ARGS_EMPTY=()
-        restic-fleet::common::require_array RESTIC_ARGS_EMPTY
+        restic-fleet::common::require-array RESTIC_ARGS_EMPTY
         printf "empty=%s\n" "$(_count_elems ${RESTIC_ARGS_EMPTY[@]+"${RESTIC_ARGS_EMPTY[@]}"})"
 
         RESTIC_ARGS_BACKUP=(
@@ -998,7 +998,7 @@ EOF
             "--exclude=*.tmp"
             ""
         )
-        restic-fleet::common::require_array RESTIC_ARGS_BACKUP
+        restic-fleet::common::require-array RESTIC_ARGS_BACKUP
         _copied=(${RESTIC_ARGS_BACKUP[@]+"${RESTIC_ARGS_BACKUP[@]}"})
         printf "len=%d\n" "${#_copied[@]}"
         for _item in "${_copied[@]}"; do
@@ -1008,8 +1008,8 @@ EOF
         SPARSE_ARGS=([2]="first item" [5]="second item")
         declare -ar RO_ARGS=("/srv/my data")
         shopt -s nocasematch
-        restic-fleet::common::require_array SPARSE_ARGS
-        restic-fleet::common::require_array RO_ARGS
+        restic-fleet::common::require-array SPARSE_ARGS
+        restic-fleet::common::require-array RO_ARGS
         _sparse_copied=(${SPARSE_ARGS[@]+"${SPARSE_ARGS[@]}"})
         printf "sparse=%d:%s|%s\n" "${#_sparse_copied[@]}" "${_sparse_copied[0]}" "${_sparse_copied[1]}"
         printf "ro=%d:%s\n" "${#RO_ARGS[@]}" "${RO_ARGS[0]}"
@@ -1037,8 +1037,8 @@ EOF
 
         RESTIC_ARGS_CHECK=""
         export RESTIC_ARGS_PRUNE_CMD=""
-        restic-fleet::common::require_array RESTIC_ARGS_CHECK
-        restic-fleet::common::require_array RESTIC_ARGS_PRUNE_CMD
+        restic-fleet::common::require-array RESTIC_ARGS_CHECK
+        restic-fleet::common::require-array RESTIC_ARGS_PRUNE_CMD
         printf "check=%s:%s\n" \
             "${RESTIC_ARGS_CHECK+set}" "$(_count_elems ${RESTIC_ARGS_CHECK[@]+"${RESTIC_ARGS_CHECK[@]}"})"
         printf "prune=%s:%s\n" \
@@ -1051,7 +1051,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         RESTIC_ARGS_BACKUP="--verbose /Users/alice/My Documents"
-        restic-fleet::common::require_array RESTIC_ARGS_BACKUP
+        restic-fleet::common::require-array RESTIC_ARGS_BACKUP
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1061,7 +1061,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         RESTIC_ARGS_COPY="   "
-        restic-fleet::common::require_array RESTIC_ARGS_COPY
+        restic-fleet::common::require-array RESTIC_ARGS_COPY
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1070,7 +1070,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         readonly RO_EMPTY=""
-        restic-fleet::common::require_array RO_EMPTY
+        restic-fleet::common::require-array RO_EMPTY
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1079,7 +1079,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         declare -A ASSOC_ARGS=([target]="/Users/alice/My Documents")
-        restic-fleet::common::require_array ASSOC_ARGS
+        restic-fleet::common::require-array ASSOC_ARGS
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1088,7 +1088,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         declare -A ASSOC_EMPTY=()
-        restic-fleet::common::require_array ASSOC_EMPTY
+        restic-fleet::common::require-array ASSOC_EMPTY
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1098,13 +1098,13 @@ EOF
         source "$1"
         declare -A ASSOC_ZERO=([0]="")
         shopt -s nocasematch
-        restic-fleet::common::require_array ASSOC_ZERO
+        restic-fleet::common::require-array ASSOC_ZERO
     ' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     assert_stderr --partial "ASSOC_ZERO=("
 
-    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::require_array' \
+    run --separate-stderr "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::require-array' \
         _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1112,13 +1112,13 @@ EOF
     local _bad_name
     for _bad_name in "" "1BAD" "ARR[0]" "-v"; do
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::require_array "$2"' _ "${COMMON_LIB}" "${_bad_name}"
+            'source "$1"; restic-fleet::common::require-array "$2"' _ "${COMMON_LIB}" "${_bad_name}"
         assert_failure
         assert_stderr --partial "ERROR:"
     done
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::require_array "GOOD_ARR" "EXTRA"' _ "${COMMON_LIB}"
+        'source "$1"; restic-fleet::common::require-array "GOOD_ARR" "EXTRA"' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 }
@@ -1136,12 +1136,12 @@ EOF
 
     # 1. Invalid arguments and missing files fail closed
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "" secret' _ "${COMMON_LIB}"
+        'source "$1"; restic-fleet::common::check-file-perms "" secret' _ "${COMMON_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" bogus' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" bogus' \
         _ "${COMMON_LIB}" "${_safe_dir}/missing.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1154,13 +1154,13 @@ EOF
     chmod 0600 "${_safe_dir}/.env.restic.primary"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret extra' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret extra' \
         _ "${COMMON_LIB}" "${_safe_dir}/.env.restic.primary"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}/does-not-exist.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1207,7 +1207,7 @@ RESTIC_REPOSITORY="s3:https://example.com/primary"
 EOF
         chmod 0600 "${_bad_dir}/.env.restic.primary"
         run --separate-stderr "${BASH}" -euo pipefail -c \
-            'source "$1"; restic-fleet::common::source_env_file "$2"' \
+            'source "$1"; restic-fleet::common::source-env-file "$2"' \
             _ "${COMMON_LIB}" "${_bad_dir}/.env.restic.primary"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -1245,7 +1245,7 @@ EOF
     # 6. Symlink to a world-writable target and bare leading-dash world-writable filename fail closed
     ln -s "${_safe_dir}/.env.mqtt.ww" "${_safe_dir}/link-to-ww.env"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}/link-to-ww.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1253,7 +1253,7 @@ EOF
     cp "${_safe_dir}/.env.mqtt.ww" "${_safe_dir}/-dash-ww.env"
     chmod 0666 "${_safe_dir}/-dash-ww.env"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; cd "$2"; restic-fleet::common::check_file_perms "-dash-ww.env" secret' \
+        'source "$1"; cd "$2"; restic-fleet::common::check-file-perms "-dash-ww.env" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1279,7 +1279,7 @@ EOF
     chmod 0644 "${_cfg_dir}/.conf.backup.srv"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::source_env_file "$2/.env.restic.primary"
+        restic-fleet::common::source-env-file "$2/.env.restic.primary"
         printf "%s\n" "${RESTIC_REPOSITORY}"
     ' _ "${COMMON_LIB}" "${_cfg_dir}"
     assert_success
@@ -1303,7 +1303,7 @@ EOF
     chmod 0600 "${_gw_dir}/.env.restic.primary"
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::source_env_file "$2/.env.restic.primary"
+        restic-fleet::common::source-env-file "$2/.env.restic.primary"
         printf "%s\n" "${RESTIC_REPOSITORY}"
     ' _ "${COMMON_LIB}" "${_gw_dir}"
     assert_success
@@ -1336,7 +1336,7 @@ EOF
 
         run --separate-stderr "${BASH}" -euo pipefail -c '
             source "$1"
-            declare -F restic-fleet::common::check_file_perms >/dev/null
+            declare -F restic-fleet::common::check-file-perms >/dev/null
             _config::init backup --config-dir "$2" --instance "srv-primary"
             _config::init copy \
                 --env-file "$2/.env.restic.secondary" \
@@ -1352,7 +1352,7 @@ EOF
     cp "${_dir_700}/.env.restic.primary" "${_dir_700}/-safe.env"
     chmod 0600 "${_dir_700}/-safe.env"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; cd "$2"; restic-fleet::common::check_file_perms "-safe.env" secret' \
+        'source "$1"; cd "$2"; restic-fleet::common::check-file-perms "-safe.env" secret' \
         _ "${COMMON_LIB}" "${_dir_700}"
     assert_success
     refute_stderr
@@ -1378,7 +1378,7 @@ EOF
         chmod "${_mode}" "${_cfg_dir}/.env.restic.primary"
         run --separate-stderr "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::source_env_file "$2/.env.restic.primary"
+            restic-fleet::common::source-env-file "$2/.env.restic.primary"
             printf "%s:%s\n" "$3" "${RESTIC_REPOSITORY}"
         ' _ "${COMMON_LIB}" "${_cfg_dir}" "${_mode}"
         assert_success
@@ -1435,7 +1435,7 @@ EOF
     # Symlink to a 0640 secret file inspects the target mode and warns
     chmod 0640 "${_store_dir}/primary.secret"
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2/.env.restic.primary" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2/.env.restic.primary" secret' \
         _ "${COMMON_LIB}" "${_cfg_dir}"
     assert_success
     assert_stderr --partial "Warning:"
@@ -1471,7 +1471,7 @@ EOF
 
     # 1. Symlink in 0700 dir pointing to a 0600 file inside a 0777 dir is rejected
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}/link-to-ww-dir.env"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -1488,13 +1488,13 @@ EOF
     chmod 0755 "${_mock_bin}/id"
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}/safe.env"
     assert_failure
     assert_stderr --partial "owner"
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::common::check_file_perms "$2" secret' \
+        'source "$1"; restic-fleet::common::check-file-perms "$2" secret' \
         _ "${COMMON_LIB}" "${_safe_dir}/link-to-gw-dir.env"
     assert_failure
     assert_stderr --partial "owner"
@@ -1545,7 +1545,7 @@ EOF
     run --separate-stderr env -u MQTT_ENABLED -u MQTT_ENV_FILE MQTT_PASSWORD="pre-exported-secret" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::source_env_file "$2/.env.restic.primary"
+            restic-fleet::common::source-env-file "$2/.env.restic.primary"
             _child1="$("$3" -c '\''printf "%s|%s|%s" \
                 "${RESTIC_REPOSITORY:-}" "${RESTIC_PASSWORD:-}" "${MQTT_PASSWORD+set}"'\'')"
             printf "REPO=%s||%s\n" "${MQTT_PASSWORD}" "${_child1}"
@@ -1953,7 +1953,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
-        restic-fleet::common::assert_not_binary "-plain.env"
+        restic-fleet::common::assert-not-binary "-plain.env"
     ' _ "${COMMON_LIB}" "${_work}"
     assert_success
     refute_output
@@ -1963,7 +1963,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         cd "$2"
-        restic-fleet::common::assert_not_binary "-encrypted.env"
+        restic-fleet::common::assert-not-binary "-encrypted.env"
     ' _ "${COMMON_LIB}" "${_work}"
     assert_failure 1
     assert_stderr --partial "binary"
@@ -2016,14 +2016,14 @@ EOF
 
     run --separate-stderr env \
         MQTT_PASSWORD="preexported-secret" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::source_env_file "$2"' \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::common::source-env-file "$2"' \
         _ "${COMMON_LIB}" "${_env_file}"
     assert_success
     refute_stderr
     assert_output "SEEN="
 }
 
-@test "common-config: Verify restic-fleet::common::dir_not_world_writable checks dirs and symlinks safely" {
+@test "common-config: Verify restic-fleet::common::dir-not-world-writable checks dirs and symlinks safely" {
     local _safe_dir="${BATS_TEST_TMPDIR}/safe-dir"
     local _ww_dir="${BATS_TEST_TMPDIR}/ww-dir"
     local _link_safe="${BATS_TEST_TMPDIR}/link-safe"
@@ -2041,7 +2041,7 @@ EOF
         source "$1"
         _check() {
             local _label="$1" _path="$2"
-            if restic-fleet::common::dir_not_world_writable "${_path}"; then
+            if restic-fleet::common::dir-not-world-writable "${_path}"; then
                 printf "%s=0\n" "${_label}"
             else
                 printf "%s=1\n" "${_label}"
@@ -2073,7 +2073,7 @@ rel_ww=1
 EOF
 }
 
-@test "common-config: Verify restic-fleet::common::run_with_scrubbed_env isolates secrets and preserves contract" {
+@test "common-config: Verify restic-fleet::common::run-with-scrubbed-env isolates secrets and preserves contract" {
     local _probe="${BATS_TEST_TMPDIR}/probe-env.sh"
     write_exec "${_probe}" <<EOF
 #!${BASH}
@@ -2099,7 +2099,7 @@ EOF
         RESTIC_PASSWORD="target-pw" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::run_with_scrubbed_env "$2" "arg one" "arg two"
+            restic-fleet::common::run-with-scrubbed-env "$2" "arg one" "arg two"
             printf "PARENT=%s|%s|%s|%s|%s\n" \
                 "${MQTT_PASSWORD}" "${RESTIC_FROM_PASSWORD}" "${RESTIC_FROM_PASSWORD_FILE}" \
                 "${RESTIC_FROM_PASSWORD_COMMAND}" "${RESTIC_FROM_KEY_HINT}"
@@ -2117,7 +2117,7 @@ EOF
     run --separate-stderr env MOCK_PROBE_RC="42" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::run_with_scrubbed_env "$2" "a" "b"
+            restic-fleet::common::run-with-scrubbed-env "$2" "a" "b"
         ' _ "${COMMON_LIB}" "${_probe}"
     assert_failure 42
     refute_stderr
@@ -2125,13 +2125,13 @@ EOF
     # 3. Missing command fails non-zero
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::run_with_scrubbed_env
+        restic-fleet::common::run-with-scrubbed-env
     ' _ "${COMMON_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
 }
 
-@test "common-config: Verify restic-fleet::common::require_cmd accepts multiple commands and fails fast on missing" {
+@test "common-config: Verify restic-fleet::common::require-cmd accepts multiple commands and fails fast on missing" {
     local _mock_bin="${BATS_TEST_TMPDIR}/req-cmd-bin"
     write_exec "${_mock_bin}/stub-tool" <<EOF
 #!${BASH}
@@ -2142,7 +2142,7 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::require_cmd bash stub-tool
+            restic-fleet::common::require-cmd bash stub-tool
             printf "REQ_OK\n"
         ' _ "${COMMON_LIB}"
     assert_success
@@ -2153,7 +2153,7 @@ EOF
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::require_cmd bash missing-cmd-xyz stub-tool
+            restic-fleet::common::require-cmd bash missing-cmd-xyz stub-tool
         ' _ "${COMMON_LIB}"
     assert_failure 1
     assert_stderr --partial "'missing-cmd-xyz' command not found"
@@ -2161,20 +2161,20 @@ EOF
     # 3. Zero arguments fail exit 1 with stderr error
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::require_cmd
+        restic-fleet::common::require-cmd
     ' _ "${COMMON_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
 }
 
-@test "common-config: Verify restic-fleet::config::derive_env_name strips env prefixes and preserves dotted names" {
+@test "common-config: Verify restic-fleet::config::derive-env-name strips env prefixes and preserves dotted names" {
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        printf "1=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.restic.primary)"
-        printf "2=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.restic.s3.prod)"
-        printf "3=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.env.foo)"
-        printf "4=%s\n" "$(restic-fleet::config::derive_env_name /cfg/bar.env)"
-        printf "5=%s\n" "$(restic-fleet::config::derive_env_name /cfg/.baz)"
+        printf "1=%s\n" "$(restic-fleet::config::derive-env-name /cfg/.env.restic.primary)"
+        printf "2=%s\n" "$(restic-fleet::config::derive-env-name /cfg/.env.restic.s3.prod)"
+        printf "3=%s\n" "$(restic-fleet::config::derive-env-name /cfg/.env.foo)"
+        printf "4=%s\n" "$(restic-fleet::config::derive-env-name /cfg/bar.env)"
+        printf "5=%s\n" "$(restic-fleet::config::derive-env-name /cfg/.baz)"
         printf "6=%s\n" "$(_config::derive_env_name /cfg/.env.restic.legacy)"
     ' _ "${CONFIG_LIB}"
     assert_success
@@ -2190,7 +2190,7 @@ EOF
 
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::config::derive_env_name ""
+        restic-fleet::config::derive-env-name ""
     ' _ "${CONFIG_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
@@ -2303,7 +2303,7 @@ EOF
     # 1. source_env_file returns 0 even when env declares local exit_code=99, and drops all locals
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::source_env_file "$2" "outer error"
+        restic-fleet::common::source-env-file "$2" "outer error"
         printf "repo=%s\n" "${RESTIC_REPOSITORY}"
         for _v in file err_msg had_allexport exit_code _arr; do
             if [[ -n "${!_v+x}" ]]; then
@@ -2319,7 +2319,7 @@ EOF
     # 2. source_env_file preserves non-zero return and outer err_msg even when env declares local err_msg
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        restic-fleet::common::source_env_file "$2" "outer error"
+        restic-fleet::common::source-env-file "$2" "outer error"
     ' _ "${CONFIG_LIB}" "${_cfg}/.env.restic.fail"
     assert_failure 7
     assert_stderr --partial "outer error"
@@ -2371,7 +2371,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             EXISTING_VAR="old"
-            restic-fleet::common::source_env_file "$2"
+            restic-fleet::common::source-env-file "$2"
             "$3" -c '\''
                 for _k in RESTIC_REPOSITORY EXISTING_VAR file MQTT_PASSWORD _priv_secret SECONDS RANDOM IFS; do
                     _v="$(printenv "${_k}" 2>/dev/null || printf "UNSET")"
@@ -2417,7 +2417,7 @@ EOF
             export PRE_EXPORTED_MODIFIED="initial-mod"
             declare -ix PRE_EXPORTED_INT=7
             export EXISTING_EXPORTED="initial-exported"
-            restic-fleet::common::source_env_file "$2"
+            restic-fleet::common::source-env-file "$2"
             "$3" -c '\''
                 for _k in PRE_EXPORTED_SECRET PRE_EXPORTED_MODIFIED PRE_EXPORTED_INT EXISTING_EXPORTED RESTIC_REPOSITORY; do
                     _v="$(printenv "${_k}" 2>/dev/null || printf "UNSET")"

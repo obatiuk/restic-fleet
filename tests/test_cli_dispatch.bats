@@ -62,9 +62,9 @@ setup() {
         [[ "${_RESTIC_FLEET_LOCK_LOADED:-}" == "1" ]]
         for _fn in \
             restic-fleet::common::err \
-            restic-fleet::backup::build_standard_args \
+            restic-fleet::backup::build-standard-args \
             _config::init \
-            restic-fleet::config::register_temp_file \
+            restic-fleet::config::register-temp-file \
             _lock::acquire \
             _lock::release \
             _lock::run_with_lock; do
@@ -169,7 +169,7 @@ EOF
     chmod 0600 "${_cfg}/.env.restic.primary"
 
     cat >"${_cfg}/.conf.backup.srv" <<'EOF'
-restic-fleet::backup::build_standard_args --conf-name srv /srv/app
+restic-fleet::backup::build-standard-args --conf-name srv /srv/app
 EOF
     chmod 0644 "${_cfg}/.conf.backup.srv"
 
@@ -548,7 +548,7 @@ RESTIC_REPOSITORY="sftp:\${_parts[0]}@backup.example.com:/srv/\${_parts[1]}"
 RESTIC_PASSWORD="synthetic-password"
 MQTT_PASSWORD="synthetic-broker-password"
 printf 'temp\n' >"${_tmp_marker}"
-restic-fleet::config::register_temp_file "${_tmp_marker}"
+restic-fleet::config::register-temp-file "${_tmp_marker}"
 EOF
     chmod 0600 "${_cfg}/.env.restic.primary"
 
@@ -827,7 +827,7 @@ EOF
     cat >"${_prefix}/lib/restic-fleet/extensions/custom-ext.sh" <<'EOF'
 # shellcheck shell=bash
 # Summary: Custom test extension
-restic-fleet::custom_ext::help() {
+restic-fleet::custom-ext::help() {
     printf 'Extension: custom-ext\n  Custom callback invoked.\n'
 }
 EOF
@@ -846,7 +846,7 @@ EOF
     run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help bare-ext
     assert_failure 1
     assert_stderr --partial "does not provide help"
-    assert_stderr --partial "restic-fleet::bare_ext::help"
+    assert_stderr --partial "restic-fleet::bare-ext::help"
 
     run --separate-stderr env -u RESTIC_FLEET_LIB_DIR "${_prefix}/bin/restic-fleet" help ../escape
     assert_failure 1

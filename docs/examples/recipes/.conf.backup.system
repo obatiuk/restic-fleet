@@ -49,16 +49,13 @@
 #     if they also need elevated access (or must touch a root-owned cache),
 #     configure REPO_RESTIC_CMD in .env.restic.<env> or set a dedicated cache
 #     directory.
-#   - BACKUP_ARGS_* and REPO_RESTIC_CMD replace legacy RESTIC_ARGS_* and
-#     RESTIC_COMMAND. Built-in restic-fleet::backup::* helpers replace envsubst
-#     and sourcing /etc/os-release.
 
 # Defaults to "none" (retention is opt-in: set "forget" to mark expired
 # snapshots, or "forget-prune" only on single-host repositories).
 # BACKUP_PRUNE_MODE="forget"
 
 # 1. Detect the host OS name and version tags without sourcing host files.
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 
 # 2. Preview included and excluded top-level entries for each target directory.
 #    For /root, pass --home /root so $HOME patterns (and unset XDG_*_HOME
@@ -70,7 +67,7 @@ restic-fleet::backup::preview --sudo /etc "${RESTIC_FLEET_CONFIG_DIR}/lst.exclud
 # 3. Build standard backup, compare, forget, and stats argument arrays using
 #    repeatable --exclude-file flags (appended in order using --iexclude-file).
 local -a _backup_folders=(/root /opt /etc)
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name system \
     --exclude-file "${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.root" \
     --exclude-file "${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.opt" \

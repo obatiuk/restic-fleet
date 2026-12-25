@@ -4,6 +4,10 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Remove unused scheduler stats helpers and stage OpenWrt LuCI session cookies in private exit-cleaned files instead
+  of exporting them
+- Standardize all public shell helper and extension function names to kebab-case segments (matching hyphenated
+  extension filenames) and allow kebab-case callback names in the hook registry
 - Add project-local AST search and shell inspection tooling with checksum-verified bootstrapping, extensionless file
   mapping, and refactor drift checks
 - List installed extensions in top-level help from header summaries without sourcing them and display per-extension

@@ -94,17 +94,17 @@ restic-fleet::hooks::inspect() {
     local _has_pre=0 _has_post=0 _line="" _key="" _val=""
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
         _line="${_line%$'\r'}"
-        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        _line="$(restic-fleet::common::trim-ws "${_line}")"
         case "${_line}" in
             "" | "#"*) continue ;;
-            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim-ws "${_line#export}")" ;;
         esac
         case "${_line}" in
             REPO_PREFLIGHT_CMD=* | REPO_POST_VERIFY_CMD=*) ;;
             *) continue ;;
         esac
         _key="${_line%%=*}"
-        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="$(restic-fleet::common::trim-ws "${_line#*=}")"
         if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
             _val="${_val:1:${#_val}-2}"
         elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
@@ -130,7 +130,7 @@ restic-fleet::hooks::inspect() {
 # spawning the child shell while keeping target RESTIC_* variables exported.
 _hooks::exec_scoped_cmd() {
     local cmd="$1"
-    restic-fleet::common::run_with_scrubbed_env "${BASH:-bash}" -c "${cmd}"
+    restic-fleet::common::run-with-scrubbed-env "${BASH:-bash}" -c "${cmd}"
 }
 
 # Run an optional shell command via "${BASH:-bash} -c" in a secret-scoped subshell.
@@ -162,9 +162,9 @@ _hooks::preflight_cmd() {
     fi
     if [[ -n "${REPO_PREFLIGHT_CMD:-}" ]]; then
         local _t0="${SECONDS}"
-        restic-fleet::common::log_verbose --scope "gate::custom" "hooks: running pre-flight command..."
+        restic-fleet::common::log-verbose --scope "gate::custom" "hooks: running pre-flight command..."
         _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}" || return $?
-        restic-fleet::common::log_verbose --scope "gate::custom" "hooks: exit 0 ($((SECONDS - _t0))s)"
+        restic-fleet::common::log-verbose --scope "gate::custom" "hooks: exit 0 ($((SECONDS - _t0))s)"
     fi
     return 0
 }
@@ -181,9 +181,9 @@ _hooks::post_verify() {
     fi
     if [[ -n "${REPO_POST_VERIFY_CMD:-}" ]]; then
         local _t0="${SECONDS}"
-        restic-fleet::common::log_verbose --scope "phase::verify" "hooks: running post-verify command..."
+        restic-fleet::common::log-verbose --scope "phase::verify" "hooks: running post-verify command..."
         _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}" || return $?
-        restic-fleet::common::log_verbose --scope "phase::verify" "hooks: post-verify exit 0 ($((SECONDS - _t0))s)"
+        restic-fleet::common::log-verbose --scope "phase::verify" "hooks: post-verify exit 0 ($((SECONDS - _t0))s)"
     fi
     return 0
 }

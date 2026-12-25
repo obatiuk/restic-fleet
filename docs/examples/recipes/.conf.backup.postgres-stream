@@ -28,9 +28,9 @@
 
 # Plain uncompressed SQL lets Restic deduplicate unchanged blocks across snapshots.
 local _host_name
-_host_name="$(restic-fleet::common::host_name)" || return 1
-restic-fleet::backup::detect_os_tags || return 1
-restic-fleet::backup::build_standard_args --conf-name postgres-stream || return 1
+_host_name="$(restic-fleet::common::host-name)" || return 1
+restic-fleet::backup::detect-os-tags || return 1
+restic-fleet::backup::build-standard-args --conf-name postgres-stream || return 1
 
 BACKUP_ARGS_BACKUP+=(
     --stdin-filename "postgres-${_host_name}-all.sql"

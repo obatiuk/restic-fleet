@@ -19,14 +19,14 @@ local -a _backup_targets=(/srv)
 local -a _preview_args=(/srv "${_exclude_file}")
 
 # 1. Detect Synology DSM version (for example `dsm` and `dsm:7.3`) for automatic snapshot tagging.
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 
 # Optional: export a fresh Synology DSM system configuration archive (.dss) into a private 0700 staging dir.
 # `synoconfbkp export` requires root; remove this optional block if running unprivileged.
 # Keeping a stable directory under /run (when run as root) avoids /tmp exposure and keeps snapshot paths stable.
 if command -v synoconfbkp >/dev/null 2>&1; then
     local _host_name
-    _host_name="$(restic-fleet::common::host_name)" || return 1
+    _host_name="$(restic-fleet::common::host-name)" || return 1
     local _dsm_ver="${BACKUP_TAG_OS_VERSION#*:}"
     local _dsm_build
     _dsm_build="$(awk -F= '$1 == "buildnumber" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' /etc/VERSION)" ||
@@ -34,7 +34,7 @@ if command -v synoconfbkp >/dev/null 2>&1; then
     _dsm_ver="${_dsm_ver:-unknown}"
     _dsm_build="${_dsm_build:-unknown}"
 
-    restic-fleet::backup::create_stage_dir dsm-confbkp || return 1
+    restic-fleet::backup::create-stage-dir dsm-confbkp || return 1
 
     local _dss_export="${BACKUP_STAGE_DIR}/${_host_name}-${BACKUP_TAG_OS_NAME}-${_dsm_ver}-${_dsm_build}-confbkp.dss"
     rm -f -- "${_dss_export}" || return 1
@@ -48,7 +48,7 @@ fi
 restic-fleet::backup::preview "${_preview_args[@]}" || return 1
 
 # 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `srv`.
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name srv \
     --exclude-file "${_exclude_file}" \
     "${_backup_targets[@]}" || return 1

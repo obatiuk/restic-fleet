@@ -631,7 +631,7 @@ EOF
             REPO_LOCK_FILE="$5"
             _lock::install_exit_trap
             _lock::acquire
-            restic-fleet::config::register_temp_file "$3"
+            restic-fleet::config::register-temp-file "$3"
             exit 0
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp0}" "${_cb0}" "${BATS_TEST_TMPDIR}/exit0.lock"
     assert_success
@@ -656,7 +656,7 @@ EOF
             REPO_LOCK_FILE="$5"
             _lock::install_exit_trap
             _lock::acquire
-            restic-fleet::config::register_temp_file "$3"
+            restic-fleet::config::register-temp-file "$3"
             exit 11
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp11}" "${_cb11}" "${BATS_TEST_TMPDIR}/exit11.lock"
     assert_failure 11
@@ -696,7 +696,7 @@ EOF
             REPO_LOCK_FILE="${_lock_path}"
             _lock::install_exit_trap
             _lock::acquire
-            restic-fleet::config::register_temp_file "$3"
+            restic-fleet::config::register-temp-file "$3"
             exit 3
         ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_lock_file}"
     assert_failure 3
@@ -814,7 +814,7 @@ EOF
                 }
                 RESTIC_EXIT_CALLBACK="_on_sig_exit"
                 _lock::install_exit_trap
-                restic-fleet::config::register_temp_file "$3"
+                restic-fleet::config::register-temp-file "$3"
                 cat <"$6" >/dev/null 3>&- &
                 _wait_pid=$!
                 printf "%s\n" "${BASHPID}" >"$5"
@@ -1168,7 +1168,7 @@ EOF
             _lock::acquire
             _saved_fd="${RESTIC_LOCK_FD}"
             # Verify run_with_scrubbed_env closes lock FD and unsets lock vars in child
-            restic-fleet::common::run_with_scrubbed_env "${BASH}" -c '\''
+            restic-fleet::common::run-with-scrubbed-env "${BASH}" -c '\''
                 printf "ENV=%s|%s|%s\n" \
                     "${RESTIC_LOCK_FD:-<unset>}" \
                     "${_RESTIC_LOCK_OWNER_PID:-<unset>}" \

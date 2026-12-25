@@ -96,14 +96,14 @@ EOF
             ! declare -F restic-fleet::common::resolve_mqtt_args >/dev/null
             ! declare -F restic-fleet::common::run_mosquitto_client >/dev/null
             declare -F _mqtt::load_env >/dev/null
-            declare -F restic-fleet::mqtt::resolve_args >/dev/null
-            declare -F restic-fleet::mqtt::run_client >/dev/null
+            declare -F restic-fleet::mqtt::resolve-args >/dev/null
+            declare -F restic-fleet::mqtt::run-client >/dev/null
             declare -F restic-fleet::mqtt::init >/dev/null
             declare -F restic-fleet::mqtt::publish >/dev/null
-            declare -F restic-fleet::mqtt::build_repo_discovery >/dev/null
-            declare -F restic-fleet::mqtt::build_backup_discovery >/dev/null
-            declare -F restic-fleet::common::host_name >/dev/null
-            declare -F restic-fleet::common::origin_name >/dev/null
+            declare -F restic-fleet::mqtt::build-repo-discovery >/dev/null
+            declare -F restic-fleet::mqtt::build-backup-discovery >/dev/null
+            declare -F restic-fleet::common::host-name >/dev/null
+            declare -F restic-fleet::common::origin-name >/dev/null
             printf "DEFAULT=%s\n" "${REPO_MQTT_ENABLED}"
             REPO_MQTT_ENV_FILE="/nonexistent/missing.env"
             restic-fleet::mqtt::init
@@ -328,33 +328,33 @@ EOF
         source "$1"
         printf "FQDN=%s\n" "$(
             REPO_HOST_NAME="" MOCK_HOSTNAME="myhost.example.com" \
-                restic-fleet::common::host_name
+                restic-fleet::common::host-name
         )"
         printf "SHORT=%s\n" "$(
             REPO_HOST_NAME="" MOCK_HOSTNAME="workstation" \
-                restic-fleet::common::host_name
+                restic-fleet::common::host-name
         )"
         printf "OVERRIDE=%s\n" "$(
             REPO_HOST_NAME="custom-host" MOCK_HOSTNAME="ignored.example.com" \
-                restic-fleet::common::host_name
+                restic-fleet::common::host-name
         )"
         printf "DARWIN=%s\n" "$(
             MQTT_ORIGIN_NAME="" MOCK_UNAME_S="Darwin" \
-                restic-fleet::common::origin_name
+                restic-fleet::common::origin-name
         )"
         printf "LINUX=%s\n" "$(
             MQTT_ORIGIN_NAME="" MOCK_UNAME_S="Linux" \
                 RESTIC_FLEET_DSM_VERSION_FILE="/nonexistent/VERSION" \
-                restic-fleet::common::origin_name
+                restic-fleet::common::origin-name
         )"
         printf "SYNOLOGY=%s\n" "$(
             MQTT_ORIGIN_NAME="" MOCK_UNAME_S="Linux" \
                 RESTIC_FLEET_DSM_VERSION_FILE="$2" \
-                restic-fleet::common::origin_name
+                restic-fleet::common::origin-name
         )"
         printf "ORIGIN_OVR=%s\n" "$(
             MQTT_ORIGIN_NAME="custom-sched" MOCK_UNAME_S="Darwin" \
-                restic-fleet::common::origin_name
+                restic-fleet::common::origin-name
         )"
     ' _ "${MQTT_LIB}" "${_dsm_ver}"
 
@@ -816,7 +816,7 @@ EOF
             _common::load_optional_libs "$2"
             _mqtt::preflight
             _mqtt::preflight
-            restic-fleet::mqtt::resolve_args
+            restic-fleet::mqtt::resolve-args
             _mqtt::load_env
         ' _ "${REPO_ROOT}/src/bin/restic-fleet" "${REPO_ROOT}/src/lib/extensions"
     assert_success
@@ -833,8 +833,8 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1/mqtt.sh"
             _mqtt::load_env
-            restic-fleet::mqtt::resolve_args
-            restic-fleet::mqtt::resolve_args
+            restic-fleet::mqtt::resolve-args
+            restic-fleet::mqtt::resolve-args
         ' _ "${REPO_ROOT}/src/lib/extensions"
     assert_success
     assert_stderr --partial "Warning:"
@@ -850,7 +850,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             _mqtt::load_env
-            restic-fleet::mqtt::resolve_args
+            restic-fleet::mqtt::resolve-args
             restic-fleet::mqtt::init
             _mqtt::preflight
         ' _ "${MQTT_LIB}"

@@ -104,18 +104,18 @@ restic-fleet::notify::inspect() {
     local _backends="" _line="" _val=""
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
         _line="${_line%$'\r'}"
-        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        _line="$(restic-fleet::common::trim-ws "${_line}")"
         case "${_line}" in
             "" | "#"*) continue ;;
-            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim-ws "${_line#export}")" ;;
         esac
         case "${_line}" in
             REPO_NOTIFY_BACKENDS=*) ;;
             *) continue ;;
         esac
-        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="$(restic-fleet::common::trim-ws "${_line#*=}")"
         _val="${_val%%[[:space:]]#*}"
-        _val="$(restic-fleet::common::trim_ws "${_val}")"
+        _val="$(restic-fleet::common::trim-ws "${_val}")"
         if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
             _val="${_val:1:${#_val}-2}"
         elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
@@ -222,8 +222,8 @@ _notify::resolve_synology_bin() {
     local _default_path="$1"
     local _fallback_name="$2"
 
-    restic-fleet::common::resolve_exec "${_default_path}" && return 0
-    restic-fleet::common::resolve_exec "${_fallback_name}" && return 0
+    restic-fleet::common::resolve-exec "${_default_path}" && return 0
+    restic-fleet::common::resolve-exec "${_fallback_name}" && return 0
     return 1
 }
 
@@ -330,7 +330,7 @@ _notify::exec() {
     fi
 
     local _rc=0
-    restic-fleet::common::run_with_scrubbed_env \
+    restic-fleet::common::run-with-scrubbed-env \
         "${_cmd[@]}" "${_severity}" "${_title}" "${_message}" || _rc=$?
     if [[ "${_rc}" -ne 0 ]]; then
         restic-fleet::common::warn "Notification command failed (exit ${_rc})."

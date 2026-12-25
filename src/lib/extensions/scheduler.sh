@@ -102,19 +102,19 @@ EOF
 #   0 on success (including darwin, missing systemctl, or no scheduled match).
 #   1 on missing instance name or unexpected extra arguments.
 #   * Non-zero exit status from systemctl (when both managers fail) or jq.
-restic-fleet::scheduler::next_run() {
+restic-fleet::scheduler::next-run() {
     local _instance="${1:-}"
     if [[ $# -gt 1 ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::scheduler::next_run: ${2:-}"
+        restic-fleet::common::err "Unexpected argument for restic-fleet::scheduler::next-run: ${2:-}"
         return 1
     fi
     if [[ -z "${_instance}" ]]; then
-        restic-fleet::common::err "restic-fleet::scheduler::next_run requires an instance name."
+        restic-fleet::common::err "restic-fleet::scheduler::next-run requires an instance name."
         return 1
     fi
 
     local _platform
-    _platform="$(restic-fleet::common::detect_platform)"
+    _platform="$(restic-fleet::common::detect-platform)"
     case "${_platform}" in
         darwin)
             return 0
@@ -177,7 +177,7 @@ _scheduler::extract_text_earliest() {
     local _line _trimmed _tok _matched _raw_ts _utc _best=""
     local -a _tokens=()
     while IFS= read -r _line; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        _trimmed="$(restic-fleet::common::trim-ws "${_line}")"
         [[ -n "${_trimmed}" ]] || continue
         case "${_trimmed}" in
             n/a | n/a[[:space:]]* | - | -[[:space:]]*)
@@ -251,7 +251,7 @@ _scheduler::extract_json_earliest() {
     local _raw_json="$1"
     local _instance="$2"
     local _trimmed
-    _trimmed="$(restic-fleet::common::trim_ws "${_raw_json}")"
+    _trimmed="$(restic-fleet::common::trim-ws "${_raw_json}")"
     [[ -n "${_trimmed}" ]] || return 0
 
     local _out=""

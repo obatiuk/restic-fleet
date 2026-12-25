@@ -25,12 +25,12 @@ local _pg_container="${POSTGRES_CONTAINER:-postgres}"
 local _pg_user="${POSTGRES_USER:-postgres}"
 local _pg_admin_db="${POSTGRES_DB:-postgres}"
 
-restic-fleet::common::require_cmd "${_container_runtime}" || return 1
+restic-fleet::common::require-cmd "${_container_runtime}" || return 1
 
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 local _host_name
-_host_name="$(restic-fleet::common::host_name)" || return 1
-restic-fleet::backup::build_standard_args --conf-name postgres-podman-stream || return 1
+_host_name="$(restic-fleet::common::host-name)" || return 1
+restic-fleet::backup::build-standard-args --conf-name postgres-podman-stream || return 1
 
 BACKUP_ARGS_BACKUP+=(
     --stdin-filename "postgres-${_host_name}-${_pg_container}-all.sql"

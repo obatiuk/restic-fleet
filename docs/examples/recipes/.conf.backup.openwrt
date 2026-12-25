@@ -28,7 +28,7 @@ local -a _ssh_opts=(
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
 local _router_short="${_router_host#*@}"
 _router_short="${_router_short%%.*}"
-restic-fleet::backup::create_stage_dir "openwrt-${_router_short}" || return 1
+restic-fleet::backup::create-stage-dir "openwrt-${_router_short}" || return 1
 
 # --- 2. Pull router configuration archive and package list ---
 
@@ -47,9 +47,9 @@ ssh "${_ssh_opts[@]}" -- "${_router_host}" \
 
 # --- 3. Build standard Restic arguments ---
 
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 # Passing `-` tells preview that no exclude file is used.
 restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name openwrt \
     "${BACKUP_STAGE_DIR}" || return 1

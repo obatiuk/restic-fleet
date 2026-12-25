@@ -1106,7 +1106,7 @@ EOF
         MOCK_UNAME_S="Darwin" \
         bash -euo pipefail -c '
             source "$1"
-            restic-fleet::scheduler::next_run "srv-primary"
+            restic-fleet::scheduler::next-run "srv-primary"
         ' _ "${SCHEDULER_LIB}"
     assert_success
     refute_output

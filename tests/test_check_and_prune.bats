@@ -1474,15 +1474,18 @@ EOF
         bash -c '
             set -euo pipefail
             source "$1"
-            restic-fleet::common::source_env_file "$2"
+            restic-fleet::common::source-env-file "$2"
             printf "1:%s|%s|%s|%s\n" \
-                "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" \
+                "${RESTIC_FLEET_ENV_NAME:-<unset>}" "${RESTIC_REPOSITORY}" \
                 "${REPO_LOCK_FILE:-<empty>}" "${RESTIC_CACHE_DIR-<unset>}"
-            restic-fleet::common::source_env_file "$3"
-            printf "2:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
-            restic-fleet::common::source_env_file "$4"
-            printf "3:%s|%s|%s\n" "${RESTIC_FLEET_ENV_NAME}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
-            for _v in _env_file_name _derived_env_name _lock_dir _cache_user _lookup_base _secrets_loaded; do
+            restic-fleet::common::source-env-file "$3"
+            printf "2:%s|%s|%s\n" \
+                "${RESTIC_FLEET_ENV_NAME:-<unset>}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
+            restic-fleet::common::source-env-file "$4"
+            printf "3:%s|%s|%s\n" \
+                "${RESTIC_FLEET_ENV_NAME:-<unset>}" "${RESTIC_REPOSITORY}" "${REPO_LOCK_FILE:-<empty>}"
+            for _v in _env_file_name _derived_env_name _env_name _secret_val \
+                _lock_dir _cache_user _lookup_base _secrets_loaded; do
                 if [[ -n "${!_v+x}" ]]; then
                     printf "LEAKED_VAR=%s\n" "${_v}" >&2
                     exit 1
@@ -1501,10 +1504,10 @@ EOF
         "${_keyring_cfg}/.env.restic.s3.prod"
     assert_success
     refute_stderr
-    local _exp="1:primary|rest:https://backup.example.com:8000/alice/primary|<empty>|<unset>"
+    local _exp="1:<unset>|rest:https://backup.example.com:8000/alice/primary|<empty>|<unset>"
     assert_line --index 0 "${_exp}"
-    assert_line --index 1 "2:cloud|rest:https://backup.example.com:8000/alice/cloud|<empty>"
-    assert_line --index 2 "3:s3.prod|rest:https://backup.example.com:8000/alice/s3.prod|<empty>"
+    assert_line --index 1 "2:<unset>|rest:https://backup.example.com:8000/alice/cloud|<empty>"
+    assert_line --index 2 "3:<unset>|rest:https://backup.example.com:8000/alice/s3.prod|<empty>"
 }
 
 @test "check-prune: Verify prune and copy --with-stats run internal stats and ignore RESTIC_STATS_BIN" {

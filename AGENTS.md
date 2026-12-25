@@ -36,6 +36,8 @@ Before finishing any change or committing, run these read-only checks from the r
   Checkpoint verified slices of `<= 3` production files.
 - **Install Outside Git Trees**: Install binaries and libraries into `$(PREFIX)` (`/usr/local` or `~/.local`) with
   `DESTDIR` support; never write generated artifacts into consumer Git working trees.
+- **Public API Naming**: Use `kebab-case` segments for every public `restic-fleet::<module>::<name>` function
+  (including extension modules such as `nm-online`); keep private helpers `_snake_case`.
 - **Mandatory Tool-First Analysis & Refactoring**: When analyzing, editing, or refactoring shell code, always run
   `build/shell-ast.sh` (`symbols`, `calls`, single-file `summary`, `diff`, `json`) for declarations, literal call
   sites, and pure-refactor drift checks, and `.tools/bin/ast-grep` (`sgconfig.yml`; bootstrap via

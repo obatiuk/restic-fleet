@@ -91,7 +91,7 @@ if ! declare -p _SHELL_WORDS >/dev/null 2>&1; then _SHELL_WORDS=(); fi
 #   duplicate XML configuration.
 # Returns:
 #   0 on success, 1 on validation failure.
-restic-fleet::units::launchd::apply_defaults() {
+restic-fleet::units::launchd::apply-defaults() {
     if [[ -z "${SCHED_UNIT_DIR:-}" ]]; then
         case "${SCHED_BACKEND}" in
             launchd-daemon) SCHED_UNIT_DIR="/Library/LaunchDaemons" ;;
@@ -175,7 +175,7 @@ restic-fleet::units::launchd::apply_defaults() {
 #   Writes source-located error messages to stderr on invalid job config.
 # Returns:
 #   0 when all jobs pass validation, 1 on the first error.
-restic-fleet::units::launchd::validate_jobs() {
+restic-fleet::units::launchd::validate-jobs() {
     local -A _seen_keys=()
     local _i _lbl
 
@@ -218,22 +218,6 @@ restic-fleet::units::launchd::validate_jobs() {
         fi
         _seen_keys["${_lbl}"]=1
     done
-}
-
-# Report whether a backup job will invoke `restic-fleet stats` via --with-stats.
-# Used by src/lib/commands/units/manage.sh check to decide whether stats execution is
-# required. True when --with-stats was set on the job, or when neither
-# --with-stats nor --no-with-stats was set and SCHED_STATS_ENABLED is 'true'.
-# Globals:
-#   _JOB_KV_WITH_STATS, SCHED_STATS_ENABLED.
-# Arguments:
-#   $1  Zero-based job index (expected to reference a backup job).
-# Returns:
-#   0 when stats execution is required, 1 otherwise.
-restic-fleet::units::launchd::backup_requires_stats() {
-    local _idx="$1"
-    [[ "${_JOB_KV_WITH_STATS[_idx]}" == "true" ]] ||
-        [[ -z "${_JOB_KV_WITH_STATS[_idx]}" && "${SCHED_STATS_ENABLED}" == "true" ]]
 }
 
 # Render one launchd plist file per declared job into a staging directory.
@@ -371,7 +355,7 @@ restic-fleet::units::launchd::render() {
 #   Writes an error message to stderr on validation failure or missing tool.
 # Returns:
 #   0 when all staged plists are valid, 1 otherwise.
-restic-fleet::units::launchd::validate_staged() {
+restic-fleet::units::launchd::validate-staged() {
     local stage="$1"
     local rel plist
     for rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
@@ -404,7 +388,7 @@ restic-fleet::units::launchd::validate_staged() {
 #   $1  Relative path of the orphaned unit file.
 # Returns:
 #   0 always.
-restic-fleet::units::launchd::disable_orphan_live() {
+restic-fleet::units::launchd::disable-orphan-live() {
     local _rel="$1"
     [[ "${_rel}" == *.plist ]] || return 0
     local _domain
@@ -414,10 +398,10 @@ restic-fleet::units::launchd::disable_orphan_live() {
 
 # Post-install hook required by the manage.sh backend contract.
 # No-op on launchd because there is no global daemon-reload step; jobs are
-# loaded explicitly via enable_live.
+# loaded explicitly via enable-live.
 # Returns:
 #   0 always.
-restic-fleet::units::launchd::post_install_live() {
+restic-fleet::units::launchd::post-install-live() {
     return 0
 }
 
@@ -430,7 +414,7 @@ restic-fleet::units::launchd::post_install_live() {
 # Returns:
 #   0 if all jobs load and enable cleanly, or non-zero from launchctl
 #   bootstrap/enable on failure.
-restic-fleet::units::launchd::enable_live() {
+restic-fleet::units::launchd::enable-live() {
     local _domain _i _label _plist
     _domain="$(_launchd::domain)"
     for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
@@ -449,7 +433,7 @@ restic-fleet::units::launchd::enable_live() {
 #   _TARGET_UNIT_DIR, _JOB_TYPE (and label globals via _launchd::job_label).
 # Returns:
 #   0 always.
-restic-fleet::units::launchd::disable_live() {
+restic-fleet::units::launchd::disable-live() {
     local _domain _i _label _plist
     _domain="$(_launchd::domain)"
     for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
@@ -469,7 +453,7 @@ restic-fleet::units::launchd::disable_live() {
 #   Writes launchctl print output for each job.
 # Returns:
 #   0 if launchctl print succeeds for all jobs, non-zero otherwise.
-restic-fleet::units::launchd::status_live() {
+restic-fleet::units::launchd::status-live() {
     local _domain _i _label
     _domain="$(_launchd::domain)"
     for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
@@ -488,7 +472,7 @@ restic-fleet::units::launchd::status_live() {
 #   $@  Relative paths of unit files being uninstalled.
 # Returns:
 #   0 always.
-restic-fleet::units::launchd::uninstall_live() {
+restic-fleet::units::launchd::uninstall-live() {
     local _domain _r _lbl
     _domain="$(_launchd::domain)"
     for _r in "$@"; do
@@ -503,7 +487,7 @@ restic-fleet::units::launchd::uninstall_live() {
 # No-op on launchd because launchctl needs no global reload after removal.
 # Returns:
 #   0 always.
-restic-fleet::units::launchd::post_uninstall_live() {
+restic-fleet::units::launchd::post-uninstall-live() {
     return 0
 }
 
@@ -671,7 +655,7 @@ _launchd::cal_entry() {
 _launchd::render_cal_dict_xml() {
     local _expr="$1" _indent="$2"
     local _trimmed _body="" _entry
-    _trimmed="$(restic-fleet::common::trim_ws "${_expr}")"
+    _trimmed="$(restic-fleet::common::trim-ws "${_expr}")"
 
     if [[ "${_trimmed}" == *=* ]]; then
         local -a _parts=()
@@ -679,14 +663,14 @@ _launchd::render_cal_dict_xml() {
         read -r -a _parts <<<"${_trimmed}" || true
         local _part _k _v _num
         for _part in ${_parts[@]+"${_parts[@]}"}; do
-            _part="$(restic-fleet::common::trim_ws "${_part}")"
+            _part="$(restic-fleet::common::trim-ws "${_part}")"
             [[ -n "${_part}" ]] || continue
             if [[ "${_part}" != *=* ]]; then
                 restic-fleet::common::err "Invalid launchd calendar entry '${_part}' in '${_expr}'."
                 return 1
             fi
-            _k="$(restic-fleet::common::trim_ws "${_part%%=*}")"
-            _v="$(restic-fleet::common::trim_ws "${_part#*=}")"
+            _k="$(restic-fleet::common::trim-ws "${_part%%=*}")"
+            _v="$(restic-fleet::common::trim-ws "${_part#*=}")"
             if [[ ! "${_v}" =~ ^[0-9]+$ ]]; then
                 restic-fleet::common::err "Launchd calendar key '${_k}' requires an integer value (got '${_v}')."
                 return 1
@@ -775,7 +759,7 @@ _launchd::build_calendar_xml() {
 
     local _d _td _dict_xml
     for _d in ${_raw_dicts[@]+"${_raw_dicts[@]}"}; do
-        _td="$(restic-fleet::common::trim_ws "${_d}")"
+        _td="$(restic-fleet::common::trim-ws "${_d}")"
         [[ -n "${_td}" ]] || continue
         _dicts+=("${_td}")
     done

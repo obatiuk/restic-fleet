@@ -27,8 +27,8 @@
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
 local _host_name
-_host_name="$(restic-fleet::common::host_name)" || return 1
-restic-fleet::backup::create_stage_dir postgres || return 1
+_host_name="$(restic-fleet::common::host-name)" || return 1
+restic-fleet::backup::create-stage-dir postgres || return 1
 
 # Dump the entire PostgreSQL cluster as plain SQL so Restic can deduplicate across snapshots.
 # `--clean --if-exists` includes DROP statements for cleaner restores.
@@ -42,12 +42,12 @@ if ! {
 fi
 
 # Tag snapshots with this host's operating system name and version.
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 
 # Print a summary of the staged SQL file before uploading (`-` means no exclude file).
 restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 
 # Populate standard backup, compare, prune, and snapshot-stats argument arrays for `postgres`.
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name postgres \
     "${BACKUP_STAGE_DIR}" || return 1

@@ -12,6 +12,22 @@
   - **Entry criteria**: Trigger before adding a new scheduler dialect, a new `restic-fleet::job::*` type, or any
     non-trivial unit-rendering or manifest-validation feature that expands either module beyond its current scope.
 
+### Configuration & Defaults
+
+- [ ] **Review runtime and starter configuration defaults**:
+  - Audit default values across core, extensions, and `docs/examples/` (including retention policy `BACKUP_PRUNE_MODE`,
+    lock wait/retry timings, progress rate, log rotation limits, and opt-in integration defaults) to confirm every
+    default is safe, consistent, and clearly documented.
+  - **Entry criteria**: Trigger before promoting defaults beyond `v0.0.1` or when gathering feedback from real-host
+    deployments.
+
+### CLI & Shell Ergonomics
+
+- [ ] **Add shell completions (`bash` first, optional `zsh`/`fish`)**:
+  - Provide tab-completion scripts (and `Makefile` install support) covering subcommands, flags, installed extensions
+    for `restic-fleet help <extension>`, and discovered config/env names without executing untrusted config files.
+  - **Entry criteria**: Trigger after the `v0.0.1` CLI flags and extension layout stabilize.
+
 ### Runtime Hardening (Deferred Post-`v0.0.1`)
 
 - [ ] **Harden log rotation temp files, signal traps, and symlink handling**:
@@ -24,3 +40,7 @@
     `timeout` is absent) so hung hooks cannot hold the repository lock indefinitely.
   - **Entry criteria**: Trigger when adding unattended hook supervision controls or before exposing hook timeouts in
     configuration docs.
+- [ ] **Pass `curl -q` in the OpenWrt LuCI recipe**:
+  - Add `-q` as the first argument on the four `curl` calls in `docs/examples/recipes/.conf.backup.openwrt-luci`
+    (lines `54`, `73`, `86`, and `121`) so user `~/.curlrc` settings cannot alter TLS, proxy, or request behavior.
+  - **Entry criteria**: Trigger during the next examples/recipe hardening pass.

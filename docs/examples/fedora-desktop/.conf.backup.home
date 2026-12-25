@@ -15,14 +15,14 @@ BACKUP_PRUNE_MODE="none"
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
 # 1. Detect the host OS (for example `fedora` and `fedora:42`) for automatic snapshot tagging.
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 
 # 2. Print a readable `[+]` included / `[-]` excluded preview of top-level folders in $HOME.
 restic-fleet::backup::preview "${HOME}" "${_exclude_file}" || return 1
 
 # 3. Populate standard backup, compare, prune, and snapshot-stats argument arrays for `home`
 #    with default retention (10 last, 7 daily, 4 weekly, 12 monthly, 5 yearly, keeping `keep`).
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name home \
     --exclude-file "${_exclude_file}" \
     "${HOME}" || return 1

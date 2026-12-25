@@ -57,7 +57,7 @@ REPO_PREFLIGHT_NM_ONLINE="${REPO_PREFLIGHT_NM_ONLINE:-false}"
 REPO_PREFLIGHT_NM_ONLINE_ARGS="${REPO_PREFLIGHT_NM_ONLINE_ARGS--q}"
 
 # Print concise configuration help for the nm-online extension.
-restic-fleet::nm_online::help() {
+restic-fleet::nm-online::help() {
     cat <<'EOF'
 Extension: nm-online
   Opt-in NetworkManager host-readiness gate run before locking.
@@ -85,26 +85,26 @@ EOF
 #   $1  Path to an .env.* config file to inspect.
 # Returns:
 #   0 when disabled or enabled with nm-online available; 1 when enabled and missing.
-restic-fleet::nm_online::inspect() {
+restic-fleet::nm-online::inspect() {
     local _file="${1:-}"
     [[ -n "${_file}" && -r "${_file}" ]] || return 0
 
     local _enabled=0 _line="" _key="" _val=""
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
         _line="${_line%$'\r'}"
-        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        _line="$(restic-fleet::common::trim-ws "${_line}")"
         case "${_line}" in
             "" | "#"*) continue ;;
-            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim-ws "${_line#export}")" ;;
         esac
         case "${_line}" in
             REPO_PREFLIGHT_NM_ONLINE=*) ;;
             *) continue ;;
         esac
         _key="${_line%%=*}"
-        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="$(restic-fleet::common::trim-ws "${_line#*=}")"
         _val="${_val%%[[:space:]]#*}"
-        _val="$(restic-fleet::common::trim_ws "${_val}")"
+        _val="$(restic-fleet::common::trim-ws "${_val}")"
         if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
             _val="${_val:1:${#_val}-2}"
         elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
@@ -138,7 +138,7 @@ _nm_online::prereq() {
         restic-fleet::common::err "Pre-flight nm-online check enabled, but nm-online executable was not found in PATH."
         return 1
     fi
-    restic-fleet::common::log_verbose --scope "phase::prereq" "nm-online: ok (nm-online)"
+    restic-fleet::common::log-verbose --scope "phase::prereq" "nm-online: ok (nm-online)"
 }
 
 # Run the opt-in NetworkManager nm-online host-readiness gate.
@@ -166,13 +166,13 @@ _nm_online::run() {
 
     local _rc=0
     local _t0="${SECONDS}"
-    restic-fleet::common::log_verbose --scope "gate::host" "nm-online: checking${_nm_args_desc}..."
+    restic-fleet::common::log-verbose --scope "gate::host" "nm-online: checking${_nm_args_desc}..."
     nm-online ${_nm_args[@]+"${_nm_args[@]}"} >&2 || _rc=$?
     if [[ "${_rc}" -ne 0 ]]; then
         restic-fleet::common::err "Pre-flight nm-online check failed (exit ${_rc})."
         return "${_rc}"
     fi
-    restic-fleet::common::log_verbose --scope "gate::host" "nm-online: online ($((SECONDS - _t0))s)"
+    restic-fleet::common::log-verbose --scope "gate::host" "nm-online: online ($((SECONDS - _t0))s)"
 }
 
 restic-fleet::hook::register phase::prereq _nm_online::prereq

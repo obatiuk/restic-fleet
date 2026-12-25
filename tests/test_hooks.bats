@@ -862,7 +862,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             source "$1"
             source "$2"
-            restic-fleet::common::source_env_file "$3/.env.restic.primary"
+            restic-fleet::common::source-env-file "$3/.env.restic.primary"
             _mqtt::load_env
             _hooks::preflight_cmd
             _hooks::post_verify
@@ -961,7 +961,7 @@ EOF
         REPO_POST_VERIFY_CMD="printf '${_fmt}' ${_vars} >\"${_post_out}\"" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::common::source_env_file "$2/.env.restic.cloud"
+            restic-fleet::common::source-env-file "$2/.env.restic.cloud"
             _hooks::preflight_cmd
             _hooks::post_verify
         ' _ "${HOOKS_LIB}" "${_cfg_dir}"

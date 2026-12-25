@@ -27,12 +27,12 @@ local _pg_container="${POSTGRES_CONTAINER:-postgres}"
 local _pg_user="${POSTGRES_USER:-postgres}"
 local _pg_admin_db="${POSTGRES_DB:-postgres}"
 
-restic-fleet::common::require_cmd "${_container_runtime}" || return 1
+restic-fleet::common::require-cmd "${_container_runtime}" || return 1
 
 # --- 2. Stage globals and discover databases ---
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
-restic-fleet::backup::create_stage_dir "postgres-podman-auto-${_pg_container}" || return 1
+restic-fleet::backup::create-stage-dir "postgres-podman-auto-${_pg_container}" || return 1
 
 # Dump cluster roles and tablespaces once before dumping individual databases.
 if ! "${_container_runtime}" exec "${_pg_container}" \
@@ -77,9 +77,9 @@ done
 
 # --- 3. Build standard Restic arguments ---
 
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 # Passing `-` tells preview that no exclude file is used.
 restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name postgres-podman-auto \
     "${BACKUP_STAGE_DIR}" || return 1

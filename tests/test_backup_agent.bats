@@ -185,7 +185,7 @@ EOF
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<EOF
 printf 'synthetic-export\n' >"${_tmp_artifact}"
-restic-fleet::config::register_temp_file "${_tmp_artifact}"
+restic-fleet::config::register-temp-file "${_tmp_artifact}"
 BACKUP_PRUNE_MODE="forget"
 BACKUP_ARGS_BACKUP=(--host myhost --tag srv /srv/app)
 BACKUP_ARGS_COMPARE=(--host myhost --tag srv)
@@ -207,7 +207,7 @@ EOF
     local _tmp_fail="${CASE_DIR}/export-fail.dss"
     cat >"${CASE_CFG}/.conf.backup.srv" <<EOF
 printf 'synthetic-export\n' >"${_tmp_fail}"
-restic-fleet::config::register_temp_file "${_tmp_fail}"
+restic-fleet::config::register-temp-file "${_tmp_fail}"
 BACKUP_ARGS_BACKUP=(--host myhost --tag srv /srv/app)
 BACKUP_ARGS_FORGET=(--keep-last 5)
 EOF
@@ -735,7 +735,7 @@ EOF
     local _tmp_artifact="${CASE_DIR}/preflight-temp.dss"
     cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF
 printf 'temp\n' >"${_tmp_artifact}"
-restic-fleet::config::register_temp_file "${_tmp_artifact}"
+restic-fleet::config::register-temp-file "${_tmp_artifact}"
 EOF
 
     # Case 1: nm-online failure
@@ -960,7 +960,7 @@ EOF
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-restic-fleet::backup::build_standard_args --conf-name srv /srv/app
+restic-fleet::backup::build-standard-args --conf-name srv /srv/app
 EOF
 
     run --separate-stderr env \
@@ -1012,7 +1012,7 @@ EOF
     local _tmp_artifact="${CASE_DIR}/sigterm-temp.dss"
     cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF
 printf 'temp\n' >"${_tmp_artifact}"
-restic-fleet::config::register_temp_file "${_tmp_artifact}"
+restic-fleet::config::register-temp-file "${_tmp_artifact}"
 EOF
 
     local _ready_fifo="${CASE_DIR}/backup-ready.fifo"
@@ -1410,7 +1410,7 @@ EOF
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name srv \
     --exclude-file "/Users/alice/My Config/lst.exclude.home" \
     -- \
@@ -1504,7 +1504,7 @@ EOF
     cat >>"${CASE_CFG}/.conf.backup.srv" <<EOF
 BACKUP_PRUNE_MODE="forget"
 printf 'temp\n' >"${_tmp_artifact}"
-restic-fleet::config::register_temp_file "${_tmp_artifact}"
+restic-fleet::config::register-temp-file "${_tmp_artifact}"
 EOF
 
     run --separate-stderr _run_backup_bin "${_staged}/bin/restic-fleet" \
@@ -1692,7 +1692,7 @@ EOF
     printf 'ID=fedora\nVERSION_ID=44\n' >"${_os_rel}"
 
     cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
-restic-fleet::backup::build_standard_args --conf-name srv /srv/app
+restic-fleet::backup::build-standard-args --conf-name srv /srv/app
 EOF
 
     local _large_out="${CASE_DIR}/large-backup.jsonl"

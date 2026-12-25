@@ -27,7 +27,7 @@
 #   Copy to <SCHED_CONFIG_DIR>/.conf.backup.postgres-per-db and schedule `--instance postgres-per-db-<env>`.
 
 # Create a private 0700 staging folder (sets BACKUP_STAGE_DIR and registers EXIT cleanup).
-restic-fleet::backup::create_stage_dir postgres-per-db || return 1
+restic-fleet::backup::create-stage-dir postgres-per-db || return 1
 
 # Dump cluster roles and tablespaces once before dumping individual databases.
 if ! {
@@ -54,12 +54,12 @@ if ! {
 fi
 
 # Tag snapshots with this host's operating system name and version.
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 
 # Print a summary of the staged SQL files before uploading (`-` means no exclude file).
 restic-fleet::backup::preview "${BACKUP_STAGE_DIR}" - || return 1
 
 # Populate standard backup, compare, prune, and snapshot-stats argument arrays for `postgres-per-db`.
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name postgres-per-db \
     "${BACKUP_STAGE_DIR}" || return 1

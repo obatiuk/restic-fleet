@@ -20,7 +20,7 @@ _run_detect_os() {
     run --separate-stderr env ${_env[@]+"${_env[@]}"} \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::backup::detect_os_tags
+            restic-fleet::backup::detect-os-tags
             printf "%s|%s\n" "${BACKUP_TAG_OS_NAME}" "${BACKUP_TAG_OS_VERSION}"
         ' _ "${BACKUP_HELPERS_LIB}"
 }
@@ -42,9 +42,9 @@ _run_preview() {
 @test "backup: Verify public namespaced API functions are declared on restic-fleet" {
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
-        declare -F restic-fleet::backup::detect_os_tags >/dev/null
+        declare -F restic-fleet::backup::detect-os-tags >/dev/null
         declare -F restic-fleet::backup::preview >/dev/null
-        declare -F restic-fleet::backup::build_standard_args >/dev/null
+        declare -F restic-fleet::backup::build-standard-args >/dev/null
         printf "BACKUP_HELPERS_NS_OK\n"
     ' _ "${BACKUP_HELPERS_LIB}"
 
@@ -71,7 +71,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             unset PRETTY_NAME ID VERSION_ID BACKUP_TAG_OS_NAME BACKUP_TAG_OS_VERSION
             source "$1"
-            restic-fleet::backup::detect_os_tags
+            restic-fleet::backup::detect-os-tags
             printf "NAME=%s\nVERSION=%s\nENV_NAME=%s\nENV_VERSION=%s\nPOLLUTED=%s\n" \
                 "${BACKUP_TAG_OS_NAME}" \
                 "${BACKUP_TAG_OS_VERSION}" \
@@ -134,7 +134,7 @@ EOF
         "${BASH}" -euo pipefail -c '
             unset productversion
             source "$1"
-            restic-fleet::backup::detect_os_tags
+            restic-fleet::backup::detect-os-tags
             printf "%s|%s|%s\n" "${BACKUP_TAG_OS_NAME}" "${BACKUP_TAG_OS_VERSION}" "${productversion:-unset}"
         ' _ "${BACKUP_HELPERS_LIB}"
 
@@ -405,7 +405,7 @@ EOF
             export BACKUP_ARGS_BACKUP="stale-exported-scalar"
             declare -A BACKUP_ARGS_FORGET=([stale]="assoc")
             source "$1"
-            restic-fleet::backup::build_standard_args --conf-name srv --exclude-file /etc/restic/lst.exclude.srv -- /srv
+            restic-fleet::backup::build-standard-args --conf-name srv --exclude-file /etc/restic/lst.exclude.srv -- /srv
             for _v in BACKUP_ARGS_BACKUP BACKUP_ARGS_COMPARE BACKUP_ARGS_FORGET BACKUP_ARGS_STATS; do
                 _decl="$(declare -p "${_v}")"
                 [[ "${_decl}" == "declare -a ${_v}="* ]] || {
@@ -457,7 +457,7 @@ EOF
                 printf "\n"
             }
             source "$1"
-            restic-fleet::backup::build_standard_args \
+            restic-fleet::backup::build-standard-args \
                 --conf-name home \
                 --tag-prefix desktop \
                 --exclude-flag --exclude-file \
@@ -506,7 +506,7 @@ EOF
                 printf "\n"
             }
             source "$1"
-            restic-fleet::backup::build_standard_args \
+            restic-fleet::backup::build-standard-args \
                 --host explicit-host \
                 --tag-prefix postgres
             BACKUP_ARGS_BACKUP+=(--stdin-from-command -- pg_dumpall)
@@ -521,27 +521,27 @@ EOF
     refute_stderr
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::build_standard_args --conf-name srv --extra-backup-args --one-file-system' \
+        'source "$1"; restic-fleet::backup::build-standard-args --conf-name srv --extra-backup-args --one-file-system' \
         _ "${BACKUP_HELPERS_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     assert_stderr --partial -- "--extra-backup-args"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::build_standard_args --conf-name srv --extra-backup-args=--one-file-system' \
+        'source "$1"; restic-fleet::backup::build-standard-args --conf-name srv --extra-backup-args=--one-file-system' \
         _ "${BACKUP_HELPERS_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
     assert_stderr --partial -- "--extra-backup-args"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::build_standard_args --conf-name srv --keep-daily abc -- /srv' \
+        'source "$1"; restic-fleet::backup::build-standard-args --conf-name srv --keep-daily abc -- /srv' \
         _ "${BACKUP_HELPERS_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::build_standard_args --unknown-flag foo' \
+        'source "$1"; restic-fleet::backup::build-standard-args --unknown-flag foo' \
         _ "${BACKUP_HELPERS_LIB}"
     assert_failure
     assert_stderr --partial "ERROR:"
@@ -554,11 +554,11 @@ EOF
         BACKUP_TAG_OS_VERSION="fedora:42" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::backup::build_standard_args --conf-name srv -- /srv
+            restic-fleet::backup::build-standard-args --conf-name srv -- /srv
             printf "DEFAULT=%s\n" "${BACKUP_ARGS_FORGET[*]}"
-            restic-fleet::backup::build_standard_args --conf-name srv --group-by host,paths -- /srv
+            restic-fleet::backup::build-standard-args --conf-name srv --group-by host,paths -- /srv
             printf "SPACE=%s\n" "${BACKUP_ARGS_FORGET[*]}"
-            restic-fleet::backup::build_standard_args --conf-name srv --group-by=host,tags -- /srv
+            restic-fleet::backup::build-standard-args --conf-name srv --group-by=host,tags -- /srv
             printf "EQUALS=%s\n" "${BACKUP_ARGS_FORGET[*]}"
         ' _ "${BACKUP_HELPERS_LIB}"
 
@@ -579,7 +579,7 @@ EOF
             BACKUP_TAG_OS_NAME="fedora" \
             BACKUP_TAG_OS_VERSION="fedora:42" \
             "${BASH}" -euo pipefail -c \
-                "source \"\$1\"; restic-fleet::backup::build_standard_args --conf-name srv ${_flag}" \
+                "source \"\$1\"; restic-fleet::backup::build-standard-args --conf-name srv ${_flag}" \
             _ "${BACKUP_HELPERS_LIB}"
         assert_failure
         assert_stderr --partial "ERROR:"
@@ -719,17 +719,17 @@ EOF
         BACKUP_TAG_OS_VERSION="macos:15.4" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::backup::build_standard_args \
+            restic-fleet::backup::build-standard-args \
                 --conf-name home \
                 --exclude-file "/Users/alice/My Config/lst.exclude.home" \
                 -- \
                 "/Users/alice/My Documents" \
                 "/Users/alice/Library/Application Support" \
                 "/Users/alice/Wildcard * [Dir]"
-            restic-fleet::common::require_array BACKUP_ARGS_BACKUP
-            restic-fleet::common::require_array BACKUP_ARGS_COMPARE
-            restic-fleet::common::require_array BACKUP_ARGS_FORGET
-            restic-fleet::common::require_array BACKUP_ARGS_STATS
+            restic-fleet::common::require-array BACKUP_ARGS_BACKUP
+            restic-fleet::common::require-array BACKUP_ARGS_COMPARE
+            restic-fleet::common::require-array BACKUP_ARGS_FORGET
+            restic-fleet::common::require-array BACKUP_ARGS_STATS
             printf "LEN=%d\n" "${#BACKUP_ARGS_BACKUP[@]}"
             for _item in "${BACKUP_ARGS_BACKUP[@]}"; do
                 printf "[%s]\n" "${_item}"
@@ -765,14 +765,14 @@ EOF
             source "$2"
             _config::reset_state
             unset BACKUP_STAGE_DIR
-            restic-fleet::backup::create_stage_dir postgres
+            restic-fleet::backup::create-stage-dir postgres
             _first="${BACKUP_STAGE_DIR}"
             printf "DIR=%s\n" "${_first}"
             printf "COUNT=%d\n" "${#BACKUP_TEMP_FILES[@]}"
             printf "REG=%s\n" "${BACKUP_TEMP_FILES[0]}"
             printf "ROOT_MODE=%s\n" "$(stat -c "%a" "${_first%/*}" 2>/dev/null || stat -f "%Lp" "${_first%/*}")"
             printf "DIR_MODE=%s\n" "$(stat -c "%a" "${_first}" 2>/dev/null || stat -f "%Lp" "${_first}")"
-            restic-fleet::backup::create_stage_dir openwrt-r1
+            restic-fleet::backup::create-stage-dir openwrt-r1
             printf "DEF_DIR=%s\n" "${BACKUP_STAGE_DIR}"
             printf "COUNT2=%d\n" "${#BACKUP_TEMP_FILES[@]}"
             printf "REG2=%s\n" "${BACKUP_TEMP_FILES[1]}"
@@ -808,7 +808,7 @@ EOF
         XDG_CACHE_HOME="${_cache_home}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::backup::create_stage_dir openwrt-router1
+            restic-fleet::backup::create-stage-dir openwrt-router1
             printf "%s\n" "${BACKUP_STAGE_DIR}"
         ' _ "${BACKUP_HELPERS_LIB}"
 
@@ -822,7 +822,7 @@ EOF
         -u HOME \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::backup::create_stage_dir postgres
+            restic-fleet::backup::create-stage-dir postgres
         ' _ "${BACKUP_HELPERS_LIB}"
 
     assert_failure
@@ -839,21 +839,21 @@ EOF
         XDG_RUNTIME_DIR="${_xdg_rt}" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            declare -F restic-fleet::backup::create_stage_dir >/dev/null
+            declare -F restic-fleet::backup::create-stage-dir >/dev/null
             _err=""
             for _bad_name in "" "." ".." "../escape" "a/b" "-leading" "has space" "bad\$name"; do
-                if _err="$(restic-fleet::backup::create_stage_dir "${_bad_name}" 2>&1)"; then
+                if _err="$(restic-fleet::backup::create-stage-dir "${_bad_name}" 2>&1)"; then
                     printf "UNEXPECTED_NAME_OK=%s\n" "${_bad_name}"
                     exit 1
                 fi
                 [[ "${_err}" == *"ERROR:"* ]] || { printf "BAD_NAME_ERR=%s\n" "${_err}"; exit 1; }
             done
-            if _err="$(restic-fleet::backup::create_stage_dir valid-name valid_var 2>&1)"; then
+            if _err="$(restic-fleet::backup::create-stage-dir valid-name valid_var 2>&1)"; then
                 printf "UNEXPECTED_EXTRA_ARG_OK\n"
                 exit 1
             fi
             [[ "${_err}" == *"ERROR:"* ]] || { printf "BAD_EXTRA_ERR=%s\n" "${_err}"; exit 1; }
-            if _err="$(restic-fleet::backup::create_stage_dir 2>&1)"; then
+            if _err="$(restic-fleet::backup::create-stage-dir 2>&1)"; then
                 printf "UNEXPECTED_NO_ARG_OK\n"
                 exit 1
             fi
@@ -861,14 +861,14 @@ EOF
             mkdir -p "$2/restic-fleet-stage"
             chmod 0755 "$2/restic-fleet-stage"
             ln -s "$3" "$2/restic-fleet-stage/sym-leaf"
-            if _err="$(restic-fleet::backup::create_stage_dir sym-leaf 2>&1)"; then
+            if _err="$(restic-fleet::backup::create-stage-dir sym-leaf 2>&1)"; then
                 printf "UNEXPECTED_LEAF_SYMLINK_OK\n"
                 exit 1
             fi
             [[ "${_err}" == *"ERROR: Unsafe staging directory:"* ]] || { printf "BAD_LEAF_ERR=%s\n" "${_err}"; exit 1; }
             rm -rf "$2/restic-fleet-stage"
             ln -s "$3" "$2/restic-fleet-stage"
-            if _err="$(restic-fleet::backup::create_stage_dir safe-name 2>&1)"; then
+            if _err="$(restic-fleet::backup::create-stage-dir safe-name 2>&1)"; then
                 printf "UNEXPECTED_ROOT_SYMLINK_OK\n"
                 exit 1
             fi
@@ -876,7 +876,7 @@ EOF
             rm -f "$2/restic-fleet-stage"
             mkdir -m 0755 "$2/restic-fleet-stage" "$2/restic-fleet-stage/tighten"
             chmod 0755 "$2/restic-fleet-stage" "$2/restic-fleet-stage/tighten"
-            restic-fleet::backup::create_stage_dir tighten
+            restic-fleet::backup::create-stage-dir tighten
             _rm="$(stat -c "%a" "$2/restic-fleet-stage" 2>/dev/null || stat -f "%Lp" "$2/restic-fleet-stage")"
             _lm="$(stat -c "%a" "${BACKUP_STAGE_DIR}" 2>/dev/null || stat -f "%Lp" "${BACKUP_STAGE_DIR}")"
             printf "TIGHT_ROOT=%s\n" "${_rm}"
@@ -954,7 +954,7 @@ EOF
     assert_output --partial "${_expected_journal_line}"
 
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" XDG_RUNTIME_DIR="${_xdg_rt}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::backup::create_stage_dir bsd-case' \
+        "${BASH}" -euo pipefail -c 'source "$1"; restic-fleet::backup::create-stage-dir bsd-case' \
         _ "${BACKUP_HELPERS_LIB}"
     assert_success
     refute_stderr
@@ -972,7 +972,7 @@ EOF
         source "$1"
         BACKUP_TAG_OS_NAME="fedora"
         BACKUP_TAG_OS_VERSION="fedora:44"
-        restic-fleet::backup::build_standard_args \
+        restic-fleet::backup::build-standard-args \
             --conf-name system \
             --host myhost \
             --exclude-file "$2" \
@@ -1007,7 +1007,7 @@ EOF
         source "$1"
         BACKUP_TAG_OS_NAME="fedora"
         BACKUP_TAG_OS_VERSION="fedora:44"
-        restic-fleet::backup::build_standard_args \
+        restic-fleet::backup::build-standard-args \
             --conf-name system \
             --host myhost \
             --exclude-flag --exclude-file \
@@ -1123,11 +1123,11 @@ EOF
         BACKUP_ARGS_FORGET=(--keep-last 10 --group-by host --host myhost --tag home,fedora)
         BACKUP_ARGS_STATS=(--host myhost --tag home,fedora)
 
-        restic-fleet::backup::replace_tag backup home fedora "my tag"
+        restic-fleet::backup::replace-tag backup home fedora "my tag"
         _cmp_tags=(home fedora "fedora:43")
-        restic-fleet::backup::replace_tag compare "${_cmp_tags[@]}"
-        restic-fleet::backup::replace_tag forget "stream,openwrt,openwrt:24.10"
-        restic-fleet::backup::replace_tag stats home fedora "fedora:43"
+        restic-fleet::backup::replace-tag compare "${_cmp_tags[@]}"
+        restic-fleet::backup::replace-tag forget "stream,openwrt,openwrt:24.10"
+        restic-fleet::backup::replace-tag stats home fedora "fedora:43"
 
         printf "B=[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"
         printf "C=[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
@@ -1167,13 +1167,13 @@ EOF
 @test "backup: Verify replace_tag fails closed without mutating target array on invalid inputs" {
     # Wrong arg count (missing tag value)
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::replace_tag compare' _ "${BACKUP_HELPERS_LIB}"
+        'source "$1"; restic-fleet::backup::replace-tag compare' _ "${BACKUP_HELPERS_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
 
     # Invalid target name
     run --separate-stderr "${BASH}" -euo pipefail -c \
-        'source "$1"; restic-fleet::backup::replace_tag prune "home,fedora"' _ "${BACKUP_HELPERS_LIB}"
+        'source "$1"; restic-fleet::backup::replace-tag prune "home,fedora"' _ "${BACKUP_HELPERS_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
 
@@ -1181,10 +1181,10 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_COMPARE=(--host myhost --tag home)
-        if restic-fleet::backup::replace_tag compare ""; then
+        if restic-fleet::backup::replace-tag compare ""; then
             exit 99
         fi
-        if restic-fleet::backup::replace_tag compare home "" fedora; then
+        if restic-fleet::backup::replace-tag compare home "" fedora; then
             exit 98
         fi
         printf "[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
@@ -1202,7 +1202,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         unset -v BACKUP_ARGS_STATS
-        restic-fleet::backup::replace_tag stats "home,fedora"
+        restic-fleet::backup::replace-tag stats "home,fedora"
     ' _ "${BACKUP_HELPERS_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
@@ -1211,7 +1211,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_STATS="--host myhost --tag home"
-        restic-fleet::backup::replace_tag stats "home,fedora"
+        restic-fleet::backup::replace-tag stats "home,fedora"
     ' _ "${BACKUP_HELPERS_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
@@ -1220,7 +1220,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_STATS=()
-        restic-fleet::backup::replace_tag stats "home,fedora"
+        restic-fleet::backup::replace-tag stats "home,fedora"
     ' _ "${BACKUP_HELPERS_LIB}"
     assert_failure 1
     assert_stderr --partial "ERROR:"
@@ -1228,7 +1228,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_COMPARE=(--host myhost -- --tag ignored)
-        if restic-fleet::backup::replace_tag compare "home,fedora"; then
+        if restic-fleet::backup::replace-tag compare "home,fedora"; then
             exit 99
         fi
         printf "[%s]\n" "${BACKUP_ARGS_COMPARE[@]}"
@@ -1247,7 +1247,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_FORGET=(--host myhost --tag home --tag=fedora)
-        if restic-fleet::backup::replace_tag forget "home,fedora"; then
+        if restic-fleet::backup::replace-tag forget "home,fedora"; then
             exit 99
         fi
         printf "[%s]\n" "${BACKUP_ARGS_FORGET[@]}"
@@ -1266,7 +1266,7 @@ EOF
     run --separate-stderr "${BASH}" -euo pipefail -c '
         source "$1"
         BACKUP_ARGS_BACKUP=(--host myhost --tag)
-        if restic-fleet::backup::replace_tag backup "home,fedora"; then
+        if restic-fleet::backup::replace-tag backup "home,fedora"; then
             exit 99
         fi
         printf "[%s]\n" "${BACKUP_ARGS_BACKUP[@]}"

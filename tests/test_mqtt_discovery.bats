@@ -30,13 +30,13 @@ _assert_component() {
 
 @test "mqtt-discovery: Verify repo-discovery fails cleanly when RESTIC_FLEET_ENV_NAME is missing or empty" {
     run --separate-stderr env BACKUP_ENV_NAME="legacy-ignored" \
-        bash -euo pipefail -c 'unset RESTIC_FLEET_ENV_NAME; source "$1"; restic-fleet::mqtt::build_repo_discovery' \
+        bash -euo pipefail -c 'unset RESTIC_FLEET_ENV_NAME; source "$1"; restic-fleet::mqtt::build-repo-discovery' \
         _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_ENV_NAME"
 
     run --separate-stderr env RESTIC_FLEET_ENV_NAME="" BACKUP_ENV_NAME="legacy-ignored" \
-        bash -euo pipefail -c 'source "$1"; restic-fleet::mqtt::build_repo_discovery' \
+        bash -euo pipefail -c 'source "$1"; restic-fleet::mqtt::build-repo-discovery' \
         _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_ENV_NAME"
@@ -54,7 +54,7 @@ _assert_component() {
         bash -euo pipefail -c '
             unset MQTT_ORIGIN_NAME
             source "$1"
-            restic-fleet::mqtt::build_repo_discovery
+            restic-fleet::mqtt::build-repo-discovery
             {
                 printf "REPO_UNIQUE_ID=%s\n" "${REPO_UNIQUE_ID}"
                 printf "REPO_PRETTY_NAME=%s\n" "${REPO_PRETTY_NAME}"
@@ -191,7 +191,7 @@ EOF
         bash -euo pipefail -c '
             unset MQTT_ORIGIN_NAME
             source "$1"
-            restic-fleet::mqtt::build_repo_discovery
+            restic-fleet::mqtt::build-repo-discovery
             printf "%s|%s|%s|%s|%s|%s\n" \
                 "${HASS_REPO_SENSOR_ID}" \
                 "${HASS_REPO_COMPONENT_ID_PREFIX}" \
@@ -214,7 +214,7 @@ EOF
         RESTIC_FLEET_ENV_NAME="archive" \
         bash -euo pipefail -c '
             source "$1"
-            restic-fleet::mqtt::build_repo_discovery
+            restic-fleet::mqtt::build-repo-discovery
             printf "%s" "${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" | jq -r ".origin.name"
         ' _ "${MQTT_LIB}"
 
@@ -227,7 +227,7 @@ EOF
     run --separate-stderr env \
         RESTIC_FLEET_ENV_NAME="primary" \
         BACKUP_CONF_NAME="legacy-ignored" \
-        bash -euo pipefail -c 'unset RESTIC_FLEET_CONF_NAME; source "$1"; restic-fleet::mqtt::build_backup_discovery' \
+        bash -euo pipefail -c 'unset RESTIC_FLEET_CONF_NAME; source "$1"; restic-fleet::mqtt::build-backup-discovery' \
         _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_CONF_NAME"
@@ -235,7 +235,7 @@ EOF
     run --separate-stderr env \
         RESTIC_FLEET_CONF_NAME="srv" \
         BACKUP_ENV_NAME="legacy-ignored" \
-        bash -euo pipefail -c 'unset RESTIC_FLEET_ENV_NAME; source "$1"; restic-fleet::mqtt::build_backup_discovery' \
+        bash -euo pipefail -c 'unset RESTIC_FLEET_ENV_NAME; source "$1"; restic-fleet::mqtt::build-backup-discovery' \
         _ "${MQTT_LIB}"
     assert_failure
     assert_stderr --partial "RESTIC_FLEET_ENV_NAME"
@@ -255,7 +255,7 @@ EOF
         bash -euo pipefail -c '
             unset REPO_HOST_NAME BACKUP_HOST_NAME MQTT_ORIGIN_NAME
             source "$1"
-            restic-fleet::mqtt::build_backup_discovery
+            restic-fleet::mqtt::build-backup-discovery
             {
                 printf "BACKUP_UNIQUE_ID=%s\n" "${BACKUP_UNIQUE_ID}"
                 printf "BACKUP_PRETTY_NAME=%s\n" "${BACKUP_PRETTY_NAME}"
@@ -388,7 +388,7 @@ EOF
         bash -euo pipefail -c '
             unset REPO_HOST_NAME BACKUP_HOST_NAME MQTT_ORIGIN_NAME
             source "$1"
-            restic-fleet::mqtt::build_backup_discovery
+            restic-fleet::mqtt::build-backup-discovery
             printf "%s|%s|%s|%s\n" \
                 "${BACKUP_PRETTY_NAME}" \
                 "${HASS_BACKUP_SENSOR_ID}" \
@@ -410,11 +410,11 @@ EOF
         RESTIC_FLEET_CONF_NAME="srv"
         RESTIC_FLEET_ENV_NAME="primary"
         source "$1"
-        restic-fleet::mqtt::build_backup_discovery
+        restic-fleet::mqtt::build-backup-discovery
         _first="${BACKUP_PRETTY_NAME}|${HASS_BACKUP_SENSOR_ID}"
         RESTIC_FLEET_CONF_NAME="postgres"
         RESTIC_FLEET_ENV_NAME="secondary-infra"
-        restic-fleet::mqtt::build_backup_discovery
+        restic-fleet::mqtt::build-backup-discovery
         _second="${BACKUP_PRETTY_NAME}|${HASS_BACKUP_SENSOR_ID}"
         printf "%s\n%s\n" "${_first}" "${_second}"
     ' _ "${MQTT_LIB}"
@@ -434,7 +434,7 @@ EOF
         RESTIC_FLEET_ENV_NAME="pri{#z" \
         "${BASH}" -euo pipefail -c '
             source "$1"
-            restic-fleet::mqtt::build_backup_discovery
+            restic-fleet::mqtt::build-backup-discovery
             jq -r --arg key "${HASS_BACKUP_COMPONENT_ID_PREFIX}_backup_state" \
                 ".components[\$key].json_attributes_template" \
                 <<<"${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}"

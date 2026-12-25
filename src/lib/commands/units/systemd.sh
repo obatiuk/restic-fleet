@@ -23,10 +23,10 @@
 #   _DECLARED_SERVICES          Concrete or instantiated service units declared
 #                               by the current manifest.
 #   _DECLARED_TARGETS_COLLECTED Cache flag (0 or 1) for the three arrays above;
-#                               reset by apply_defaults and render, lazily
-#                               populated by disable_orphan_live, and refreshed
-#                               by enable_live, disable_live, status_live, and
-#                               uninstall_live.
+#                               reset by apply-defaults and render, lazily
+#                               populated by disable-orphan-live, and refreshed
+#                               by enable-live, disable-live, status-live, and
+#                               uninstall-live.
 #
 # Manifest settings consumed:
 #   SCHED_BACKEND, SCHED_CONFIG_DIR, SCHED_UNIT_DIR, SCHED_FLOCK_BIN, SCHED_FLOCK_FILE,
@@ -89,7 +89,7 @@ if [[ -z "${_DECLARED_TARGETS_COLLECTED+x}" ]]; then _DECLARED_TARGETS_COLLECTED
 # systemd-user, the last User= line in SYSTEMD_SERVICE_EXTRA, or root), duplicate cache
 # Environment= entries in SYSTEMD_SERVICE_EXTRA, jitter bounds, Type=oneshot restart
 # policies, StartLimit* settings, and systemd-219-incompatible directives as
-# pre-render validation (validate_staged performs a second post-render scan).
+# pre-render validation (validate-staged performs a second post-render scan).
 # Globals:
 #   _DECLARED_TARGETS_COLLECTED, SCHED_BACKEND, SCHED_UNIT_DIR, XDG_CONFIG_HOME,
 #   HOME, SCHED_FLOCK_BIN, SYSTEMD_UNIT_AFTER, SYSTEMD_USER_CONDITION_USER, SYSTEMD_TIMER_PERSISTENT,
@@ -104,7 +104,7 @@ if [[ -z "${_DECLARED_TARGETS_COLLECTED+x}" ]]; then _DECLARED_TARGETS_COLLECTED
 #   settings.
 # Returns:
 #   0 on success, 1 on validation failure.
-restic-fleet::units::systemd::apply_defaults() {
+restic-fleet::units::systemd::apply-defaults() {
     _DECLARED_TARGETS_COLLECTED=0
     if [[ -z "${SCHED_UNIT_DIR:-}" ]]; then
         case "${SCHED_BACKEND}" in
@@ -350,7 +350,7 @@ restic-fleet::units::systemd::apply_defaults() {
 #   Writes error messages referencing _JOB_SOURCE_LOC to stderr on failure.
 # Returns:
 #   0 on success, 1 on validation failure.
-restic-fleet::units::systemd::validate_jobs() {
+restic-fleet::units::systemd::validate-jobs() {
     local -A _seen_keys=() _copy_from_map=() _svc_sig_map=()
     local _i _key _svc_key _svc_sig
 
@@ -416,22 +416,6 @@ restic-fleet::units::systemd::validate_jobs() {
             _svc_sig_map["${_svc_key}"]="${_svc_sig}"
         fi
     done
-}
-
-# Determine whether a backup job index requires repository stats execution.
-# Used by src/lib/commands/units/manage.sh check. True when either the global systemd
-# stats trigger unit is enabled (SCHED_STATS_ENABLED=true) or the individual
-# job requested --with-stats (which invokes `restic-fleet stats` directly from
-# `restic-fleet backup` even when SCHED_STATS_ENABLED is false).
-# Globals:
-#   SCHED_STATS_ENABLED, _JOB_KV_WITH_STATS.
-# Arguments:
-#   $1  Zero-based job index.
-# Returns:
-#   0 if stats execution is required, 1 otherwise.
-restic-fleet::units::systemd::backup_requires_stats() {
-    local _idx="$1"
-    [[ "${SCHED_STATS_ENABLED}" == "true" || "${_JOB_KV_WITH_STATS[_idx]}" == "true" ]]
 }
 
 # Render all systemd templates, drop-ins, stats units, and custom units into a stage.
@@ -826,7 +810,7 @@ restic-fleet::units::systemd::render() {
 # unit or drop-in (including template text or injected snippets) contains
 # RandomizedDelaySec=, ExecCondition=, StartLimitIntervalSec=, CacheDirectory*,
 # [Unit] StartLimit*, or active Restart= on Type=oneshot services. This backs
-# up the pre-render checks in apply_defaults and validate_jobs.
+# up the pre-render checks in apply-defaults and validate-jobs.
 # Then, if systemd-analyze is installed, copies units via
 # _systemd::prepare_verify_copy and runs "systemd-analyze [--user] verify":
 #   - On systemd-219, verifies only concrete top-level .service/.timer units
@@ -845,7 +829,7 @@ restic-fleet::units::systemd::render() {
 # Returns:
 #   0 when valid (or skipped because systemd-analyze is absent or headless
 #   --user), 1 on policy violation or systemd-analyze verify failure.
-restic-fleet::units::systemd::validate_staged() {
+restic-fleet::units::systemd::validate-staged() {
     local _stage="$1" _rel
 
     # Defense-in-depth post-render scan catching forbidden systemd-219
@@ -973,7 +957,7 @@ restic-fleet::units::systemd::validate_staged() {
 #   $1  Relative unit or drop-in path from the previous manifest.
 # Returns:
 #   0 always.
-restic-fleet::units::systemd::disable_orphan_live() {
+restic-fleet::units::systemd::disable-orphan-live() {
     local _rel="$1" _unit_inst=""
     case "${_rel}" in
         *@.*) return 0 ;;
@@ -1004,7 +988,7 @@ restic-fleet::units::systemd::disable_orphan_live() {
 #       when only orphans were pruned).
 # Returns:
 #   Exit status of systemctl daemon-reload.
-restic-fleet::units::systemd::post_install_live() {
+restic-fleet::units::systemd::post-install-live() {
     if [[ "${SCHED_BACKEND}" == "systemd-system" ]] &&
         command -v restorecon >/dev/null 2>&1 && selinuxenabled 2>/dev/null && [[ $# -gt 0 ]]; then
         restorecon -RF "$@" 2>/dev/null || true
@@ -1022,7 +1006,7 @@ restic-fleet::units::systemd::post_install_live() {
 # Returns:
 #   0 when all enabled operations succeed, or the non-zero exit status from
 #   systemctl.
-restic-fleet::units::systemd::enable_live() {
+restic-fleet::units::systemd::enable-live() {
     _systemd::collect_declared_targets
     if [[ "${#_DECLARED_TIMERS[@]}" -gt 0 ]]; then
         _systemd::systemctl_run enable --now "${_DECLARED_TIMERS[@]}"
@@ -1034,14 +1018,14 @@ restic-fleet::units::systemd::enable_live() {
 
 # Stop and disable declared timers, and disable declared stats services.
 # Refreshes _DECLARED_* unconditionally via _systemd::collect_declared_targets.
-# Mirrors enable_live by passing "disable --now" for timers and plain "disable"
+# Mirrors enable-live by passing "disable --now" for timers and plain "disable"
 # for triggered restic-stats@*.service units.
 # Globals:
 #   _DECLARED_TIMERS, _DECLARED_STATS.
 # Returns:
 #   0 when all disable operations succeed, or the non-zero exit status from
 #   systemctl.
-restic-fleet::units::systemd::disable_live() {
+restic-fleet::units::systemd::disable-live() {
     _systemd::collect_declared_targets
     if [[ "${#_DECLARED_TIMERS[@]}" -gt 0 ]]; then
         _systemd::systemctl_run disable --now "${_DECLARED_TIMERS[@]}"
@@ -1061,7 +1045,7 @@ restic-fleet::units::systemd::disable_live() {
 #   Writes systemctl list-timers output directly to stdout.
 # Returns:
 #   Exit status of systemctl list-timers.
-restic-fleet::units::systemd::status_live() {
+restic-fleet::units::systemd::status-live() {
     _systemd::collect_declared_targets
     if [[ "${#_DECLARED_TIMERS[@]}" -gt 0 ]]; then
         _systemd::systemctl_run list-timers --all --no-pager "${_DECLARED_TIMERS[@]}"
@@ -1083,7 +1067,7 @@ restic-fleet::units::systemd::status_live() {
 #   $@  Relative unit and drop-in paths queued for deletion by manage.sh.
 # Returns:
 #   0 always.
-restic-fleet::units::systemd::uninstall_live() {
+restic-fleet::units::systemd::uninstall-live() {
     _systemd::collect_declared_targets
     if [[ "${#_DECLARED_TIMERS[@]}" -gt 0 ]]; then
         _systemd::systemctl_run disable --now "${_DECLARED_TIMERS[@]}" 2>/dev/null || true
@@ -1102,7 +1086,7 @@ restic-fleet::units::systemd::uninstall_live() {
 # been removed so systemd drops stale definitions from memory.
 # Returns:
 #   Exit status of systemctl daemon-reload.
-restic-fleet::units::systemd::post_uninstall_live() {
+restic-fleet::units::systemd::post-uninstall-live() {
     _systemd::systemctl_run daemon-reload
 }
 
@@ -1113,7 +1097,7 @@ _systemd::trim_multiline() {
     [[ -n "${_raw}" ]] || return 0
     local _out="" _line _trimmed
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        _trimmed="$(restic-fleet::common::trim-ws "${_line}")"
         [[ -n "${_trimmed}" ]] || continue
         _out="$(_units_dsl::append_line "${_out}" "${_trimmed}")"
     done <<<"${_raw}"
@@ -1149,9 +1133,9 @@ _systemd::has_directive() {
 _systemd::extract_service_user() {
     local _raw="${1:-}" _user="" _line _trimmed
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        _trimmed="$(restic-fleet::common::trim-ws "${_line}")"
         if [[ "${_trimmed}" =~ ^User[[:space:]]*=(.*)$ ]]; then
-            _user="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
+            _user="$(restic-fleet::common::trim-ws "${BASH_REMATCH[1]}")"
         fi
     done <<<"${_raw}"
     printf '%s' "${_user}"
@@ -1313,9 +1297,9 @@ _systemd::validate_timespan() {
 _systemd::has_active_restart_directive() {
     local _raw="${1:-}" _line _trimmed _val
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        _trimmed="$(restic-fleet::common::trim-ws "${_line}")"
         if [[ "${_trimmed}" =~ ^Restart[[:space:]]*=(.*)$ ]]; then
-            _val="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
+            _val="$(restic-fleet::common::trim-ws "${BASH_REMATCH[1]}")"
             if [[ -n "${_val}" && "${_val}" != "no" ]]; then
                 return 0
             fi
@@ -1329,7 +1313,7 @@ _systemd::has_active_restart_directive() {
 _systemd::has_unit_section_start_limit() {
     local _path="$1" _in_unit=0 _line _trimmed
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        _trimmed="$(restic-fleet::common::trim-ws "${_line}")"
         case "${_trimmed}" in
             \[Unit\]) _in_unit=1 ;;
             \[*\]) _in_unit=0 ;;

@@ -32,7 +32,7 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 - `_stats::cmd` skips `next_start` cleanly when `${EXT_DIR}/scheduler.sh` is absent (warning only when an `on::event`
   handler is registered on `Linux`).
 - `_cli::cmd_units` sources `${CMD_DIR}/units/manage.sh` inside a subshell, reusing in-memory core helpers with no
-  `exec` or second `bootstrap_platform`, checks `declare -F restic-fleet::units::main`, and names
+  `exec` or second `bootstrap-platform`, checks `declare -F restic-fleet::units::main`, and names
   `make install-commands COMMANDS="units"` when missing.
 - Every extension and `commands/units/manage.sh` auto-sources `bin/restic-fleet` only when `_RESTIC_FLEET_COMMON_LOADED`
   is unset, checking `RESTIC_FLEET_BIN`, `../../bin/restic-fleet` (`../../../bin/restic-fleet` in `commands/units/`),
@@ -62,14 +62,14 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 | Module                                        | Role & Lazy-Load Trigger                                                                                                                        |
 | :-------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/bin/restic-fleet` (`6322` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                   |
-| `src/lib/extensions/nm-online.sh` (`179`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm_online::{help,inspect}`)                                                 |
+| `src/lib/extensions/nm-online.sh` (`179`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm-online::{help,inspect}`)                                                 |
 | `src/lib/extensions/mqtt.sh` (`1363` lines)   | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::{help,inspect}`)   |
 | `src/lib/extensions/hooks.sh` (`192` lines)   | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::{help,inspect}`)                               |
 | `src/lib/extensions/notify.sh` (`346` lines)  | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::{help,inspect}`; ignores `mqtt`)                                            |
 | `src/lib/extensions/scheduler.sh` (`328`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection, `scheduler::help`)                                    |
 | `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                                 |
-| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                                      |
-| `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                              |
+| `src/lib/commands/units/systemd.sh` (`1513`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                                      |
+| `src/lib/commands/units/launchd.sh` (`880`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                              |
 | `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                                    |
 
 Repository verification and local AST analysis/refactoring helpers live outside installed runtime paths:
@@ -110,14 +110,14 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
   halves (`srv-db` + `primary-infra` -> `srv-db-primary-infra`) resolve deterministically without separator ambiguity.
 - **`eval`-free command and argument arrays**: `_common::parse_restic_command` splits `REPO_RESTIC_CMD` on whitespace
   via `read -r -d '' -a RESTIC_CMD` so multi-word wrappers (`sudo --preserve-env=... restic`) run without `eval` or glob
-  expansion. `common::require_array` inspects `declare -p` to enforce that `BACKUP_ARGS_*` and `REPO_ARGS_*` are `Bash`
+  expansion. `common::require-array` inspects `declare -p` to enforce that `BACKUP_ARGS_*` and `REPO_ARGS_*` are `Bash`
   indexed arrays (normalizing empty scalars `""` to unset and rejecting non-empty strings or associative arrays).
 
 ## 3. Agent Execution Lifecycle, Two-Tier Locking & Exit-Code State Machine
 
 ```text
-  bootstrap_platform (PATH + macOS Bash 4.1+ re-exec)
-    └─► _config::install_temp_cleanup_trap ──► _config::init (assert_not_binary + check_file_perms + source)
+  bootstrap-platform (PATH + macOS Bash 4.1+ re-exec)
+    └─► _config::install_temp_cleanup_trap ──► _config::init (assert-not-binary + check-file-perms + source)
           └─► _common::check_prereqs ──► _common::rotate_logs (gzip copytruncate) ──► _common::load_optional_libs
                 └─► phase::prereq (runs on normal & --dry-run) ──► phase::setup (skipped on --dry-run)
                       └─► _common::run_preflight (gate::host → gate::online → gate::custom)
@@ -168,14 +168,14 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 
 ## 4. Security & Secret Isolation Boundaries
 
-- **Pre-source binary and mode gate**: `common::assert_not_binary` scans the full file for NUL bytes via POSIX `tr`
+- **Pre-source binary and mode gate**: `common::assert-not-binary` scans the full file for NUL bytes via POSIX `tr`
   and `wc` (prefixing bare names with `./` so leading-hyphen filenames never parse as options) and rejects binary files,
-  including locked `git-crypt` blobs. `common::check_file_perms` uses `find -L -prune` to reject world-writable
+  including locked `git-crypt` blobs. `common::check-file-perms` uses `find -L -prune` to reject world-writable
   (`-0002`) files or parent directories before any shell code is sourced, and warns on group-writable or
   world/group-readable secrets.
-- **Off-`argv` `MQTT_PASSWORD` delivery**: `common::source_env_file` runs `export -n MQTT_PASSWORD` immediately after
+- **Off-`argv` `MQTT_PASSWORD` delivery**: `common::source-env-file` runs `export -n MQTT_PASSWORD` immediately after
   sourcing so child processes (`restic`, `rclone`, hooks) never inherit broker credentials. When `MQTT_PASSWORD` is
-  set (validated free of CR/LF), `mqtt::run_client` creates an ephemeral `0700` directory in
+  set (validated free of CR/LF), `mqtt::run-client` creates an ephemeral `0700` directory in
   `$XDG_RUNTIME_DIR`, then `$RUNTIME_DIRECTORY` (first `:`-delimited entry, when writable, user-owned, and
   non-world-writable), and finally `$TMPDIR` (`/tmp`), writes `-P <password>` to a `0600` `<dir>/mosquitto_{pub,sub}`
   file, registers the directory for trap cleanup, runs the client with `XDG_CONFIG_HOME=<dir>`, and deletes `<dir>`
@@ -185,7 +185,7 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
   `--from-env-file`, and writes NUL-framed `RESTIC_{REPOSITORY,PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}` values
   mapped into `RESTIC_FROM_*` in the parent process.
 - **Child hook & notification scrubbing**: `hooks.sh` (`_hooks::exec_scoped_cmd`), `mqtt.sh` (`_mqtt::preflight`), and
-  `notify.sh` (`_notify::exec`) delegate to `restic-fleet::common::run_with_scrubbed_env`, which closes any inherited
+  `notify.sh` (`_notify::exec`) delegate to `restic-fleet::common::run-with-scrubbed-env`, which closes any inherited
   lock FD and explicitly unsets `MQTT_PASSWORD` and `RESTIC_FROM_{PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}`
   while keeping target `RESTIC_*` variables available for repository verification.
 - **Safe temporary path cleanup**: `_config::cleanup_temp_files` strips trailing slashes and refuses `""`, `"/"`, `"."`,
@@ -195,11 +195,11 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 
 ```text
   .conf.restic-fleet ──► manage.sh DSL reset + source (records <file>:<line> per restic-fleet::job::*)
-    └─► <backend>::apply_defaults + validate_jobs (dialect guards, cache paths, cross-schedule instance parity)
+    └─► <backend>::apply-defaults + validate-jobs (dialect guards, cache paths, cross-schedule instance parity)
           └─► <backend>::render into mktemp stage via src/lib/commands/units/render-template.awk
                 ├── systemd-* ──► restic-<type>@.service + restic-<type>-<sched>@.timer + minimal *.d/ drop-ins
                 ├── launchd-* ──► concrete <label>.plist per job (StartCalendarInterval + EnvironmentVariables XML)
-                └─► <backend>::validate_staged (systemd-219 scan + systemd-analyze verify | plutil -lint / xmllint)
+                └─► <backend>::validate-staged (systemd-219 scan + systemd-analyze verify | plutil -lint / xmllint)
                       └─► cmp -s diff-install (0644) + prune .restic-fleet.manifest orphans + restorecon / reload
 ```
 
@@ -210,11 +210,11 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 | `systemd-219`    | `Synology DSM 7` (`systemd 219`)  | Bans `RandomizedDelaySec=`/`Restart=`/`CacheDirectory=`; `TimeoutSec=`; `shuf` jitter          |
 | `launchd-daemon` | `macOS` `/Library/LaunchDaemons`  | `system` domain, `LAUNCHD_DAEMON_USER`, inline `--with-stats`, `RESTIC_FLEET_LOG_*`            |
 | `launchd-agent`  | `macOS` `~/Library/LaunchAgents`  | `gui/<LAUNCHD_AGENT_UID>` domain, omits `UserName`, `$USER` cache isolation                    |
-| Direct CLI       | `Synology DSM 6` (Task Scheduler) | Untested; runs `restic-fleet <cmd>` (`bootstrap_platform` keeps DSM paths first)               |
+| Direct CLI       | `Synology DSM 6` (Task Scheduler) | Untested; runs `restic-fleet <cmd>` (`bootstrap-platform` keeps DSM paths first)               |
 
 ## 6. Home Assistant MQTT Telemetry Contract
 
-When `REPO_MQTT_ENABLED="true"`, `mqtt::build_repo_discovery` and `mqtt::build_backup_discovery` emit retained
+When `REPO_MQTT_ENABLED="true"`, `mqtt::build-repo-discovery` and `mqtt::build-backup-discovery` emit retained
 single-message device discovery payloads under `homeassistant/device/`:
 
 ```text
@@ -228,7 +228,7 @@ single-message device discovery payloads under `homeassistant/device/`:
     ├── .../config                            retained discovery payload (host-scoped to prevent fleet collisions)
     ├── .../state                             Running | Idle | Failure | Partial
     ├── .../stats                             11-field merged backup summary + latest snapshot stats JSON
-    └── .../next_start                        UTC ISO-8601 timestamp from `scheduler::next_run`, or literal `null`
+    └── .../next_start                        UTC ISO-8601 timestamp from `scheduler::next-run`, or literal `null`
 ```
 
 - **Constant-memory vs buffered JSON pipelines**: `restic-fleet backup` pipes `restic backup --json` through a
@@ -237,7 +237,7 @@ single-message device discovery payloads under `homeassistant/device/`:
   `_common::emit_event` feeds event `data` payloads over `stdin` (`< <(printf '%s' ...)`) so payloads larger than
   `ARG_MAX` never fail `execve`. `restic-fleet stats` and `restic-fleet check` buffer and validate single-object JSON
   in memory before opening a `mosquitto_pub` connection so slow remote scans never time out mid-publish.
-- **Cross-manager `next_start` discovery**: `scheduler::next_run` queries both system and `--user` `systemd` managers
+- **Cross-manager `next_start` discovery**: `scheduler::next-run` queries both system and `--user` `systemd` managers
   for `restic-backup-*@<conf>-<env>.timer` (using `--output=json` on modern `Linux` with text fallback, and text
   `list-timers` on `Synology DSM`), returning the earliest upcoming UTC timestamp or empty output (published as JSON
   `null` on `macOS`, `DSM 6`, or unscheduled instances to clear stale retained timestamps).

@@ -199,14 +199,14 @@ the client with `XDG_CONFIG_HOME` set to that directory for that call only, and 
 afterward (with `EXIT`/`INT`/`TERM` trap protection) so passwords never appear in `ps` or `/proc/*/cmdline`. When
 `MQTT_PASSWORD` is non-empty, any user `~/.config/mosquitto_{pub,sub}` file is bypassed for those calls.
 
-`restic-fleet::mqtt::resolve_args` keeps TLS settings configurable with simple defaults and emits non-fatal warnings
+`restic-fleet::mqtt::resolve-args` keeps TLS settings configurable with simple defaults and emits non-fatal warnings
 when `MQTT_PORT="8883"` is set without `MQTT_CAFILE`, when `MQTT_PASSWORD` is set without TLS (`MQTT_CAFILE` or
 `MQTT_PORT="8883"`), or when `MQTT_INSECURE="true"` is combined with `MQTT_CAFILE`.
 
 ## 3. Backup Set Configuration (`.conf.backup.<conf>`) & Built-In Helpers
 
 `restic-fleet backup` sources `.conf.backup.<conf>` in-process without `set -a`. Every `BACKUP_ARGS_*` variable is
-validated with `restic-fleet::common::require_array` and must be a `Bash` indexed array (non-empty strings fail
+validated with `restic-fleet::common::require-array` and must be a `Bash` indexed array (non-empty strings fail
 immediately with an array-syntax example):
 
 | Variable                | Default                          | Description                                                                                                 |
@@ -216,10 +216,10 @@ immediately with an array-syntax example):
 | `BACKUP_ARGS_FORGET`    | empty `()`                       | `Bash` indexed array of retention flags passed to `restic forget` (`--prune` tokens are stripped)           |
 | `BACKUP_ARGS_STATS`     | `"${BACKUP_ARGS_COMPARE[@]}"`    | `Bash` indexed array passed to `restic --no-lock stats latest --json`                                       |
 | `BACKUP_PRUNE_MODE`     | `none`                           | Post-backup retention step: `none`, `forget`, or `forget-prune` (overridable via CLI `--prune-mode`)        |
-| `BACKUP_EXTRA_TAGS`     | empty                            | Comma-separated extra tags appended to `BACKUP_ARGS_BACKUP` only by `build_standard_args`                   |
-| `BACKUP_TAG_OS_NAME`    | auto-detected (`detect_os_tags`) | OS name tag (`macos`, `dsm`, or lowercased `/etc/os-release` `ID`)                                          |
-| `BACKUP_TAG_OS_VERSION` | auto-detected (`detect_os_tags`) | OS version tag formatted as `<os_name>:<version>`                                                           |
-| `BACKUP_TEMP_FILES`     | empty `()`                       | `Bash` indexed array of temporary paths removed on exit (prefer `restic-fleet::config::register_temp_file`) |
+| `BACKUP_EXTRA_TAGS`     | empty                            | Comma-separated extra tags appended to `BACKUP_ARGS_BACKUP` only by `build-standard-args`                   |
+| `BACKUP_TAG_OS_NAME`    | auto-detected (`detect-os-tags`) | OS name tag (`macos`, `dsm`, or lowercased `/etc/os-release` `ID`)                                          |
+| `BACKUP_TAG_OS_VERSION` | auto-detected (`detect-os-tags`) | OS version tag formatted as `<os_name>:<version>`                                                           |
+| `BACKUP_TEMP_FILES`     | empty `()`                       | `Bash` indexed array of temporary paths removed on exit (prefer `restic-fleet::config::register-temp-file`) |
 
 ### Built-In Backup Helpers
 
@@ -229,7 +229,7 @@ them without any `source` line. When linting `.conf.backup.*` standalone with `s
 `# shellcheck source=` directive is needed; configs are sourced inside a function scope, so top-level `local` variables
 stay private and are freed automatically).
 
-1. **`restic-fleet::backup::detect_os_tags`**:
+1. **`restic-fleet::backup::detect-os-tags`**:
    Detects the host OS without sourcing host files and exports `BACKUP_TAG_OS_NAME` and `BACKUP_TAG_OS_VERSION`.
 2. **`restic-fleet::backup::preview [options] <folder> [exclude-file|-] [extra-files...]`**:
    Supports `--follow-root` (`find -H` for symlinked roots such as `macOS` `/etc/synthetic.conf` `/srv`), `--sudo`,
@@ -240,7 +240,7 @@ stay private and are freed automatically).
    `$XDG_STATE_HOME`, and `$XDG_CACHE_HOME` in pure `Bash`, unescaping `[#]` and `\#` patterns (such as Synology DSM
    `[#]recycle`), and failing fast on unsupported `$` variable syntax. Style `auto` selects dim `ANSI` on a TTY
    (unless `NO_COLOR` is non-empty), `<7>` when `stdout` matches `JOURNAL_STREAM`, or `plain` otherwise.
-3. **`restic-fleet::backup::build_standard_args [options] [--] [targets...]`**:
+3. **`restic-fleet::backup::build-standard-args [options] [--] [targets...]`**:
    Unsets and populates `BACKUP_ARGS_BACKUP` (`--exclude-caches --cleanup-cache ...`), `BACKUP_ARGS_COMPARE`,
    `BACKUP_ARGS_FORGET`, and `BACKUP_ARGS_STATS` as `Bash` indexed arrays in the current shell. Options:
    `--conf-name`, `--host`, `--tag-prefix`, repeatable `--exclude-file` (preserves order, skips empty values, and shares
@@ -254,25 +254,25 @@ stay private and are freed automatically).
      and `--tag` filter already isolates the backup set, `--group-by host` keeps OS version upgrades,
      `BACKUP_EXTRA_TAGS` edits, and ephemeral temporary dump directories in one continuous retention stream while
      protecting snapshots tagged `keep`.
-   - **Overriding or omitting OS tags**: `build_standard_args` calls `detect_os_tags` automatically whenever either
+   - **Overriding or omitting OS tags**: `build-standard-args` calls `detect-os-tags` automatically whenever either
      `BACKUP_TAG_OS_NAME` or `BACKUP_TAG_OS_VERSION` is empty. Set both variables to non-empty strings before calling
-     `build_standard_args` to override them, or skip the helpers and assign the four `BACKUP_ARGS_*`
+     `build-standard-args` to override them, or skip the helpers and assign the four `BACKUP_ARGS_*`
      arrays directly (if you omit `--tag` completely, set `BACKUP_ARGS_COMPARE=(--host "<host>")` explicitly so
      comparisons do not fall back to `--tag <conf>`).
-4. **`restic-fleet::backup::replace_tag <backup|compare|forget|stats> <tag>...`**:
+4. **`restic-fleet::backup::replace-tag <backup|compare|forget|stats> <tag>...`**:
    Joins one or more non-empty tag arguments with commas and replaces the single `--tag` value in
    `BACKUP_ARGS_BACKUP`, `BACKUP_ARGS_COMPARE`, `BACKUP_ARGS_FORGET`, or `BACKUP_ARGS_STATS` after
-   `build_standard_args` without modifying `build_standard_args` defaults. Stops scanning at `--`, preserves
+   `build-standard-args` without modifying `build-standard-args` defaults. Stops scanning at `--`, preserves
    `--tag <val>` versus `--tag=<val>` form, accepts either separate args/array expansions (`"${_tags[@]}"`) or a
    comma-separated string, allows spaces and commas, and fails closed without modifying the target array if the target
    is not a mutable indexed array, any tag value is empty, a `--tag` value is missing, or `--tag` does not appear
    exactly once (useful for version-scoped `compare`/`stats` or appliance/DB `forget`).
-5. **`restic-fleet::backup::create_stage_dir <name>`**:
+5. **`restic-fleet::backup::create-stage-dir <name>`**:
    Creates and validates a private `0700` staging directory `<base>/restic-fleet-stage/<name>` under the first
    existing, writable, non-world-writable directory in `XDG_RUNTIME_DIR`, `/run`, or `XDG_CACHE_HOME` (default
    `$HOME/.cache`), rejects invalid names, symlinks, non-directories, and paths not owned by the current user, registers
-   the `<name>` leaf directory with `restic-fleet::config::register_temp_file` when the `restic-fleet` config API is
-   loaded, and sets `BACKUP_STAGE_DIR`. Call `restic-fleet::config::register_temp_file` directly for any custom
+   the `<name>` leaf directory with `restic-fleet::config::register-temp-file` when the `restic-fleet` config API is
+   loaded, and sets `BACKUP_STAGE_DIR`. Call `restic-fleet::config::register-temp-file` directly for any custom
    temporary paths.
 
 Example `.conf.backup.srv` using built-in `restic-fleet::backup::*` helpers:
@@ -283,9 +283,9 @@ Example `.conf.backup.srv` using built-in `restic-fleet::backup::*` helpers:
 BACKUP_PRUNE_MODE="none"
 _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
 
-restic-fleet::backup::detect_os_tags
+restic-fleet::backup::detect-os-tags
 restic-fleet::backup::preview /srv "${_exclude_file}"
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name srv \
     --exclude-file "${_exclude_file}" \
     /srv
@@ -373,7 +373,7 @@ five are injected by rendered scheduler units (alongside upstream `RESTIC_CACHE_
 | Variable                           | Populated / Injected By                                  | Default / Value                         | Description                                                                                      |
 | :--------------------------------- | :------------------------------------------------------- | :-------------------------------------- | :----------------------------------------------------------------------------------------------- |
 | `RESTIC_FLEET_LIB_DIR`             | Agent startup (exported)                                 | `<prefix>/lib/restic-fleet`             | Library root (`extensions/` and `commands/`); empty when absent                                  |
-| `RESTIC_FLEET_PLATFORM`            | Agent `bootstrap_platform`                               | `linux`, `synology`, `darwin`           | Detected host OS token (`unknown` on unrecognized `uname -s`)                                    |
+| `RESTIC_FLEET_PLATFORM`            | Agent `bootstrap-platform`                               | `linux`, `synology`, `darwin`           | Detected host OS token (`unknown` on unrecognized `uname -s`)                                    |
 | `RESTIC_FLEET_CONFIG_DIR`          | Agent `_config::parse_args`                              | `dirname` of active env file            | Active configuration directory (use for sibling paths such as `lst.exclude.*` or `rclone.conf`)  |
 | `RESTIC_FLEET_ENV_NAME`            | Agent `_config::parse_args` (or `copy` source subshell)  | Derived `<env>` short name              | Active target repository name (or source `<from_env>` inside `copy`'s source subshell)           |
 | `RESTIC_FLEET_ENV_FILE`            | Agent `_config::parse_args` (or `copy` source subshell)  | Resolved `.env.restic.<env>`            | Active target repository env file path (or `--from-env-file` inside `copy`'s source subshell)    |
@@ -393,24 +393,24 @@ five are injected by rendered scheduler units (alongside upstream `RESTIC_CACHE_
 Because the folded `common`, `backup`, and `config` APIs in `src/bin/restic-fleet` load before configuration files run,
 these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>` without an extra `source` line:
 
-- `restic-fleet::common::require_cmd <cmd>...`: verifies one or more required executables exist in `PATH` (returning
+- `restic-fleet::common::require-cmd <cmd>...`: verifies one or more required executables exist in `PATH` (returning
   `1` with an actionable error if any command is missing or no arguments are passed).
-- `restic-fleet::config::derive_env_name <path>`: derives `<env>` by stripping `.env.restic.`, `.env.`, or trailing
+- `restic-fleet::config::derive-env-name <path>`: derives `<env>` by stripping `.env.restic.`, `.env.`, or trailing
   `.env` while preserving dotted names (such as `.env.restic.s3.prod` -> `s3.prod`).
-- `restic-fleet::config::register_temp_file <path>...`: registers temporary files or directories (such as database
+- `restic-fleet::config::register-temp-file <path>...`: registers temporary files or directories (such as database
   dumps or router archives) for automatic `rm -rf` cleanup on exit, error, `SIGINT`, or `SIGTERM` (refusing `/`, `.`,
   and `..`).
 - `restic-fleet::common::info`, `restic-fleet::common::warn`, and `restic-fleet::common::err`: write status lines to
   `stdout` and `Warning:` / `ERROR:` lines to `stderr`.
-- `restic-fleet::common::detect_platform`, `restic-fleet::common::assert_not_binary <path>`, and
-  `restic-fleet::common::resolve_path <path>`.
+- `restic-fleet::common::detect-platform`, `restic-fleet::common::assert-not-binary <path>`, and
+  `restic-fleet::common::resolve-path <path>`.
 - `restic-fleet::common::notify <info|warn|err> <title> [message]`: dispatches notifications once
   `src/lib/extensions/notify.sh` is loaded. Agents load `notify.sh` after `_config::init` completes, so to send a custom
   notification during `.conf.backup.<conf>` evaluation, explicitly run
   `source "${RESTIC_FLEET_LIB_DIR}/extensions/notify.sh"`
   inside `.conf.backup.<conf>` first (never inside `.env.*`, whose non-local variables are exported after sourcing).
 
-`restic-fleet::common::bootstrap_platform` normalizes `PATH` at startup before loading any config file:
+`restic-fleet::common::bootstrap-platform` normalizes `PATH` at startup before loading any config file:
 
 - **`macOS` (`Darwin`)**: prepends `RESTIC_FLEET_BIN_PATH` (if set) and
   `/opt/homebrew/opt/coreutils/libexec/gnubin:/opt/homebrew/bin:/usr/local/bin`, then re-execs under
@@ -466,7 +466,7 @@ slots always run in fixed `gate::host` -> `gate::online` -> `gate::custom` order
 Extension ownership is cleanly partitioned:
 
 - `src/lib/extensions/nm-online.sh` owns `REPO_PREFLIGHT_NM_ONLINE` and `REPO_PREFLIGHT_NM_ONLINE_ARGS`
-  (`phase::prereq`, `gate::host`, and `restic-fleet::nm_online::{help,inspect}`).
+  (`phase::prereq`, `gate::host`, and `restic-fleet::nm-online::{help,inspect}`).
 - `src/lib/extensions/mqtt.sh` owns `REPO_MQTT_ENABLED`, `REPO_PREFLIGHT_MQTT`, `MQTT_PREFLIGHT_*`, and
   `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, and
   `restic-fleet::mqtt::{help,inspect}`).
@@ -514,8 +514,8 @@ Each backend listed in `REPO_NOTIFY_BACKENDS` runs in isolation so a missing too
 
 ## Opt-In `Home Assistant` `MQTT` Autodiscovery & Next-Run Discovery
 
-When `REPO_MQTT_ENABLED="true"` is set in `.env.restic.<env>`, `restic-fleet::mqtt::build_backup_discovery` and
-`restic-fleet::mqtt::build_repo_discovery` in `src/lib/extensions/mqtt.sh` publish retained `Home Assistant` discovery
+When `REPO_MQTT_ENABLED="true"` is set in `.env.restic.<env>`, `restic-fleet::mqtt::build-backup-discovery` and
+`restic-fleet::mqtt::build-repo-discovery` in `src/lib/extensions/mqtt.sh` publish retained `Home Assistant` discovery
 preserving downstream `Home Assistant` and `Telegraf` topic contracts:
 
 | Device     | `device.name` Format                 | Retained Topics                                                                                  |

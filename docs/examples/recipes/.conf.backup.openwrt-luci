@@ -14,7 +14,7 @@
 #   secret-tool store --label="OpenWrt username" device router app_id openwrt host router.example.com type username
 #   secret-tool store --label="OpenWrt password" device router app_id openwrt host router.example.com type password
 
-restic-fleet::common::require_cmd curl jq secret-tool || return 1
+restic-fleet::common::require-cmd curl jq secret-tool || return 1
 
 # --- 1. Router and TLS settings ---
 
@@ -95,26 +95,31 @@ if [[ -z "${_session_id}" || ! "${_session_id}" =~ ^[A-Za-z0-9._-]+$ ]]; then
     return 1
 fi
 
-# --- 5. Stream /cgi-bin/cgi-backup into Restic (no temp files) ---
+# --- 5. Stream /cgi-bin/cgi-backup into Restic ---
 
 BACKUP_TAG_OS_NAME="openwrt"
 BACKUP_TAG_OS_VERSION="openwrt:${_os_ver// /-}"
 
 # Omit the firmware version tag from compare/prune/stats so retention spans upgrades.
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --host "${_router_host_name}" \
     --tag-prefix "system,stream" || return 1
 
-# Pass the validated session ID via env + stdin so it stays off curl's argv.
-export OPENWRT_LUCI_SESSION_ID="${_session_id}"
-# shellcheck disable=SC2016
+# Stage the validated session ID in a private 0600 file (EXIT-cleaned) so it stays
+# off curl's argv and is never exported to later hooks, notify, or stats processes.
+restic-fleet::backup::create-stage-dir "openwrt-luci-${_router_host_name}" || return 1
+local _session_file=""
+_session_file="$(mktemp "${BACKUP_STAGE_DIR}/session.XXXXXX")" || return 1
+chmod 0600 -- "${_session_file}" || return 1
+printf 'sessionid=%s' "${_session_id}" >"${_session_file}" || return 1
+
 BACKUP_ARGS_BACKUP+=(
     --no-cache
     --stdin-filename "openwrt-luci-backup-${_host}.tgz"
     --stdin-from-command
     --
-    sh -c 'printf "sessionid=%s" "${OPENWRT_LUCI_SESSION_ID}" | curl -fsS "$@" --data-binary @-'
-    sh
+    curl -fsS
     ${_tls_args[@]+"${_tls_args[@]}"}
+    --data-binary "@${_session_file}"
     "${_url}/cgi-backup"
 )

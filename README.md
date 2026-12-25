@@ -269,9 +269,9 @@ BACKUP_PRUNE_MODE="none"
 
 local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.home"
 
-restic-fleet::backup::detect_os_tags || return 1
+restic-fleet::backup::detect-os-tags || return 1
 restic-fleet::backup::preview "${HOME}" "${_exclude_file}" || return 1
-restic-fleet::backup::build_standard_args \
+restic-fleet::backup::build-standard-args \
     --conf-name home \
     --exclude-file "${_exclude_file}" \
     "${HOME}" || return 1
@@ -813,7 +813,7 @@ error naming the missing file instead of silently skipping it.
 When you want to override automatic selection and load a specific set of extensions in your own order, set
 `REPO_EXTENSIONS` in `.env.restic.<env>` to a space-separated list such as `REPO_EXTENSIONS="nm-online hooks"`. To
 check which extensions are installed and validate every enabled extension without changing files or running a backup,
-run `restic-fleet doctor --config ~/.config/restic-fleet/.env.restic.primary`.
+run `restic-fleet doctor --config ~/.config/restic-fleet/.conf.restic-fleet`.
 
 ### How to Inspect Extension Details
 
@@ -928,9 +928,9 @@ needs to run `restic` on the router itself.
   fresh firmware flash. Runs unattended anywhere a passwordless `SSH` key is configured.
 - [`docs/examples/recipes/.conf.backup.openwrt-luci`](docs/examples/recipes/.conf.backup.openwrt-luci) - Streams backups
   over `HTTPS` through OpenWrt's [LuCI](https://openwrt.org/docs/guide-user/luci/start) web interface using Restic
-  0.17+ `--stdin-from-command` and zero temporary files. Reads credentials from the desktop keyring via `secret-tool`
-  under `systemd-user` or an interactive desktop terminal, and optionally queries `luci-mod-rpc` for firmware version
-  tags.
+  0.17+ `--stdin-from-command` without temporary archive files (only a private, exit-cleaned session cookie file).
+  Reads credentials from the desktop keyring via `secret-tool` under `systemd-user` or an interactive desktop terminal,
+  and optionally queries `luci-mod-rpc` for firmware version tags.
 
 #### Privileged System Directory Backups
 
@@ -1085,7 +1085,7 @@ and why ad-hoc commands should always go through `restic-fleet exec`.
 ### How Function-Scoped Sourcing Avoids Manual Cleanup
 
 You do not need to wrap `.env.restic.<env>` or `.conf.backup.<conf>` files in a helper function. Internally, both
-`restic-fleet::common::source_env_file` and `_config::source_conf_file`
+`restic-fleet::common::source-env-file` and `_config::source_conf_file`
 in `src/bin/restic-fleet` delegate to `_common::source_file`, a one-line function that declares zero named `local`
 variables of its own and runs `source "$1"`.
 
@@ -1125,8 +1125,8 @@ runtime contract that `restic-fleet` provides:
 
 - **Top-level `local` fails outside a function:** Interactive shells execute at file top level, not inside
   `_common::source_file`, so `Bash` aborts immediately with `local: can only be used in a function`.
-- **Preloaded helpers are missing:** Functions such as `restic-fleet::common::require_cmd` and
-  `restic-fleet::config::derive_env_name` exist only when `restic-fleet` loads the file, so direct sourcing fails with
+- **Preloaded helpers are missing:** Functions such as `restic-fleet::common::require-cmd` and
+  `restic-fleet::config::derive-env-name` exist only when `restic-fleet` loads the file, so direct sourcing fails with
   `command not found`.
 - **Safety checks and secret isolation are skipped:** Even on a plain-variable file with zero `local` declarations or
   helper calls, direct `source` skips binary-file detection, file-permission checks, and `export -n` on
@@ -1154,7 +1154,7 @@ To fail fast with a clear message if someone accidentally runs `source` on a dyn
 [`docs/examples/recipes/.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring):
 
 ```bash
-if ! declare -F restic-fleet::config::derive_env_name >/dev/null 2>&1; then
+if ! declare -F restic-fleet::config::derive-env-name >/dev/null 2>&1; then
     printf 'ERROR: Run via restic-fleet (for example: restic-fleet exec %s -- restic snapshots).\n' \
         "${BASH_SOURCE[0]}" >&2
     return 1

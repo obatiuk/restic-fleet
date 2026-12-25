@@ -36,7 +36,7 @@
 #   REPO_HOST_NAME               Host identity reserved for callers/discovery.
 #   MQTT_ORIGIN_NAME             MQTT origin identity reserved for callers/discovery.
 #   MQTT_ARGS                    Indexed array of resolved mosquitto client flags.
-#   MQTT_STDOUT                  Captured stdout when run_client uses --capture-stdout.
+#   MQTT_STDOUT                  Captured stdout when run-client uses --capture-stdout.
 #   _MQTT_LOADED_ENV_FILE        Private cache of the last sourced REPO_MQTT_ENV_FILE.
 #   _MQTT_TLS_WARNED_KEY         Private deduplication key for TLS warnings.
 #   _RESTIC_MQTT_TEMP_PATHS      Private list of active temp dirs for standalone traps.
@@ -171,26 +171,26 @@ EOF
 }
 
 # Build MQTT_ARGS from structured MQTT_* connection variables.
-# Takes no arguments. Sources REPO_MQTT_ENV_FILE once first via mqtt::load_env
+# Takes no arguments. Sources REPO_MQTT_ENV_FILE once first via _mqtt::load_env
 # when any MQTT feature is active, validates MQTT_PASSWORD contains no CR/LF,
 # then resets MQTT_ARGS and emits -h, -p, -u, --cafile, -i, and --insecure
 # (when MQTT_INSECURE="true") in that order. Never places -P or MQTT_PASSWORD
-# in MQTT_ARGS; mqtt::run_client delivers MQTT_PASSWORD via a private 0600
+# in MQTT_ARGS; mqtt::run-client delivers MQTT_PASSWORD via a private 0600
 # XDG_CONFIG_HOME config file per invocation.
 # Globals:
 #   REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_MQTT, REPO_MQTT_ENV_FILE
-#                           Inspected by mqtt::load_env.
+#                           Inspected by _mqtt::load_env.
 #   MQTT_HOST, MQTT_PORT, MQTT_USERNAME, MQTT_CAFILE, MQTT_CLIENT_ID,
 #   MQTT_INSECURE           Read to build structured mosquitto client flags.
 #   MQTT_PASSWORD           Validated to contain no newline/carriage return.
 #   MQTT_ARGS               Reset and populated with the resolved flag array.
-#   _MQTT_LOADED_ENV_FILE   May be updated by mqtt::load_env.
+#   _MQTT_LOADED_ENV_FILE   May be updated by _mqtt::load_env.
 # Returns:
 #   0 on success; 1 on unexpected argument, load_env failure, or CR/LF in
 #     MQTT_PASSWORD.
-restic-fleet::mqtt::resolve_args() {
+restic-fleet::mqtt::resolve-args() {
     if [[ -n "${1+x}" ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::resolve_args: ${1:-}"
+        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::resolve-args: ${1:-}"
         return 1
     fi
 
@@ -233,11 +233,11 @@ restic-fleet::mqtt::resolve_args() {
 # Globals:
 #   REPO_MQTT_ENABLED       Checked before and after load_env.
 #   REPO_MQTT_ENV_FILE      Loaded via load_env when non-empty.
-#   MQTT_ARGS               Populated by resolve_args when enabled.
+#   MQTT_ARGS               Populated by resolve-args when enabled.
 #   _MQTT_LOADED_ENV_FILE   Updated by load_env.
 # Returns:
 #   0 when disabled (before or after env load) or initialized successfully.
-#   1 on unexpected argument or if load_env or resolve_args fails.
+#   1 on unexpected argument or if load_env or resolve-args fails.
 restic-fleet::mqtt::init() {
     if [[ -n "${1+x}" ]]; then
         restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::init: ${1:-}"
@@ -250,7 +250,7 @@ restic-fleet::mqtt::init() {
     if [[ "${REPO_MQTT_ENABLED:-false}" != "true" ]]; then
         return 0
     fi
-    restic-fleet::mqtt::resolve_args || return 1
+    restic-fleet::mqtt::resolve-args || return 1
 }
 
 # Run mosquitto_pub or mosquitto_sub while keeping MQTT_PASSWORD off argv.
@@ -261,7 +261,7 @@ restic-fleet::mqtt::init() {
 # embedded CR/LF), creates a fresh 0700 directory per invocation under
 # XDG_RUNTIME_DIR or RUNTIME_DIRECTORY (first entry, when writable, user-owned,
 # and not world-writable) or TMPDIR (default /tmp), registers it with
-# config::register_temp_file when restic-fleet config API is loaded (and
+# config::register-temp-file when restic-fleet config API is loaded (and
 # installs a temporary EXIT cleanup trap when no caller EXIT trap is active),
 # writes "-P <password>" to a 0600 "<dir>/<client>" config file, runs the client with XDG_CONFIG_HOME="<dir>" for that command only, and
 # deletes "<dir>" immediately afterward.
@@ -278,7 +278,7 @@ restic-fleet::mqtt::init() {
 #   0 when the client exits 0.
 #   1 on invalid client name, CR/LF in MQTT_PASSWORD, or temp file setup error.
 #   * Exact exit status returned by the mosquitto client.
-restic-fleet::mqtt::run_client() {
+restic-fleet::mqtt::run-client() {
     local _capture_stdout=0
     if [[ "${1:-}" == "--capture-stdout" ]]; then
         _capture_stdout=1
@@ -293,7 +293,7 @@ restic-fleet::mqtt::run_client() {
             ;;
         *)
             restic-fleet::common::err \
-                "restic-fleet::mqtt::run_client requires mosquitto_pub or mosquitto_sub (got '${_client}')."
+                "restic-fleet::mqtt::run-client requires mosquitto_pub or mosquitto_sub (got '${_client}')."
             return 1
             ;;
     esac
@@ -320,7 +320,7 @@ restic-fleet::mqtt::run_client() {
     else
         _base_dir="${TMPDIR:-/tmp}"
     fi
-    _base_dir="$(restic-fleet::common::strip_slashes "${_base_dir}")"
+    _base_dir="$(restic-fleet::common::strip-slashes "${_base_dir}")"
     if [[ "${_base_dir}" == "/" ]]; then
         _base_dir=""
     fi
@@ -344,8 +344,8 @@ restic-fleet::mqtt::run_client() {
     fi
 
     _RESTIC_MQTT_TEMP_PATHS+=("${_cfg_dir}")
-    if declare -F restic-fleet::config::register_temp_file >/dev/null 2>&1; then
-        restic-fleet::config::register_temp_file "${_cfg_dir}"
+    if declare -F restic-fleet::config::register-temp-file >/dev/null 2>&1; then
+        restic-fleet::config::register-temp-file "${_cfg_dir}"
     fi
 
     local _setup_ok=1
@@ -399,7 +399,7 @@ restic-fleet::mqtt::run_client() {
 #   - Non-empty payload: streams raw bytes via process substitution into
 #     "mosquitto_pub -s" instead of -m so secrets and large JSON payloads stay
 #     out of process argv and no trailing newline is added.
-#   - Invokes mosquitto_pub via mqtt::run_client in the current shell so
+#   - Invokes mosquitto_pub via mqtt::run-client in the current shell so
 #     MQTT_PASSWORD is passed through a temporary 0600 XDG_CONFIG_HOME file
 #     rather than -P on argv.
 #
@@ -408,7 +408,7 @@ restic-fleet::mqtt::run_client() {
 # Globals:
 #   REPO_MQTT_ENABLED      Checked up front and again after init.
 #   MQTT_ARGS              Passed to mosquitto_pub after init (never holds -P).
-#   MQTT_PASSWORD          Read by mqtt::run_client when non-empty.
+#   MQTT_PASSWORD          Read by mqtt::run-client when non-empty.
 #   _MQTT_LOADED_ENV_FILE  May be updated by init.
 # Arguments:
 #   -r | --retain  Publish with retained flag (-r).
@@ -478,9 +478,9 @@ restic-fleet::mqtt::publish() {
 
     local _rc=0
     if [[ -z "${_payload}" ]]; then
-        restic-fleet::mqtt::run_client "${_cmd[@]}" -n || _rc=$?
+        restic-fleet::mqtt::run-client "${_cmd[@]}" -n || _rc=$?
     else
-        restic-fleet::mqtt::run_client "${_cmd[@]}" -s < <(printf '%s' "${_payload}") || _rc=$?
+        restic-fleet::mqtt::run-client "${_cmd[@]}" -s < <(printf '%s' "${_payload}") || _rc=$?
     fi
 
     if [[ "${_rc}" -ne 0 ]]; then
@@ -494,7 +494,7 @@ restic-fleet::mqtt::publish() {
         fi
         local _detail=""
         _detail="$(_mqtt::format_publish_detail "${_payload}")"
-        restic-fleet::common::log_verbose --scope mqtt "published ${_topic} (${_retain_label}, ${_detail})"
+        restic-fleet::common::log-verbose --scope mqtt "published ${_topic} (${_retain_label}, ${_detail})"
     fi
 }
 
@@ -507,9 +507,9 @@ restic-fleet::mqtt::publish() {
 #   HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD  Exported for callers.
 # Returns:
 #   0 on success; 1 on unexpected argument or missing RESTIC_FLEET_ENV_NAME.
-restic-fleet::mqtt::build_repo_discovery() {
+restic-fleet::mqtt::build-repo-discovery() {
     if [[ -n "${1+x}" ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::build_repo_discovery: ${1:-}"
+        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::build-repo-discovery: ${1:-}"
         return 1
     fi
     if [[ -z "${RESTIC_FLEET_ENV_NAME:-}" ]]; then
@@ -519,7 +519,7 @@ restic-fleet::mqtt::build_repo_discovery() {
     fi
 
     local _origin_name
-    _origin_name="$(restic-fleet::common::origin_name)"
+    _origin_name="$(restic-fleet::common::origin-name)"
 
     export REPO_UNIQUE_ID="${RESTIC_FLEET_ENV_NAME}"
     export REPO_PRETTY_NAME="Restic Repository: ${RESTIC_FLEET_ENV_NAME}"
@@ -705,9 +705,9 @@ restic-fleet::mqtt::build_repo_discovery() {
 #   HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD           Exported for callers.
 # Returns:
 #   0 on success; 1 on unexpected argument, missing conf/env name, or empty host.
-restic-fleet::mqtt::build_backup_discovery() {
+restic-fleet::mqtt::build-backup-discovery() {
     if [[ -n "${1+x}" ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::build_backup_discovery: ${1:-}"
+        restic-fleet::common::err "Unexpected argument for restic-fleet::mqtt::build-backup-discovery: ${1:-}"
         return 1
     fi
     if [[ -z "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
@@ -720,14 +720,14 @@ restic-fleet::mqtt::build_backup_discovery() {
     fi
 
     local _host_name
-    _host_name="$(restic-fleet::common::host_name)"
+    _host_name="$(restic-fleet::common::host-name)"
     if [[ -z "${_host_name}" ]]; then
         restic-fleet::common::err "Unable to resolve hostname for Home Assistant backup discovery payload."
         return 1
     fi
 
     local _origin_name
-    _origin_name="$(restic-fleet::common::origin_name)"
+    _origin_name="$(restic-fleet::common::origin-name)"
 
     export BACKUP_UNIQUE_ID="${RESTIC_FLEET_CONF_NAME}_${RESTIC_FLEET_ENV_NAME}"
     export BACKUP_PRETTY_NAME="Restic Backup: ${RESTIC_FLEET_CONF_NAME}/${RESTIC_FLEET_ENV_NAME}@${_host_name}"
@@ -900,19 +900,19 @@ restic-fleet::mqtt::inspect() {
     local _enabled=0 _preflight=0 _notify_mqtt=0 _line="" _key="" _val=""
     while IFS= read -r _line || [[ -n "${_line}" ]]; do
         _line="${_line%$'\r'}"
-        _line="$(restic-fleet::common::trim_ws "${_line}")"
+        _line="$(restic-fleet::common::trim-ws "${_line}")"
         case "${_line}" in
             "" | "#"*) continue ;;
-            export[[:space:]]*) _line="$(restic-fleet::common::trim_ws "${_line#export}")" ;;
+            export[[:space:]]*) _line="$(restic-fleet::common::trim-ws "${_line#export}")" ;;
         esac
         case "${_line}" in
             REPO_MQTT_ENABLED=* | REPO_PREFLIGHT_MQTT=* | REPO_NOTIFY_BACKENDS=*) ;;
             *) continue ;;
         esac
         _key="${_line%%=*}"
-        _val="$(restic-fleet::common::trim_ws "${_line#*=}")"
+        _val="$(restic-fleet::common::trim-ws "${_line#*=}")"
         _val="${_val%%[[:space:]]#*}"
-        _val="$(restic-fleet::common::trim_ws "${_val}")"
+        _val="$(restic-fleet::common::trim-ws "${_val}")"
         if [[ "${_val}" == \"*\" && "${#_val}" -ge 2 ]]; then
             _val="${_val:1:${#_val}-2}"
         elif [[ "${_val}" == \'*\' && "${#_val}" -ge 2 ]]; then
@@ -987,7 +987,7 @@ _mqtt::validate_password() {
 _mqtt::runtime_dir_usable() {
     local _dir="${1:-}"
     [[ -n "${_dir}" && -d "${_dir}" && -w "${_dir}" && -O "${_dir}" ]] &&
-        restic-fleet::common::dir_not_world_writable "${_dir}"
+        restic-fleet::common::dir-not-world-writable "${_dir}"
 }
 
 # Remove active MQTT temp paths tracked when no caller EXIT trap was installed.
@@ -1006,7 +1006,7 @@ _mqtt::cleanup_temp_paths() {
 # Takes no arguments. Returns 0 immediately when no MQTT feature is active
 # (REPO_MQTT_ENABLED=true, mqtt in REPO_NOTIFY_BACKENDS, or REPO_PREFLIGHT_MQTT=true),
 # when REPO_MQTT_ENV_FILE is empty, or when the active path matches
-# _MQTT_LOADED_ENV_FILE. Delegates to common::source_env_file so binary files
+# _MQTT_LOADED_ENV_FILE. Delegates to common::source-env-file so binary files
 # (including locked git-crypt blobs) are rejected, permissions are checked, and
 # MQTT_PASSWORD stays unexported in process memory.
 # Globals:
@@ -1020,7 +1020,7 @@ _mqtt::cleanup_temp_paths() {
 # Returns:
 #   0 when inactive, REPO_MQTT_ENV_FILE is empty, already loaded, or sourced cleanly.
 #   1 on unexpected argument.
-#   * Exit status of common::source_env_file on failure.
+#   * Exit status of common::source-env-file on failure.
 _mqtt::load_env() {
     if [[ -n "${1+x}" ]]; then
         restic-fleet::common::err "Unexpected argument for _mqtt::load_env: ${1:-}"
@@ -1038,7 +1038,7 @@ _mqtt::load_env() {
         return 0
     fi
 
-    restic-fleet::common::source_env_file "${_mqtt_env_file}" \
+    restic-fleet::common::source-env-file "${_mqtt_env_file}" \
         "Failed to load MQTT environment file: ${_mqtt_env_file}" || return $?
     _MQTT_LOADED_ENV_FILE="${_mqtt_env_file}"
 }
@@ -1075,15 +1075,15 @@ _mqtt::escape_jinja_single_quoted() {
 _mqtt::prereq() {
     local -a _checked=()
     if _mqtt::pub_enabled; then
-        restic-fleet::common::require_cmd mosquitto_pub || return 1
+        restic-fleet::common::require-cmd mosquitto_pub || return 1
         _checked+=("mosquitto_pub")
         if [[ " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]; then
-            restic-fleet::common::require_cmd jq || return 1
+            restic-fleet::common::require-cmd jq || return 1
             _checked+=("jq")
         fi
     fi
     if _mqtt::preflight_enabled; then
-        restic-fleet::common::require_cmd mosquitto_sub || return 1
+        restic-fleet::common::require-cmd mosquitto_sub || return 1
         _checked+=("mosquitto_sub")
     fi
     if [[ "${#_checked[@]}" -gt 0 ]]; then
@@ -1092,7 +1092,7 @@ _mqtt::prereq() {
         for _item in "${_checked[@]}"; do
             _list="${_list:+${_list}, }${_item}"
         done
-        restic-fleet::common::log_verbose --scope "phase::prereq" "mqtt: ok (${_list})"
+        restic-fleet::common::log-verbose --scope "phase::prereq" "mqtt: ok (${_list})"
     fi
 }
 
@@ -1110,19 +1110,19 @@ _mqtt::setup() {
     fi
     case "${_subcmd}" in
         backup)
-            restic-fleet::mqtt::build_backup_discovery || return $?
-            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            restic-fleet::mqtt::build-backup-discovery || return $?
+            restic-fleet::common::log-verbose --scope "phase::setup" "mqtt: discovery config ready"
             ;;
         check | prune)
-            restic-fleet::mqtt::build_repo_discovery || return $?
-            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            restic-fleet::mqtt::build-repo-discovery || return $?
+            restic-fleet::common::log-verbose --scope "phase::setup" "mqtt: discovery config ready"
             ;;
         stats)
-            restic-fleet::mqtt::build_repo_discovery || return $?
+            restic-fleet::mqtt::build-repo-discovery || return $?
             if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
-                restic-fleet::mqtt::build_backup_discovery || return $?
+                restic-fleet::mqtt::build-backup-discovery || return $?
             fi
-            restic-fleet::common::log_verbose --scope "phase::setup" "mqtt: discovery config ready"
+            restic-fleet::common::log-verbose --scope "phase::setup" "mqtt: discovery config ready"
             ;;
         copy | "") ;;
     esac
@@ -1134,10 +1134,10 @@ _mqtt::preflight() {
         return 0
     fi
 
-    restic-fleet::mqtt::resolve_args || return 1
+    restic-fleet::mqtt::resolve-args || return 1
 
     local _t0="${SECONDS}"
-    restic-fleet::common::log_verbose --scope "gate::online" "mqtt: checking pre-flight topic..."
+    restic-fleet::common::log-verbose --scope "gate::online" "mqtt: checking pre-flight topic..."
     local _topic="${MQTT_PREFLIGHT_TOPIC:-}"
     local _check_cmd="${MQTT_PREFLIGHT_CMD:-}"
 
@@ -1172,7 +1172,7 @@ _mqtt::preflight() {
     fi
 
     local _sub_rc=0
-    restic-fleet::mqtt::run_client --capture-stdout mosquitto_sub \
+    restic-fleet::mqtt::run-client --capture-stdout mosquitto_sub \
         ${MQTT_ARGS[@]+"${MQTT_ARGS[@]}"} \
         -N -t "${_topic}" -C 1 -W "${_timeout}" || _sub_rc=$?
     local _payload="${MQTT_STDOUT}"
@@ -1187,13 +1187,13 @@ _mqtt::preflight() {
     fi
 
     local _cmd_rc=0
-    restic-fleet::common::run_with_scrubbed_env "${BASH:-bash}" -c "${_check_cmd}" \
+    restic-fleet::common::run-with-scrubbed-env "${BASH:-bash}" -c "${_check_cmd}" \
         >/dev/null <<<"${_payload}" || _cmd_rc=$?
     if [[ "${_cmd_rc}" -ne 0 ]]; then
         restic-fleet::common::err "Pre-flight MQTT check failed for topic '${_topic}' (exit ${_cmd_rc})."
         return "${_cmd_rc}"
     fi
-    restic-fleet::common::log_verbose --scope "gate::online" "mqtt: broker reachable ($((SECONDS - _t0))s)"
+    restic-fleet::common::log-verbose --scope "gate::online" "mqtt: broker reachable ($((SECONDS - _t0))s)"
 }
 
 # Publish a structured lifecycle JSON event to Home Assistant MQTT topics.

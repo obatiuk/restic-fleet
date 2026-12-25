@@ -49,6 +49,26 @@ setup() {
     ' _ "${FLEET_BIN}"
     assert_failure 1
     assert_stderr --partial "Invalid hook callback"
+
+    run --separate-stderr bash -c '
+        set -euo pipefail
+        source "$1"
+        restic-fleet::hook::register phase::prereq "-bad-leading"
+    ' _ "${FLEET_BIN}"
+    assert_failure 1
+    assert_stderr --partial "Invalid hook callback"
+}
+
+@test "hook-registry: Verify register accepts kebab-case public callback names" {
+    run --separate-stderr bash -c '
+        set -euo pipefail
+        source "$1"
+        restic-fleet::test::kebab-cb() { printf "kebab:%s\n" "${1:-}"; }
+        restic-fleet::hook::register phase::setup restic-fleet::test::kebab-cb
+        restic-fleet::hook::run phase::setup ok
+    ' _ "${FLEET_BIN}"
+    assert_success
+    assert_output "kebab:ok"
 }
 
 @test "hook-registry: Verify dry-run skips every slot except phase::prereq" {
@@ -213,7 +233,7 @@ EOF
             set -euo pipefail
             source "$1"
             PATH="$3"
-            restic-fleet::nm_online::inspect "$2"
+            restic-fleet::nm-online::inspect "$2"
         ' _ "${NM_ONLINE_LIB}" "${_cfg}" "${_bin_dir}"
     assert_failure 1
     assert_stderr --partial "nm-online executable was not found"
