@@ -54,7 +54,7 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 | `src/lib/extensions/mqtt.sh` (`940` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
 | `src/lib/extensions/notify.sh` (`319` lines)  | Loaded when `REPO_NOTIFY_BACKENDS` is non-empty and not `none`; fault-isolates each backend     |
 | `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)       |
-| `src/lib/commands/units/manage.sh` (`1935`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
+| `src/lib/commands/units/manage.sh` (`1937`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
 | `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`      |
 | `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`              |
 | `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)    |

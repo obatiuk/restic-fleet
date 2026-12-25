@@ -1741,6 +1741,8 @@ EOF
                 restic-fleet::common::err "${_msg}"
                 _check_errors+=("${_msg}")
                 _failures=$((_failures + 1))
+            else
+                restic-fleet::common::log_verbose --scope units "Verified ${_rel}"
             fi
         done
 

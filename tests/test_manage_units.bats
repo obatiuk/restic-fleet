@@ -4121,10 +4121,18 @@ EOF
     assert_success
     assert_output --partial "[staged: ${_stage}]"
 
-    # check: human, -q, JSON pass, and JSON failure
+    # check: human, -v, -q, JSON pass, and JSON failure
     run --separate-stderr _run_manage check --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
     assert_success
     assert_output "OK: 3 unit(s) and required binaries verified (systemd-user)."
+    refute_stderr
+
+    run --separate-stderr _run_manage check -v --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    assert_success
+    assert_output "OK: 3 unit(s) and required binaries verified (systemd-user)."
+    assert_stderr --partial "[units] Verified restic-backup-daily@.timer"
+    assert_stderr --partial "[units] Verified restic-backup@.service"
+    assert_stderr --partial "[units] Verified restic-stats@.service"
 
     run --separate-stderr _run_manage check -q --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
     assert_success
@@ -4136,9 +4144,12 @@ EOF
         <<<"${output}" >/dev/null
 
     rm -f "${_unit_dir}/restic-stats@.service"
-    run --separate-stderr _run_manage check --output json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
+    run --separate-stderr _run_manage check -v --output json --config "${CASE_DIR}/fleet.conf" --prefix "${_prefix}"
     assert_failure
     assert_stderr --partial "Missing installed unit"
+    assert_stderr --partial "[units] Verified restic-backup-daily@.timer"
+    assert_stderr --partial "[units] Verified restic-backup@.service"
+    refute_stderr --partial "[units] Verified restic-stats@.service"
     jq -e '.command == "check" and .ok == false and (.errors | length) == 1' <<<"${output}" >/dev/null
 
     # uninstall: removes remaining 2 files + manifest, repeat reports 0 removed

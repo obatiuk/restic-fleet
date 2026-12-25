@@ -2,6 +2,10 @@
 
 Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
+## dev
+
+- Log each verified unit name on stderr when running unit checks in verbose mode
+
 ## v0.0.1
 
 - Initialize the public MIT repository with Make install and uninstall targets for standalone core, selective
