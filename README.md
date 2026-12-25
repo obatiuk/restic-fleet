@@ -908,7 +908,8 @@ scheduler:
 
 ### Optional Tools
 
-- **MQTT telemetry, alerts, and metered-connection checks:** [`mosquitto_pub`](https://mosquitto.org/man/mosquitto_pub-1.html) and
+- **MQTT telemetry, alerts, and metered-connection checks:**
+  [`mosquitto_pub`](https://mosquitto.org/man/mosquitto_pub-1.html) and
   [`mosquitto_sub`](https://mosquitto.org/man/mosquitto_sub-1.html) from [Eclipse Mosquitto](https://mosquitto.org/).
 - **Cloud remotes and post-upload checks:** [`rclone`](https://rclone.org/).
 - **Timeouts for automatic `restic unlock`:** `timeout` on `Linux` and `Synology DSM`, or Homebrew

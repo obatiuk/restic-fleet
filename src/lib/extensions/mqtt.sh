@@ -31,6 +31,7 @@
 #   MQTT_ARGS               Indexed array of resolved mosquitto client flags.
 #   MQTT_STDOUT             Captured stdout when run_client uses --capture-stdout.
 #   _MQTT_LOADED_ENV_FILE   Private cache of the last sourced REPO_MQTT_ENV_FILE.
+#   _MQTT_TLS_WARNED_KEY    Private deduplication key for TLS warnings.
 #   _RESTIC_MQTT_TEMP_PATHS Private list of active temp dirs for standalone traps.
 #
 # Compatibility:
@@ -89,37 +90,6 @@ if ! declare -p _RESTIC_MQTT_TEMP_PATHS >/dev/null 2>&1; then
     _RESTIC_MQTT_TEMP_PATHS=()
 fi
 
-# Return 0 when MQTT pre-flight gating is enabled.
-_mqtt::preflight_enabled() {
-    [[ "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]
-}
-
-# Return 0 when MQTT publishing is enabled directly or as a notification backend.
-_mqtt::pub_enabled() {
-    [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
-        " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]
-}
-
-# Return 0 when any MQTT feature (publishing, notifications, or pre-flight gate) is active.
-_mqtt::active() {
-    _mqtt::pub_enabled || _mqtt::preflight_enabled
-}
-
-# Reject embedded newline or carriage-return characters in MQTT_PASSWORD.
-_mqtt::validate_password() {
-    if [[ "${MQTT_PASSWORD:-}" == *$'\n'* || "${MQTT_PASSWORD:-}" == *$'\r'* ]]; then
-        restic-fleet::common::err "MQTT_PASSWORD must not contain newline or carriage-return characters."
-        return 1
-    fi
-}
-
-# Return 0 when $1 is an existing writable user-owned non-world-writable directory.
-_mqtt::runtime_dir_usable() {
-    local _dir="${1:-}"
-    [[ -n "${_dir}" && -d "${_dir}" && -w "${_dir}" && -O "${_dir}" ]] &&
-        restic-fleet::common::dir_not_world_writable "${_dir}"
-}
-
 # Shared jq definition for the total_size sensor emitted in both repository
 # and backup Home Assistant discovery payloads.
 # shellcheck disable=SC2016
@@ -138,59 +108,6 @@ def total_size_sensor:
             "if value_json is defined and value_json.total_size is defined else none }}")
     };
 '
-
-# Remove active MQTT temp paths tracked when no caller EXIT trap was installed.
-# shellcheck disable=SC2329
-_mqtt::cleanup_temp_paths() {
-    local _path=""
-    for _path in ${_RESTIC_MQTT_TEMP_PATHS[@]+"${_RESTIC_MQTT_TEMP_PATHS[@]}"}; do
-        if [[ -n "${_path}" ]] && { [[ -e "${_path}" || -L "${_path}" ]]; }; then
-            rm -rf -- "${_path}"
-        fi
-    done
-    _RESTIC_MQTT_TEMP_PATHS=()
-}
-
-# Source REPO_MQTT_ENV_FILE once when any MQTT feature is active.
-# Takes no arguments. Returns 0 immediately when no MQTT feature is active
-# (REPO_MQTT_ENABLED=true, mqtt in REPO_NOTIFY_BACKENDS, or REPO_PREFLIGHT_MQTT=true),
-# when REPO_MQTT_ENV_FILE is empty, or when the active path matches
-# _MQTT_LOADED_ENV_FILE. Delegates to common::source_env_file so binary files
-# (including locked git-crypt blobs) are rejected, permissions are checked, and
-# MQTT_PASSWORD stays unexported in process memory.
-# Globals:
-#   REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_MQTT
-#                          Checked via _mqtt::active.
-#   REPO_MQTT_ENV_FILE     Path to source (no-op when empty).
-#   _MQTT_LOADED_ENV_FILE  Updated to REPO_MQTT_ENV_FILE after a successful source.
-# Side effects:
-#   Evaluates REPO_MQTT_ENV_FILE in the current shell and exports its variables
-#   (except MQTT_PASSWORD).
-# Returns:
-#   0 when inactive, REPO_MQTT_ENV_FILE is empty, already loaded, or sourced cleanly.
-#   1 on unexpected argument.
-#   * Exit status of common::source_env_file on failure.
-_mqtt::load_env() {
-    if [[ -n "${1+x}" ]]; then
-        restic-fleet::common::err "Unexpected argument for _mqtt::load_env: ${1:-}"
-        return 1
-    fi
-
-    if ! _mqtt::active; then
-        return 0
-    fi
-    local _mqtt_env_file="${REPO_MQTT_ENV_FILE:-}"
-    if [[ -z "${_mqtt_env_file}" ]]; then
-        return 0
-    fi
-    if [[ "${_MQTT_LOADED_ENV_FILE}" == "${_mqtt_env_file}" ]]; then
-        return 0
-    fi
-
-    restic-fleet::common::source_env_file "${_mqtt_env_file}" \
-        "Failed to load MQTT environment file: ${_mqtt_env_file}" || return $?
-    _MQTT_LOADED_ENV_FILE="${_mqtt_env_file}"
-}
 
 # Build MQTT_ARGS from structured MQTT_* connection variables.
 # Takes no arguments. Sources REPO_MQTT_ENV_FILE once first via mqtt::load_env
@@ -407,20 +324,6 @@ restic-fleet::mqtt::run_client() {
         trap - EXIT
     fi
     return "${_rc}"
-}
-
-# Format a safe publish detail label without exposing arbitrary payload contents.
-_mqtt::format_publish_detail() {
-    local _payload="${1-}"
-    local LC_ALL=C
-
-    if [[ -z "${_payload}" ]]; then
-        printf 'empty'
-    elif [[ "${_payload}" =~ ^\{\"state\":\"(Running|Idle|Partial|Failure|Skipped)\"\}$ ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-    else
-        printf '%sB' "${#_payload}"
-    fi
 }
 
 # Publish one message to an MQTT topic via mosquitto_pub.
@@ -730,20 +633,6 @@ restic-fleet::mqtt::build_repo_discovery() {
     export HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD
 }
 
-# Escape a string for safe interpolation inside a Jinja2 single-quoted literal.
-_mqtt::escape_jinja_single_quoted() {
-    local _val="$1"
-    local _bs="\\" _sq="'" _cc='}}' _ob='{' _p='%' _h='#'
-    _val="${_val//"${_bs}"/"${_bs}${_bs}"}"
-    _val="${_val//"${_sq}"/"${_bs}${_sq}"}"
-    _val="${_val//$'\r'/\\r}"
-    _val="${_val//$'\n'/\\n}"
-    _val="${_val//"${_cc}"/"}${_bs}x7d"}"
-    _val="${_val//"${_ob}${_p}"/"${_ob}${_bs}x25"}"
-    _val="${_val//"${_ob}${_h}"/"${_ob}${_bs}x23"}"
-    printf '%s' "${_val}"
-}
-
 # Build and export Home Assistant backup discovery topics and JSON payload.
 # Takes no arguments. Preserves the restic-backup-<host>-<conf>-<env> device ID,
 # "Restic Backup: <conf>/<env>@<host>" display name, via_device link, and topic
@@ -936,4 +825,116 @@ restic-fleet::mqtt::build_backup_discovery() {
             }'
     )"
     export HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD
+}
+
+# Return 0 when MQTT pre-flight gating is enabled.
+_mqtt::preflight_enabled() {
+    [[ "${REPO_PREFLIGHT_MQTT:-false}" == "true" ]]
+}
+
+# Return 0 when MQTT publishing is enabled directly or as a notification backend.
+_mqtt::pub_enabled() {
+    [[ "${REPO_MQTT_ENABLED:-false}" == "true" ||
+        " ${REPO_NOTIFY_BACKENDS:-none} " == *[[:space:]]mqtt[[:space:]]* ]]
+}
+
+# Return 0 when any MQTT feature (publishing, notifications, or pre-flight gate) is active.
+_mqtt::active() {
+    _mqtt::pub_enabled || _mqtt::preflight_enabled
+}
+
+# Reject embedded newline or carriage-return characters in MQTT_PASSWORD.
+_mqtt::validate_password() {
+    if [[ "${MQTT_PASSWORD:-}" == *$'\n'* || "${MQTT_PASSWORD:-}" == *$'\r'* ]]; then
+        restic-fleet::common::err "MQTT_PASSWORD must not contain newline or carriage-return characters."
+        return 1
+    fi
+}
+
+# Return 0 when $1 is an existing writable user-owned non-world-writable directory.
+_mqtt::runtime_dir_usable() {
+    local _dir="${1:-}"
+    [[ -n "${_dir}" && -d "${_dir}" && -w "${_dir}" && -O "${_dir}" ]] &&
+        restic-fleet::common::dir_not_world_writable "${_dir}"
+}
+
+# Remove active MQTT temp paths tracked when no caller EXIT trap was installed.
+# shellcheck disable=SC2329
+_mqtt::cleanup_temp_paths() {
+    local _path=""
+    for _path in ${_RESTIC_MQTT_TEMP_PATHS[@]+"${_RESTIC_MQTT_TEMP_PATHS[@]}"}; do
+        if [[ -n "${_path}" ]] && { [[ -e "${_path}" || -L "${_path}" ]]; }; then
+            rm -rf -- "${_path}"
+        fi
+    done
+    _RESTIC_MQTT_TEMP_PATHS=()
+}
+
+# Source REPO_MQTT_ENV_FILE once when any MQTT feature is active.
+# Takes no arguments. Returns 0 immediately when no MQTT feature is active
+# (REPO_MQTT_ENABLED=true, mqtt in REPO_NOTIFY_BACKENDS, or REPO_PREFLIGHT_MQTT=true),
+# when REPO_MQTT_ENV_FILE is empty, or when the active path matches
+# _MQTT_LOADED_ENV_FILE. Delegates to common::source_env_file so binary files
+# (including locked git-crypt blobs) are rejected, permissions are checked, and
+# MQTT_PASSWORD stays unexported in process memory.
+# Globals:
+#   REPO_MQTT_ENABLED, REPO_NOTIFY_BACKENDS, REPO_PREFLIGHT_MQTT
+#                          Checked via _mqtt::active.
+#   REPO_MQTT_ENV_FILE     Path to source (no-op when empty).
+#   _MQTT_LOADED_ENV_FILE  Updated to REPO_MQTT_ENV_FILE after a successful source.
+# Side effects:
+#   Evaluates REPO_MQTT_ENV_FILE in the current shell and exports its variables
+#   (except MQTT_PASSWORD).
+# Returns:
+#   0 when inactive, REPO_MQTT_ENV_FILE is empty, already loaded, or sourced cleanly.
+#   1 on unexpected argument.
+#   * Exit status of common::source_env_file on failure.
+_mqtt::load_env() {
+    if [[ -n "${1+x}" ]]; then
+        restic-fleet::common::err "Unexpected argument for _mqtt::load_env: ${1:-}"
+        return 1
+    fi
+
+    if ! _mqtt::active; then
+        return 0
+    fi
+    local _mqtt_env_file="${REPO_MQTT_ENV_FILE:-}"
+    if [[ -z "${_mqtt_env_file}" ]]; then
+        return 0
+    fi
+    if [[ "${_MQTT_LOADED_ENV_FILE}" == "${_mqtt_env_file}" ]]; then
+        return 0
+    fi
+
+    restic-fleet::common::source_env_file "${_mqtt_env_file}" \
+        "Failed to load MQTT environment file: ${_mqtt_env_file}" || return $?
+    _MQTT_LOADED_ENV_FILE="${_mqtt_env_file}"
+}
+
+# Format a safe publish detail label without exposing arbitrary payload contents.
+_mqtt::format_publish_detail() {
+    local _payload="${1-}"
+    local LC_ALL=C
+
+    if [[ -z "${_payload}" ]]; then
+        printf 'empty'
+    elif [[ "${_payload}" =~ ^\{\"state\":\"(Running|Idle|Partial|Failure|Skipped)\"\}$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%sB' "${#_payload}"
+    fi
+}
+
+# Escape a string for safe interpolation inside a Jinja2 single-quoted literal.
+_mqtt::escape_jinja_single_quoted() {
+    local _val="$1"
+    local _bs="\\" _sq="'" _cc='}}' _ob='{' _p='%' _h='#'
+    _val="${_val//"${_bs}"/"${_bs}${_bs}"}"
+    _val="${_val//"${_sq}"/"${_bs}${_sq}"}"
+    _val="${_val//$'\r'/\\r}"
+    _val="${_val//$'\n'/\\n}"
+    _val="${_val//"${_cc}"/"}${_bs}x7d"}"
+    _val="${_val//"${_ob}${_p}"/"${_ob}${_bs}x25"}"
+    _val="${_val//"${_ob}${_h}"/"${_ob}${_bs}x23"}"
+    printf '%s' "${_val}"
 }

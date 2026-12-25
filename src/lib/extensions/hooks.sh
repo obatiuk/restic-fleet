@@ -70,6 +70,42 @@ MQTT_PREFLIGHT_TIMEOUT="${MQTT_PREFLIGHT_TIMEOUT:-5}"
 REPO_PREFLIGHT_CMD="${REPO_PREFLIGHT_CMD:-}"
 REPO_POST_VERIFY_CMD="${REPO_POST_VERIFY_CMD:-}"
 
+# Run all configured pre-flight gates in order, short-circuiting on failure.
+# Order: preflight_nm_online, then preflight_mqtt, then preflight_cmd.
+# Returns:
+#   0 if all enabled gates pass (or none are enabled).
+#   * Exit code of the first gate that fails.
+restic-fleet::hooks::run_preflight() {
+    _hooks::preflight_nm_online || return $?
+    _hooks::preflight_mqtt || return $?
+    _hooks::preflight_cmd || return $?
+}
+
+# Run the opt-in post-upload verification command via "bash -c".
+# Takes no arguments; reads REPO_POST_VERIFY_CMD. No-op returning 0 when the
+# command is empty. Executes in a child bash -c shell, so it sees exported env
+# vars only (no restic-fleet shell functions or unexported .conf.backup.*
+# variables).
+# Globals:
+#   REPO_POST_VERIFY_CMD  Shell command string executed via bash -c.
+# Returns:
+#   0 when empty or the command succeeds.
+#   1 on unexpected argument.
+#   * Exact exit code of the command on failure.
+restic-fleet::hooks::run_post_verify() {
+    if [[ -n "${1+x}" ]]; then
+        restic-fleet::common::err "Unexpected argument for restic-fleet::hooks::run_post_verify: ${1:-}"
+        return 1
+    fi
+    if [[ -n "${REPO_POST_VERIFY_CMD:-}" ]]; then
+        local _t0="${SECONDS}"
+        restic-fleet::common::log_verbose --scope hooks "Running post-upload verification command..."
+        _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}" || return $?
+        restic-fleet::common::log_verbose --scope hooks "post-upload verification command ok ($((SECONDS - _t0))s)"
+    fi
+    return 0
+}
+
 # Execute a shell command string via "${BASH:-bash} -c" in a secret-scoped subshell.
 # Unsets MQTT_PASSWORD and source-repository RESTIC_FROM_* credentials before
 # spawning the child shell, while keeping target RESTIC_* variables exported for
@@ -268,44 +304,6 @@ _hooks::preflight_cmd() {
         restic-fleet::common::log_verbose --scope hooks "Running custom pre-flight command..."
         _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}" || return $?
         restic-fleet::common::log_verbose --scope hooks "custom pre-flight command ok ($((SECONDS - _t0))s)"
-        return 0
     fi
-    _hooks::run_shell_cmd "Pre-flight command" "${REPO_PREFLIGHT_CMD:-}"
-}
-
-# Run all configured pre-flight gates in order, short-circuiting on failure.
-# Order: preflight_nm_online, then preflight_mqtt, then preflight_cmd.
-# Returns:
-#   0 if all enabled gates pass (or none are enabled).
-#   * Exit code of the first gate that fails.
-restic-fleet::hooks::run_preflight() {
-    _hooks::preflight_nm_online || return $?
-    _hooks::preflight_mqtt || return $?
-    _hooks::preflight_cmd || return $?
-}
-
-# Run the opt-in post-upload verification command via "bash -c".
-# Takes no arguments; reads REPO_POST_VERIFY_CMD. No-op returning 0 when the
-# command is empty. Executes in a child bash -c shell, so it sees exported env
-# vars only (no restic-fleet shell functions or unexported .conf.backup.*
-# variables).
-# Globals:
-#   REPO_POST_VERIFY_CMD  Shell command string executed via bash -c.
-# Returns:
-#   0 when empty or the command succeeds.
-#   1 on unexpected argument.
-#   * Exact exit code of the command on failure.
-restic-fleet::hooks::run_post_verify() {
-    if [[ -n "${1+x}" ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::hooks::run_post_verify: ${1:-}"
-        return 1
-    fi
-    if [[ -n "${REPO_POST_VERIFY_CMD:-}" ]]; then
-        local _t0="${SECONDS}"
-        restic-fleet::common::log_verbose --scope hooks "Running post-upload verification command..."
-        _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}" || return $?
-        restic-fleet::common::log_verbose --scope hooks "post-upload verification command ok ($((SECONDS - _t0))s)"
-        return 0
-    fi
-    _hooks::run_shell_cmd "Post-upload verification command" "${REPO_POST_VERIFY_CMD:-}"
+    return 0
 }

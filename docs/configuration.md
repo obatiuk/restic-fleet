@@ -190,7 +190,7 @@ is not significant, is ignored by `restic-fleet`, and is kept only for consisten
 **Password isolation & TLS consistency checks**: Sourcing `.env.restic.<env>` or `REPO_MQTT_ENV_FILE` un-exports
 `MQTT_PASSWORD` (`export -n`) so broker passwords remain in-process only. When `MQTT_PASSWORD` is non-empty,
 `src/lib/extensions/mqtt.sh` creates a per-invocation `0700` directory under `$XDG_RUNTIME_DIR`, then
-`$RUNTIME_DIRECTORY` (first `:`-delimited entry, provided the directory is writable, user-owned, and non-world-writable),
+`$RUNTIME_DIRECTORY` (first `:`-delimited entry, when writable, user-owned, and non-world-writable),
 and finally `$TMPDIR` (`/tmp`), writes `-P <password>` to a `0600` `mosquitto_pub` or `mosquitto_sub` config file, runs
 the client with `XDG_CONFIG_HOME` set to that directory for that call only, and removes the directory immediately
 afterward (with `EXIT`/`INT`/`TERM` trap protection) so passwords never appear in `ps` or `/proc/*/cmdline`. When

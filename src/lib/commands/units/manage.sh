@@ -169,6 +169,204 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
     if ! declare -p _EXTRA_ARGS_ARR >/dev/null 2>&1; then _EXTRA_ARGS_ARR=(); fi
     if ! declare -p _RENDERED_FILES >/dev/null 2>&1; then _RENDERED_FILES=(); fi
 
+    # Declare a scheduled backup job running `restic-fleet backup` for a conf/env instance.
+    #
+    # Required flags:
+    #   --schedule <name>          Schedule bucket (used in unit names and labels).
+    #   --instance <conf>-<env>    Backup instance identifier (stored in _JOB_ID).
+    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
+    #
+    # Optional backup-specific flags:
+    #   --with-stats               Pass --with-stats to run repository stats refresh.
+    #   --no-with-stats            Explicitly disable stats for this job.
+    #
+    # Optional shared flags:
+    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (no leading/trailing
+    #                              whitespace, '~', '.', '..', or '//' segments).
+    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
+    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
+    #   --label <str>              Explicit launchd job label (ignored by systemd).
+    #   -- <args...>               Extra arguments passed through (no newlines).
+    #
+    # Optional systemd-only flags (accepted here and ignored by launchd):
+    #   --randomized-delay <val>   Per-timer RandomizedDelaySec override.
+    #   --persistent               Set Persistent=true on the timer.
+    #   --no-persistent            Set Persistent=false on the timer.
+    #   --on-boot-sec <val>        Per-timer OnBootSec override.
+    #   --accuracy-sec <val>       Per-timer AccuracySec override.
+    #   --timeout <val>            Per-service TimeoutStartSec override.
+    #
+    # Validation and state:
+    #   Rejects --env, --target, --from, --tag, --host, --name, --command,
+    #   --description, unknown options, and positional arguments. On success,
+    #   appends one aligned slot to _JOB_TYPE ("backup"), _JOB_SCHEDULE, _JOB_ID,
+    #   _JOB_FROM_ENV (empty), _JOB_CALENDAR, _JOB_COMMAND (empty), _JOB_DESC
+    #   (empty), all _JOB_KV_* arrays, and _JOB_SOURCE_LOC.
+    # Returns:
+    #   0 when registered, 1 on any option or validation error (bumps
+    #   _MANIFEST_ERRORS).
+    restic-fleet::job::backup() {
+        _units_dsl::register_job "backup" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
+    }
+
+    # Declare a scheduled repository integrity check job running `restic-fleet check`.
+    #
+    # Required flags:
+    #   --schedule <name>          Schedule bucket (used in unit names and labels).
+    #   --env <env>                Repository environment name (stored in _JOB_ID).
+    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
+    #
+    # Optional shared flags:
+    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
+    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
+    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
+    #   --label <str>              Explicit launchd job label (ignored by systemd).
+    #   -- <args...>               Extra arguments passed through (no newlines).
+    #
+    # Optional systemd-only flags (accepted here and ignored by launchd):
+    #   --randomized-delay <val>, --persistent / --no-persistent,
+    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
+    #
+    # Validation and state:
+    #   Rejects --instance, --with-stats, --no-with-stats, --target, --from, --tag,
+    #   --host, --name, --command, --description, unknown options, and positional
+    #   arguments. On success, appends one aligned slot to _JOB_TYPE ("check"),
+    #   _JOB_SCHEDULE, _JOB_ID, _JOB_CALENDAR, the other _JOB_* arrays, and
+    #   _JOB_SOURCE_LOC.
+    # Returns:
+    #   0 when registered, 1 on any option or validation error (bumps
+    #   _MANIFEST_ERRORS).
+    restic-fleet::job::check() {
+        _units_dsl::register_job "check" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
+    }
+
+    # Declare a scheduled repository prune job running `restic-fleet prune`.
+    #
+    # Required flags:
+    #   --schedule <name>          Schedule bucket (used in unit names and labels).
+    #   --env <env>                Repository environment name (stored in _JOB_ID).
+    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
+    #
+    # Optional prune-specific flags:
+    #   --with-stats               Pass --with-stats to run repository stats refresh.
+    #   --no-with-stats            Explicitly disable stats for this job.
+    #
+    # Optional shared flags:
+    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
+    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
+    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
+    #   --label <str>              Explicit launchd job label (ignored by systemd).
+    #   -- <args...>               Extra arguments passed through (no newlines).
+    #
+    # Optional systemd-only flags (accepted here and ignored by launchd):
+    #   --randomized-delay <val>, --persistent / --no-persistent,
+    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
+    #
+    # Validation and state:
+    #   Rejects --instance, --target, --from, --tag, --host, --name, --command,
+    #   --description, unknown options, and positional arguments.
+    #   On success, appends one aligned slot to _JOB_TYPE ("prune"), _JOB_SCHEDULE,
+    #   _JOB_ID, _JOB_CALENDAR, _JOB_KV_WITH_STATS, the other _JOB_* arrays, and
+    #   _JOB_SOURCE_LOC.
+    # Returns:
+    #   0 when registered, 1 on any option or validation error (bumps
+    #   _MANIFEST_ERRORS).
+    restic-fleet::job::prune() {
+        _units_dsl::register_job "prune" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
+    }
+
+    # Declare a scheduled cross-repository copy job running `restic-fleet copy`.
+    #
+    # Required flags:
+    #   --schedule <name>          Schedule bucket (used in unit names and labels).
+    #   --target <env>             Destination repo env name (stored in _JOB_ID).
+    #   --from <env>               Source repo env name (stored in _JOB_FROM_ENV).
+    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
+    #
+    # Optional copy-specific flags:
+    #   --tag <tag>                Repeatable tag filter (newline-delimited in
+    #                              _JOB_KV_TAGS).
+    #   --host <host>              Repeatable host filter (newline-delimited in
+    #                              _JOB_KV_HOSTS).
+    #   --with-stats               Pass --with-stats to run repository stats refresh.
+    #   --no-with-stats            Explicitly disable stats for this job.
+    #
+    # Optional shared flags:
+    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
+    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
+    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
+    #   --label <str>              Explicit launchd job label (ignored by systemd).
+    #   -- <args...>               Extra arguments passed through (no newlines).
+    #
+    # Optional systemd-only flags (accepted here and ignored by launchd):
+    #   --randomized-delay <val>, --persistent / --no-persistent,
+    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
+    #
+    # Validation and state:
+    #   Rejects --instance, --env, --name, --command, --description, unknown
+    #   options, and positional arguments. On success, appends one aligned slot to
+    #   _JOB_TYPE ("copy"), _JOB_SCHEDULE, _JOB_ID, _JOB_FROM_ENV, _JOB_CALENDAR,
+    #   _JOB_KV_TAGS, _JOB_KV_HOSTS, _JOB_KV_WITH_STATS, the other _JOB_* arrays,
+    #   and _JOB_SOURCE_LOC.
+    # Returns:
+    #   0 when registered, 1 on any option or validation error (bumps
+    #   _MANIFEST_ERRORS).
+    restic-fleet::job::copy() {
+        _units_dsl::register_job "copy" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
+    }
+
+    # Declare a scheduled custom job running an arbitrary command.
+    #
+    # Required flags:
+    #   --name <name>              Custom job name (stored in _JOB_ID).
+    #   --command <cmd>            Command string to run (stored in _JOB_COMMAND).
+    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
+    #
+    # Optional shared flags:
+    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
+    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
+    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
+    #   --label <str>              Explicit launchd job label (ignored by systemd).
+    #
+    # Optional systemd-only flags (accepted here and ignored by launchd):
+    #   --description <text>       Unit Description (empty allowed; systemd falls
+    #                              back to a generated default).
+    #   --randomized-delay <val>, --persistent / --no-persistent,
+    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
+    #
+    # Validation and state:
+    #   Rejects --schedule, trailing '--' extra arguments, --instance, --env,
+    #   --target, --from, --tag, --host, --with-stats, --no-with-stats, unknown
+    #   options, and positional arguments. On success, appends one aligned slot to
+    #   _JOB_TYPE ("custom"), _JOB_SCHEDULE (empty), _JOB_ID, _JOB_FROM_ENV (empty),
+    #   _JOB_CALENDAR, _JOB_COMMAND, _JOB_DESC, the remaining _JOB_KV_* arrays, and
+    #   _JOB_SOURCE_LOC.
+    # Returns:
+    #   0 when registered, 1 on any option or validation error (bumps
+    #   _MANIFEST_ERRORS).
+    restic-fleet::job::custom() {
+        _units_dsl::register_job "custom" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
+    }
+
+    # Parse CLI flags, set up temporary scratch space, load and validate the
+    # manifest, and dispatch the requested subcommand.
+    restic-fleet::units::main() {
+        _units::parse_cli "$@" || exit 1
+
+        _TMP_WORK="$(mktemp -d)"
+        trap '_units::cleanup_tmp' EXIT
+
+        _units::load_manifest || exit 1
+
+        case "${_SUBCMD}" in
+            render) _units::cmd_render ;;
+            install) _units::cmd_install ;;
+            uninstall) _units::cmd_uninstall ;;
+            enable | disable | status) _units::run_live_action "${_SUBCMD}" ;;
+            check) _units::cmd_check ;;
+        esac
+    }
+
     # Resolve path $1 against _WORKDIR (handling "/" without double slashes) and
     # strip trailing slashes; emit nothing when $1 is empty.
     _units_dsl::resolve_against_workdir() {
@@ -826,185 +1024,6 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
         _JOB_SOURCE_LOC+=("${_loc}")
     }
 
-    # Declare a scheduled backup job running `restic-fleet backup` for a conf/env instance.
-    #
-    # Required flags:
-    #   --schedule <name>          Schedule bucket (used in unit names and labels).
-    #   --instance <conf>-<env>    Backup instance identifier (stored in _JOB_ID).
-    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
-    #
-    # Optional backup-specific flags:
-    #   --with-stats               Pass --with-stats to run repository stats refresh.
-    #   --no-with-stats            Explicitly disable stats for this job.
-    #
-    # Optional shared flags:
-    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (no leading/trailing
-    #                              whitespace, '~', '.', '..', or '//' segments).
-    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
-    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
-    #   --label <str>              Explicit launchd job label (ignored by systemd).
-    #   -- <args...>               Extra arguments passed through (no newlines).
-    #
-    # Optional systemd-only flags (accepted here and ignored by launchd):
-    #   --randomized-delay <val>   Per-timer RandomizedDelaySec override.
-    #   --persistent               Set Persistent=true on the timer.
-    #   --no-persistent            Set Persistent=false on the timer.
-    #   --on-boot-sec <val>        Per-timer OnBootSec override.
-    #   --accuracy-sec <val>       Per-timer AccuracySec override.
-    #   --timeout <val>            Per-service TimeoutStartSec override.
-    #
-    # Validation and state:
-    #   Rejects --env, --target, --from, --tag, --host, --name, --command,
-    #   --description, unknown options, and positional arguments. On success,
-    #   appends one aligned slot to _JOB_TYPE ("backup"), _JOB_SCHEDULE, _JOB_ID,
-    #   _JOB_FROM_ENV (empty), _JOB_CALENDAR, _JOB_COMMAND (empty), _JOB_DESC
-    #   (empty), all _JOB_KV_* arrays, and _JOB_SOURCE_LOC.
-    # Returns:
-    #   0 when registered, 1 on any option or validation error (bumps
-    #   _MANIFEST_ERRORS).
-    restic-fleet::job::backup() {
-        _units_dsl::register_job "backup" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
-    }
-
-    # Declare a scheduled repository integrity check job running `restic-fleet check`.
-    #
-    # Required flags:
-    #   --schedule <name>          Schedule bucket (used in unit names and labels).
-    #   --env <env>                Repository environment name (stored in _JOB_ID).
-    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
-    #
-    # Optional shared flags:
-    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
-    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
-    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
-    #   --label <str>              Explicit launchd job label (ignored by systemd).
-    #   -- <args...>               Extra arguments passed through (no newlines).
-    #
-    # Optional systemd-only flags (accepted here and ignored by launchd):
-    #   --randomized-delay <val>, --persistent / --no-persistent,
-    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
-    #
-    # Validation and state:
-    #   Rejects --instance, --with-stats, --no-with-stats, --target, --from, --tag,
-    #   --host, --name, --command, --description, unknown options, and positional
-    #   arguments. On success, appends one aligned slot to _JOB_TYPE ("check"),
-    #   _JOB_SCHEDULE, _JOB_ID, _JOB_CALENDAR, the other _JOB_* arrays, and
-    #   _JOB_SOURCE_LOC.
-    # Returns:
-    #   0 when registered, 1 on any option or validation error (bumps
-    #   _MANIFEST_ERRORS).
-    restic-fleet::job::check() {
-        _units_dsl::register_job "check" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
-    }
-
-    # Declare a scheduled repository prune job running `restic-fleet prune`.
-    #
-    # Required flags:
-    #   --schedule <name>          Schedule bucket (used in unit names and labels).
-    #   --env <env>                Repository environment name (stored in _JOB_ID).
-    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
-    #
-    # Optional prune-specific flags:
-    #   --with-stats               Pass --with-stats to run repository stats refresh.
-    #   --no-with-stats            Explicitly disable stats for this job.
-    #
-    # Optional shared flags:
-    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
-    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
-    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
-    #   --label <str>              Explicit launchd job label (ignored by systemd).
-    #   -- <args...>               Extra arguments passed through (no newlines).
-    #
-    # Optional systemd-only flags (accepted here and ignored by launchd):
-    #   --randomized-delay <val>, --persistent / --no-persistent,
-    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
-    #
-    # Validation and state:
-    #   Rejects --instance, --target, --from, --tag, --host, --name, --command,
-    #   --description, unknown options, and positional arguments.
-    #   On success, appends one aligned slot to _JOB_TYPE ("prune"), _JOB_SCHEDULE,
-    #   _JOB_ID, _JOB_CALENDAR, _JOB_KV_WITH_STATS, the other _JOB_* arrays, and
-    #   _JOB_SOURCE_LOC.
-    # Returns:
-    #   0 when registered, 1 on any option or validation error (bumps
-    #   _MANIFEST_ERRORS).
-    restic-fleet::job::prune() {
-        _units_dsl::register_job "prune" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
-    }
-
-    # Declare a scheduled cross-repository copy job running `restic-fleet copy`.
-    #
-    # Required flags:
-    #   --schedule <name>          Schedule bucket (used in unit names and labels).
-    #   --target <env>             Destination repo env name (stored in _JOB_ID).
-    #   --from <env>               Source repo env name (stored in _JOB_FROM_ENV).
-    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
-    #
-    # Optional copy-specific flags:
-    #   --tag <tag>                Repeatable tag filter (newline-delimited in
-    #                              _JOB_KV_TAGS).
-    #   --host <host>              Repeatable host filter (newline-delimited in
-    #                              _JOB_KV_HOSTS).
-    #   --with-stats               Pass --with-stats to run repository stats refresh.
-    #   --no-with-stats            Explicitly disable stats for this job.
-    #
-    # Optional shared flags:
-    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
-    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
-    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
-    #   --label <str>              Explicit launchd job label (ignored by systemd).
-    #   -- <args...>               Extra arguments passed through (no newlines).
-    #
-    # Optional systemd-only flags (accepted here and ignored by launchd):
-    #   --randomized-delay <val>, --persistent / --no-persistent,
-    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
-    #
-    # Validation and state:
-    #   Rejects --instance, --env, --name, --command, --description, unknown
-    #   options, and positional arguments. On success, appends one aligned slot to
-    #   _JOB_TYPE ("copy"), _JOB_SCHEDULE, _JOB_ID, _JOB_FROM_ENV, _JOB_CALENDAR,
-    #   _JOB_KV_TAGS, _JOB_KV_HOSTS, _JOB_KV_WITH_STATS, the other _JOB_* arrays,
-    #   and _JOB_SOURCE_LOC.
-    # Returns:
-    #   0 when registered, 1 on any option or validation error (bumps
-    #   _MANIFEST_ERRORS).
-    restic-fleet::job::copy() {
-        _units_dsl::register_job "copy" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
-    }
-
-    # Declare a scheduled custom job running an arbitrary command.
-    #
-    # Required flags:
-    #   --name <name>              Custom job name (stored in _JOB_ID).
-    #   --command <cmd>            Command string to run (stored in _JOB_COMMAND).
-    #   --calendar <expr>          systemd OnCalendar or launchd calendar spec.
-    #
-    # Optional shared flags:
-    #   --cache-dir <path>         Override RESTIC_CACHE_DIR (validated path).
-    #   --working-dir <dir>        Override WorkingDirectory (resolved vs _WORKDIR).
-    #   --flock / --no-flock       Enable or disable SCHED_FLOCK_FILE locking.
-    #   --label <str>              Explicit launchd job label (ignored by systemd).
-    #
-    # Optional systemd-only flags (accepted here and ignored by launchd):
-    #   --description <text>       Unit Description (empty allowed; systemd falls
-    #                              back to a generated default).
-    #   --randomized-delay <val>, --persistent / --no-persistent,
-    #   --on-boot-sec <val>, --accuracy-sec <val>, --timeout <val>.
-    #
-    # Validation and state:
-    #   Rejects --schedule, trailing '--' extra arguments, --instance, --env,
-    #   --target, --from, --tag, --host, --with-stats, --no-with-stats, unknown
-    #   options, and positional arguments. On success, appends one aligned slot to
-    #   _JOB_TYPE ("custom"), _JOB_SCHEDULE (empty), _JOB_ID, _JOB_FROM_ENV (empty),
-    #   _JOB_CALENDAR, _JOB_COMMAND, _JOB_DESC, the remaining _JOB_KV_* arrays, and
-    #   _JOB_SOURCE_LOC.
-    # Returns:
-    #   0 when registered, 1 on any option or validation error (bumps
-    #   _MANIFEST_ERRORS).
-    restic-fleet::job::custom() {
-        _units_dsl::register_job "custom" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
-    }
-
     # Populate _EXTRA_ARGS_ARR with CLI flags for job index $1 in mode $2
     # ('systemd' or 'launchd'), adding repeatable --tag/--host, --with-stats
     # (enabled by default on launchd backups when SCHED_STATS_ENABLED=true), and
@@ -1152,25 +1171,6 @@ EOF
         else
             "$@"
         fi
-    }
-
-    # Parse CLI flags, set up temporary scratch space, load and validate the
-    # manifest, and dispatch the requested subcommand.
-    restic-fleet::units::main() {
-        _units::parse_cli "$@" || exit 1
-
-        _TMP_WORK="$(mktemp -d)"
-        trap '_units::cleanup_tmp' EXIT
-
-        _units::load_manifest || exit 1
-
-        case "${_SUBCMD}" in
-            render) _units::cmd_render ;;
-            install) _units::cmd_install ;;
-            uninstall) _units::cmd_uninstall ;;
-            enable | disable | status) _units::run_live_action "${_SUBCMD}" ;;
-            check) _units::cmd_check ;;
-        esac
     }
 
     # Parse and normalize subcommand and option flags (--opt val or --opt=val),

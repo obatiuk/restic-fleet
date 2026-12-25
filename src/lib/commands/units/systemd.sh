@@ -78,428 +78,6 @@ if ! declare -p _DECLARED_STATS >/dev/null 2>&1; then _DECLARED_STATS=(); fi
 if ! declare -p _DECLARED_SERVICES >/dev/null 2>&1; then _DECLARED_SERVICES=(); fi
 if [[ -z "${_DECLARED_TARGETS_COLLECTED+x}" ]]; then _DECLARED_TARGETS_COLLECTED=0; fi
 
-# Trim outer whitespace on each line of $1 and drop blank lines so injected
-# unit blocks preserve INI section layout.
-_systemd::trim_multiline() {
-    local _raw="${1:-}"
-    [[ -n "${_raw}" ]] || return 0
-    local _out="" _line _trimmed
-    while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
-        [[ -n "${_trimmed}" ]] || continue
-        _out="$(_units_dsl::append_line "${_out}" "${_trimmed}")"
-    done <<<"${_raw}"
-    printf '%s' "${_out}"
-}
-
-# Escape backslashes and double quotes in $1 for systemd double-quoted values,
-# and double literal '%' as '%%' only when $2 is "1" (used for cache paths so
-# intentional specifiers elsewhere remain active).
-_systemd::escape_env_value() {
-    local _val="${1:-}"
-    _val="${_val//\\/\\\\}"
-    _val="${_val//\"/\\\"}"
-    if [[ "${2:-0}" == "1" ]]; then
-        _val="${_val//%/%%}"
-    fi
-    printf '%s' "${_val}"
-}
-
-# Strict variant escaping backslashes, double quotes, and every literal '%' as '%%'
-# so values that must remain literal never undergo systemd specifier expansion.
-_systemd::escape_env_value_strict() {
-    _systemd::escape_env_value "${1:-}" 1
-}
-
-# Return 0 if multiline unit snippet $1 has a line matching anchored ERE $2.
-_systemd::has_directive() {
-    grep -qE "^[[:space:]]*$2" <<<"$1"
-}
-
-# Print the last configured User= value from raw SYSTEMD_SERVICE_EXTRA lines $1,
-# matching systemd's last-assignment precedence.
-_systemd::extract_service_user() {
-    local _raw="${1:-}" _user="" _line _trimmed
-    while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
-        if [[ "${_trimmed}" =~ ^User[[:space:]]*=(.*)$ ]]; then
-            _user="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
-        fi
-    done <<<"${_raw}"
-    printf '%s' "${_user}"
-}
-
-# Return 0 if raw SYSTEMD_SERVICE_EXTRA $1 assigns environment variable $2 in an
-# unquoted, quoted, or multi-assignment Environment= line.
-_systemd::has_service_extra_env_var() {
-    grep -qE "^[[:space:]]*Environment[[:space:]]*=([[:space:]\"']*|.*[[:space:]\"'])$2=" <<<"${1:-}"
-}
-
-# Build an escaped RESTIC_CACHE_DIR value for mode $1 ("template" or "custom" $2),
-# escaping literal '%' in paths while keeping intentional %u and %i specifiers
-# unescaped for per-instance expansion.
-_systemd::build_cache_dir_value() {
-    local _mode="$1" _custom_name="${2:-}"
-    local _path
-    _path="$(_systemd::escape_env_value "${SCHED_CACHE_DIR}" 1)"
-
-    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "user" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
-        if [[ "${_CACHE_USER_EFFECTIVE}" == "%u" ]]; then
-            _path="${_path}/%u"
-        else
-            _path="${_path}/$(_systemd::escape_env_value "${_CACHE_USER_EFFECTIVE}" 1)"
-        fi
-    fi
-
-    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "env" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
-        if [[ "${_mode}" == "template" ]]; then
-            _path="${_path}/%i"
-        else
-            _path="${_path}/$(_systemd::escape_env_value "${_custom_name}" 1)"
-        fi
-    fi
-
-    printf '%s' "${_path}"
-}
-
-# Render Environment="..." lines for mode $1 ("template" or "custom" $2, optional
-# --cache-dir $3): auto-inject XDG_CACHE_HOME and RESTIC_CACHE_DIR when absent
-# from SCHED_ENVIRONMENT, then emit SCHED_ENVIRONMENT entries (with $3
-# overriding RESTIC_CACHE_DIR on custom units).
-_systemd::build_service_env() {
-    local _mode="$1" _custom_name="${2:-}" _job_cache_dir="${3:-}"
-    local _out="" _cache_val _i
-
-    if [[ -n "${SCHED_XDG_CACHE_HOME}" ]] && ! _units_dsl::has_service_env_key "XDG_CACHE_HOME"; then
-        _cache_val="$(_systemd::escape_env_value "${SCHED_XDG_CACHE_HOME}" 1)"
-        _out="$(_units_dsl::append_line "${_out}" "Environment=\"XDG_CACHE_HOME=${_cache_val}\"")"
-    fi
-
-    if ! _units_dsl::has_service_env_key "RESTIC_CACHE_DIR"; then
-        if [[ -n "${_job_cache_dir}" ]]; then
-            _cache_val="$(_systemd::escape_env_value "${_job_cache_dir}" 1)"
-            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
-        elif [[ -n "${SCHED_CACHE_DIR}" ]]; then
-            _cache_val="$(_systemd::build_cache_dir_value "${_mode}" "${_custom_name}")"
-            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
-        fi
-    fi
-
-    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
-        if [[ "${_ENV_KEYS[_i]}" == "RESTIC_CACHE_DIR" && -n "${_job_cache_dir}" ]]; then
-            _cache_val="$(_systemd::escape_env_value "${_job_cache_dir}" 1)"
-            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
-        else
-            _out="$(
-                _units_dsl::append_line "${_out}" \
-                    "Environment=\"${_ENV_KEYS[_i]}=$(_systemd::escape_env_value "${_ENV_VALS[_i]}")\""
-            )"
-        fi
-    done
-    printf '%s' "${_out}"
-}
-
-# Quote ExecStart argument token $1 in escaped double quotes when it contains
-# whitespace, quotes, or backslashes; print plain tokens verbatim.
-_systemd::format_arg() {
-    local _arg="$1"
-    if [[ "${_arg}" =~ [[:space:]\"\'\\] ]]; then
-        printf '"%s"' "$(_systemd::escape_env_value "${_arg}")"
-    else
-        printf '%s' "${_arg}"
-    fi
-}
-
-# Serialize _EXTRA_ARGS_ARR into a leading-space-prefixed ExecStart fragment.
-_systemd::format_extra_args() {
-    local _out="" _arg
-    for _arg in ${_EXTRA_ARGS_ARR[@]+"${_EXTRA_ARGS_ARR[@]}"}; do
-        _out="${_out} $(_systemd::format_arg "${_arg}")"
-    done
-    printf '%s' "${_out}"
-}
-
-# Render [Timer] directives from ($1=RandomizedDelaySec, $2=Persistent,
-# $3=OnBootSec, $4=AccuracySec), omitting RandomizedDelaySec= on systemd-219.
-_systemd::build_timer_extra() {
-    local _rand="$1" _pers="$2" _boot="$3" _acc="$4"
-    local _out=""
-    if [[ "${SCHED_BACKEND}" != "systemd-219" && -n "${_rand}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "RandomizedDelaySec=${_rand}")"
-    fi
-    if [[ -n "${_pers}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "Persistent=${_pers}")"
-    fi
-    if [[ -n "${_boot}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "OnBootSec=${_boot}")"
-    fi
-    if [[ -n "${_acc}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "AccuracySec=${_acc}")"
-    fi
-    printf '%s' "${_out}"
-}
-
-# Normalize [Unit] extra block $1 and append ConditionUser=!root on
-# systemd-user when SYSTEMD_USER_CONDITION_USER=true and ConditionUser= is absent.
-_systemd::build_unit_extra() {
-    local _out
-    _out="$(_systemd::trim_multiline "$1")"
-    if [[ "${SCHED_BACKEND}" == "systemd-user" && "${SYSTEMD_USER_CONDITION_USER}" == "true" ]]; then
-        if ! _systemd::has_directive "${_out}" "ConditionUser="; then
-            _out="$(_units_dsl::append_line "${_out}" "ConditionUser=!root")"
-        fi
-    fi
-    printf '%s' "${_out}"
-}
-
-# Validate setting $1 value $2 against systemd.time(7) syntax, rejecting
-# 'infinity' unless mode $3 is 'allow_infinity'.
-_systemd::validate_timespan() {
-    local _name="$1" _val="$2" _mode="${3:-finite}"
-    if [[ -z "${_val}" || "${_val}" == *$'\n'* ]]; then
-        restic-fleet::common::err "${_name} must be a valid systemd time span (got '${_val}')."
-        return 1
-    fi
-    if [[ "${_val}" == "infinity" ]]; then
-        if [[ "${_mode}" == "allow_infinity" ]]; then
-            return 0
-        fi
-        restic-fleet::common::err "${_name} does not accept 'infinity' (specify a finite systemd time span)."
-        return 1
-    fi
-
-    local _num='[0-9]+(\.[0-9]+)?'
-    local _unit='(usec|us|msec|ms|seconds|second|sec|s|minutes|minute|min|m'
-    _unit+='|hours|hour|hr|h|days|day|d|weeks|week|w|months|month|M|years|year|y)'
-    local _plain_re="^${_num}$"
-    local _span_re="^${_num}[ ]*${_unit}([ ]*${_num}[ ]*${_unit})*$"
-    if [[ "${_val}" =~ ${_plain_re} || "${_val}" =~ ${_span_re} ]]; then
-        return 0
-    fi
-    restic-fleet::common::err "${_name} must be a valid systemd time span (got '${_val}')."
-    return 1
-}
-
-# Return 0 if unit snippet or file content $1 sets Restart= to a non-empty
-# value other than 'no'.
-_systemd::has_active_restart_directive() {
-    local _raw="${1:-}" _line _trimmed _val
-    while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
-        if [[ "${_trimmed}" =~ ^Restart[[:space:]]*=(.*)$ ]]; then
-            _val="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
-            if [[ -n "${_val}" && "${_val}" != "no" ]]; then
-                return 0
-            fi
-        fi
-    done <<<"${_raw}"
-    return 1
-}
-
-# Return 0 if rendered unit file $1 defines StartLimitBurst=,
-# StartLimitInterval=, or StartLimitIntervalSec= inside its [Unit] section.
-_systemd::has_unit_section_start_limit() {
-    local _path="$1" _in_unit=0 _line _trimmed
-    while IFS= read -r _line || [[ -n "${_line}" ]]; do
-        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
-        case "${_trimmed}" in
-            \[Unit\]) _in_unit=1 ;;
-            \[*\]) _in_unit=0 ;;
-            *)
-                if ((_in_unit == 1)) &&
-                    [[ "${_trimmed}" =~ ^StartLimit(Burst|Interval|IntervalSec)[[:space:]]*= ]]; then
-                    return 0
-                fi
-                ;;
-        esac
-    done <"${_path}"
-    return 1
-}
-
-# Build the service [Unit] extra block from $1, appending StartLimit*
-# directives on non-219 backends (systemd-219 places them in [Service]).
-_systemd::build_service_unit_extra() {
-    local _out
-    _out="$(_systemd::build_unit_extra "$1")"
-    if [[ "${SCHED_BACKEND}" != "systemd-219" ]]; then
-        if [[ -n "${SYSTEMD_START_LIMIT_INTERVAL_SEC}" ]]; then
-            _out="$(_units_dsl::append_line "${_out}" "StartLimitIntervalSec=${SYSTEMD_START_LIMIT_INTERVAL_SEC}")"
-        fi
-        if [[ -n "${SYSTEMD_START_LIMIT_BURST}" ]]; then
-            _out="$(_units_dsl::append_line "${_out}" "StartLimitBurst=${SYSTEMD_START_LIMIT_BURST}")"
-        fi
-    fi
-    printf '%s' "${_out}"
-}
-
-# Build the trailing [Service] block from SYSTEMD_RESTART*, systemd-219
-# StartLimitInterval=/StartLimitBurst=, and normalized SYSTEMD_SERVICE_EXTRA $1.
-_systemd::build_service_extra() {
-    local _out="" _trimmed_extra
-    if [[ -n "${SYSTEMD_RESTART}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "Restart=${SYSTEMD_RESTART}")"
-    fi
-    if [[ -n "${SYSTEMD_RESTART_SEC}" ]]; then
-        _out="$(_units_dsl::append_line "${_out}" "RestartSec=${SYSTEMD_RESTART_SEC}")"
-    fi
-    if [[ "${SCHED_BACKEND}" == "systemd-219" ]]; then
-        if [[ -n "${SYSTEMD_START_LIMIT_INTERVAL_SEC}" ]]; then
-            _out="$(_units_dsl::append_line "${_out}" "StartLimitInterval=${SYSTEMD_START_LIMIT_INTERVAL_SEC}")"
-        fi
-        if [[ -n "${SYSTEMD_START_LIMIT_BURST}" ]]; then
-            _out="$(_units_dsl::append_line "${_out}" "StartLimitBurst=${SYSTEMD_START_LIMIT_BURST}")"
-        fi
-    fi
-    _trimmed_extra="$(_systemd::trim_multiline "$1")"
-    _units_dsl::append_line "${_out}" "${_trimmed_extra}"
-}
-
-# Build the trailing-space-terminated ExecStart prefix from SCHED_EXEC_WRAPPER
-# and (when $1 is 'true' and SCHED_FLOCK_FILE is set) SCHED_FLOCK_BIN/FILE.
-_systemd::build_exec_prefix() {
-    local _use_flock="$1" _prefix=""
-    if [[ -n "${SCHED_EXEC_WRAPPER}" ]]; then
-        _prefix="${SCHED_EXEC_WRAPPER} "
-    fi
-    if [[ "${_use_flock}" == "true" && -n "${SCHED_FLOCK_FILE}" ]]; then
-        _prefix="${_prefix}$(_systemd::format_arg "${SCHED_FLOCK_BIN//%/%%}")"
-        _prefix+=" $(_systemd::format_arg "${SCHED_FLOCK_FILE//%/%%}") "
-    fi
-    printf '%s' "${_prefix}"
-}
-
-# Emit TimeoutSec=$1 on systemd-219 or TimeoutStartSec=$1 on newer backends
-# when timeout $1 is non-empty.
-_systemd::build_timeout_line() {
-    local _timeout="$1"
-    [[ -n "${_timeout}" ]] || return 0
-    if [[ "${SCHED_BACKEND}" == "systemd-219" ]]; then
-        printf 'TimeoutSec=%s' "${_timeout}"
-    else
-        printf 'TimeoutStartSec=%s' "${_timeout}"
-    fi
-}
-
-# Write [Service] drop-in body $2 to "$1/10-restic-fleet.conf" (mode 0644).
-_systemd::write_dropin() {
-    local _dir="$1" _body="$2"
-    mkdir -p "${_dir}"
-    printf '[Service]\n%s\n' "${_body}" >"${_dir}/10-restic-fleet.conf"
-    chmod 0644 "${_dir}/10-restic-fleet.conf"
-}
-
-# Copy staged units from $1 to scratch dir $2 for systemd-analyze verify,
-# rewriting "${_BIN_DIR}/restic-fleet" literally via POSIX awk ENVIRON/index()
-# to DESTDIR or in-tree binaries when live binaries are not yet installed.
-_systemd::prepare_verify_copy() {
-    local _stage="$1" _vdir="$2"
-    mkdir -p "${_vdir}"
-
-    local _staged_bin_dir _verify_bin_dir=""
-    _staged_bin_dir="$(_units_dsl::prepend_destdir "${_BIN_DIR}")"
-    if [[ -n "${_DESTDIR}" && -d "${_staged_bin_dir}" ]]; then
-        _verify_bin_dir="${_staged_bin_dir}"
-    elif [[ ! -x "${_BIN_DIR}/restic-fleet" && -x "${_UNITS_DIR}/../../../bin/restic-fleet" ]]; then
-        _verify_bin_dir="$(cd -P "${_UNITS_DIR}/../../../bin" && pwd -P)"
-    fi
-
-    local _rel _src _dst
-    for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
-        _src="${_stage}/${_rel}"
-        _dst="${_vdir}/${_rel}"
-        mkdir -p "$(dirname "${_dst}")"
-        if [[ -n "${_verify_bin_dir}" ]]; then
-            _FROM_BIN="${_BIN_DIR}/restic-fleet" _TO_BIN="${_verify_bin_dir}/restic-fleet" \
-                awk '{
-                    from = ENVIRON["_FROM_BIN"]
-                    to = ENVIRON["_TO_BIN"]
-                    line = $0
-                    out = ""
-                    while ((idx = index(line, from)) > 0) {
-                        out = out substr(line, 1, idx - 1) to
-                        line = substr(line, idx + length(from))
-                    }
-                    print out line
-                }' "${_src}" >"${_dst}"
-        else
-            cp "${_src}" "${_dst}"
-        fi
-        chmod 0644 "${_dst}"
-    done
-}
-
-# Run systemctl (adding --user on systemd-user) with all given arguments.
-_systemd::systemctl_run() {
-    if [[ "${SCHED_BACKEND}" == "systemd-user" ]]; then
-        systemctl --user "$@"
-    else
-        systemctl "$@"
-    fi
-}
-
-# Rebuild deduplicated _DECLARED_TIMERS, _DECLARED_STATS, and
-# _DECLARED_SERVICES from loaded jobs and set _DECLARED_TARGETS_COLLECTED=1.
-_systemd::collect_declared_targets() {
-    _DECLARED_TIMERS=()
-    _DECLARED_STATS=()
-    _DECLARED_SERVICES=()
-    local -A _seen_stats=() _seen_services=()
-    local _i _type _sc _id _svc
-
-    for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
-        _type="${_JOB_TYPE[_i]}"
-        _sc="${_JOB_SCHEDULE[_i]}"
-        _id="${_JOB_ID[_i]}"
-        if [[ "${_type}" == "custom" ]]; then
-            _DECLARED_TIMERS+=("${_id}.timer")
-            _svc="${_id}.service"
-        else
-            _DECLARED_TIMERS+=("restic-${_type}-${_sc}@${_id}.timer")
-            _svc="restic-${_type}@${_id}.service"
-            if [[ "${_type}" == "backup" && "${SCHED_STATS_ENABLED}" == "true" &&
-                -z "${_seen_stats[${_id}]:-}" ]]; then
-                _seen_stats["${_id}"]=1
-                _DECLARED_STATS+=("restic-stats@${_id}.service")
-            fi
-        fi
-        if [[ -z "${_seen_services[${_svc}]:-}" ]]; then
-            _seen_services["${_svc}"]=1
-            _DECLARED_SERVICES+=("${_svc}")
-        fi
-    done
-    _DECLARED_TARGETS_COLLECTED=1
-}
-
-# Return 0 if concrete unit $1 belongs to _DECLARED_TIMERS, _DECLARED_STATS,
-# or _DECLARED_SERVICES (preventing orphan drop-in pruning from disabling it).
-_systemd::is_declared_unit() {
-    local _unit="$1" _cand
-    for _cand in \
-        ${_DECLARED_TIMERS[@]+"${_DECLARED_TIMERS[@]}"} \
-        ${_DECLARED_STATS[@]+"${_DECLARED_STATS[@]}"} \
-        ${_DECLARED_SERVICES[@]+"${_DECLARED_SERVICES[@]}"}; do
-        if [[ "${_cand}" == "${_unit}" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Best-effort "systemctl disable --now" for removed relative unit or drop-in
-# path $1, skipping bare *@.* templates.
-_systemd::disable_rel_live() {
-    local _rel="$1"
-    case "${_rel}" in
-        *@.*) return 0 ;;
-        *.timer.d/* | *.service.d/*)
-            _systemd::systemctl_run disable --now "${_rel%%.d/*}" 2>/dev/null || true
-            ;;
-        *.timer | *.service)
-            _systemd::systemctl_run disable --now "${_rel}" 2>/dev/null || true
-            ;;
-    esac
-}
-
 # Apply systemd backend defaults and validate global manifest directives.
 # Resets _DECLARED_TARGETS_COLLECTED=0 so any subsequent orphan check recomputes
 # declared targets after reloading state. Sets default SCHED_UNIT_DIR
@@ -1526,4 +1104,426 @@ restic-fleet::units::systemd::uninstall_live() {
 #   Exit status of systemctl daemon-reload.
 restic-fleet::units::systemd::post_uninstall_live() {
     _systemd::systemctl_run daemon-reload
+}
+
+# Trim outer whitespace on each line of $1 and drop blank lines so injected
+# unit blocks preserve INI section layout.
+_systemd::trim_multiline() {
+    local _raw="${1:-}"
+    [[ -n "${_raw}" ]] || return 0
+    local _out="" _line _trimmed
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        [[ -n "${_trimmed}" ]] || continue
+        _out="$(_units_dsl::append_line "${_out}" "${_trimmed}")"
+    done <<<"${_raw}"
+    printf '%s' "${_out}"
+}
+
+# Escape backslashes and double quotes in $1 for systemd double-quoted values,
+# and double literal '%' as '%%' only when $2 is "1" (used for cache paths so
+# intentional specifiers elsewhere remain active).
+_systemd::escape_env_value() {
+    local _val="${1:-}"
+    _val="${_val//\\/\\\\}"
+    _val="${_val//\"/\\\"}"
+    if [[ "${2:-0}" == "1" ]]; then
+        _val="${_val//%/%%}"
+    fi
+    printf '%s' "${_val}"
+}
+
+# Strict variant escaping backslashes, double quotes, and every literal '%' as '%%'
+# so values that must remain literal never undergo systemd specifier expansion.
+_systemd::escape_env_value_strict() {
+    _systemd::escape_env_value "${1:-}" 1
+}
+
+# Return 0 if multiline unit snippet $1 has a line matching anchored ERE $2.
+_systemd::has_directive() {
+    grep -qE "^[[:space:]]*$2" <<<"$1"
+}
+
+# Print the last configured User= value from raw SYSTEMD_SERVICE_EXTRA lines $1,
+# matching systemd's last-assignment precedence.
+_systemd::extract_service_user() {
+    local _raw="${1:-}" _user="" _line _trimmed
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        if [[ "${_trimmed}" =~ ^User[[:space:]]*=(.*)$ ]]; then
+            _user="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
+        fi
+    done <<<"${_raw}"
+    printf '%s' "${_user}"
+}
+
+# Return 0 if raw SYSTEMD_SERVICE_EXTRA $1 assigns environment variable $2 in an
+# unquoted, quoted, or multi-assignment Environment= line.
+_systemd::has_service_extra_env_var() {
+    grep -qE "^[[:space:]]*Environment[[:space:]]*=([[:space:]\"']*|.*[[:space:]\"'])$2=" <<<"${1:-}"
+}
+
+# Build an escaped RESTIC_CACHE_DIR value for mode $1 ("template" or "custom" $2),
+# escaping literal '%' in paths while keeping intentional %u and %i specifiers
+# unescaped for per-instance expansion.
+_systemd::build_cache_dir_value() {
+    local _mode="$1" _custom_name="${2:-}"
+    local _path
+    _path="$(_systemd::escape_env_value "${SCHED_CACHE_DIR}" 1)"
+
+    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "user" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
+        if [[ "${_CACHE_USER_EFFECTIVE}" == "%u" ]]; then
+            _path="${_path}/%u"
+        else
+            _path="${_path}/$(_systemd::escape_env_value "${_CACHE_USER_EFFECTIVE}" 1)"
+        fi
+    fi
+
+    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "env" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
+        if [[ "${_mode}" == "template" ]]; then
+            _path="${_path}/%i"
+        else
+            _path="${_path}/$(_systemd::escape_env_value "${_custom_name}" 1)"
+        fi
+    fi
+
+    printf '%s' "${_path}"
+}
+
+# Render Environment="..." lines for mode $1 ("template" or "custom" $2, optional
+# --cache-dir $3): auto-inject XDG_CACHE_HOME and RESTIC_CACHE_DIR when absent
+# from SCHED_ENVIRONMENT, then emit SCHED_ENVIRONMENT entries (with $3
+# overriding RESTIC_CACHE_DIR on custom units).
+_systemd::build_service_env() {
+    local _mode="$1" _custom_name="${2:-}" _job_cache_dir="${3:-}"
+    local _out="" _cache_val _i
+
+    if [[ -n "${SCHED_XDG_CACHE_HOME}" ]] && ! _units_dsl::has_service_env_key "XDG_CACHE_HOME"; then
+        _cache_val="$(_systemd::escape_env_value "${SCHED_XDG_CACHE_HOME}" 1)"
+        _out="$(_units_dsl::append_line "${_out}" "Environment=\"XDG_CACHE_HOME=${_cache_val}\"")"
+    fi
+
+    if ! _units_dsl::has_service_env_key "RESTIC_CACHE_DIR"; then
+        if [[ -n "${_job_cache_dir}" ]]; then
+            _cache_val="$(_systemd::escape_env_value "${_job_cache_dir}" 1)"
+            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
+        elif [[ -n "${SCHED_CACHE_DIR}" ]]; then
+            _cache_val="$(_systemd::build_cache_dir_value "${_mode}" "${_custom_name}")"
+            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
+        fi
+    fi
+
+    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
+        if [[ "${_ENV_KEYS[_i]}" == "RESTIC_CACHE_DIR" && -n "${_job_cache_dir}" ]]; then
+            _cache_val="$(_systemd::escape_env_value "${_job_cache_dir}" 1)"
+            _out="$(_units_dsl::append_line "${_out}" "Environment=\"RESTIC_CACHE_DIR=${_cache_val}\"")"
+        else
+            _out="$(
+                _units_dsl::append_line "${_out}" \
+                    "Environment=\"${_ENV_KEYS[_i]}=$(_systemd::escape_env_value "${_ENV_VALS[_i]}")\""
+            )"
+        fi
+    done
+    printf '%s' "${_out}"
+}
+
+# Quote ExecStart argument token $1 in escaped double quotes when it contains
+# whitespace, quotes, or backslashes; print plain tokens verbatim.
+_systemd::format_arg() {
+    local _arg="$1"
+    if [[ "${_arg}" =~ [[:space:]\"\'\\] ]]; then
+        printf '"%s"' "$(_systemd::escape_env_value "${_arg}")"
+    else
+        printf '%s' "${_arg}"
+    fi
+}
+
+# Serialize _EXTRA_ARGS_ARR into a leading-space-prefixed ExecStart fragment.
+_systemd::format_extra_args() {
+    local _out="" _arg
+    for _arg in ${_EXTRA_ARGS_ARR[@]+"${_EXTRA_ARGS_ARR[@]}"}; do
+        _out="${_out} $(_systemd::format_arg "${_arg}")"
+    done
+    printf '%s' "${_out}"
+}
+
+# Render [Timer] directives from ($1=RandomizedDelaySec, $2=Persistent,
+# $3=OnBootSec, $4=AccuracySec), omitting RandomizedDelaySec= on systemd-219.
+_systemd::build_timer_extra() {
+    local _rand="$1" _pers="$2" _boot="$3" _acc="$4"
+    local _out=""
+    if [[ "${SCHED_BACKEND}" != "systemd-219" && -n "${_rand}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "RandomizedDelaySec=${_rand}")"
+    fi
+    if [[ -n "${_pers}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "Persistent=${_pers}")"
+    fi
+    if [[ -n "${_boot}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "OnBootSec=${_boot}")"
+    fi
+    if [[ -n "${_acc}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "AccuracySec=${_acc}")"
+    fi
+    printf '%s' "${_out}"
+}
+
+# Normalize [Unit] extra block $1 and append ConditionUser=!root on
+# systemd-user when SYSTEMD_USER_CONDITION_USER=true and ConditionUser= is absent.
+_systemd::build_unit_extra() {
+    local _out
+    _out="$(_systemd::trim_multiline "$1")"
+    if [[ "${SCHED_BACKEND}" == "systemd-user" && "${SYSTEMD_USER_CONDITION_USER}" == "true" ]]; then
+        if ! _systemd::has_directive "${_out}" "ConditionUser="; then
+            _out="$(_units_dsl::append_line "${_out}" "ConditionUser=!root")"
+        fi
+    fi
+    printf '%s' "${_out}"
+}
+
+# Validate setting $1 value $2 against systemd.time(7) syntax, rejecting
+# 'infinity' unless mode $3 is 'allow_infinity'.
+_systemd::validate_timespan() {
+    local _name="$1" _val="$2" _mode="${3:-finite}"
+    if [[ -z "${_val}" || "${_val}" == *$'\n'* ]]; then
+        restic-fleet::common::err "${_name} must be a valid systemd time span (got '${_val}')."
+        return 1
+    fi
+    if [[ "${_val}" == "infinity" ]]; then
+        if [[ "${_mode}" == "allow_infinity" ]]; then
+            return 0
+        fi
+        restic-fleet::common::err "${_name} does not accept 'infinity' (specify a finite systemd time span)."
+        return 1
+    fi
+
+    local _num='[0-9]+(\.[0-9]+)?'
+    local _unit='(usec|us|msec|ms|seconds|second|sec|s|minutes|minute|min|m'
+    _unit+='|hours|hour|hr|h|days|day|d|weeks|week|w|months|month|M|years|year|y)'
+    local _plain_re="^${_num}$"
+    local _span_re="^${_num}[ ]*${_unit}([ ]*${_num}[ ]*${_unit})*$"
+    if [[ "${_val}" =~ ${_plain_re} || "${_val}" =~ ${_span_re} ]]; then
+        return 0
+    fi
+    restic-fleet::common::err "${_name} must be a valid systemd time span (got '${_val}')."
+    return 1
+}
+
+# Return 0 if unit snippet or file content $1 sets Restart= to a non-empty
+# value other than 'no'.
+_systemd::has_active_restart_directive() {
+    local _raw="${1:-}" _line _trimmed _val
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        if [[ "${_trimmed}" =~ ^Restart[[:space:]]*=(.*)$ ]]; then
+            _val="$(restic-fleet::common::trim_ws "${BASH_REMATCH[1]}")"
+            if [[ -n "${_val}" && "${_val}" != "no" ]]; then
+                return 0
+            fi
+        fi
+    done <<<"${_raw}"
+    return 1
+}
+
+# Return 0 if rendered unit file $1 defines StartLimitBurst=,
+# StartLimitInterval=, or StartLimitIntervalSec= inside its [Unit] section.
+_systemd::has_unit_section_start_limit() {
+    local _path="$1" _in_unit=0 _line _trimmed
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _trimmed="$(restic-fleet::common::trim_ws "${_line}")"
+        case "${_trimmed}" in
+            \[Unit\]) _in_unit=1 ;;
+            \[*\]) _in_unit=0 ;;
+            *)
+                if ((_in_unit == 1)) &&
+                    [[ "${_trimmed}" =~ ^StartLimit(Burst|Interval|IntervalSec)[[:space:]]*= ]]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done <"${_path}"
+    return 1
+}
+
+# Build the service [Unit] extra block from $1, appending StartLimit*
+# directives on non-219 backends (systemd-219 places them in [Service]).
+_systemd::build_service_unit_extra() {
+    local _out
+    _out="$(_systemd::build_unit_extra "$1")"
+    if [[ "${SCHED_BACKEND}" != "systemd-219" ]]; then
+        if [[ -n "${SYSTEMD_START_LIMIT_INTERVAL_SEC}" ]]; then
+            _out="$(_units_dsl::append_line "${_out}" "StartLimitIntervalSec=${SYSTEMD_START_LIMIT_INTERVAL_SEC}")"
+        fi
+        if [[ -n "${SYSTEMD_START_LIMIT_BURST}" ]]; then
+            _out="$(_units_dsl::append_line "${_out}" "StartLimitBurst=${SYSTEMD_START_LIMIT_BURST}")"
+        fi
+    fi
+    printf '%s' "${_out}"
+}
+
+# Build the trailing [Service] block from SYSTEMD_RESTART*, systemd-219
+# StartLimitInterval=/StartLimitBurst=, and normalized SYSTEMD_SERVICE_EXTRA $1.
+_systemd::build_service_extra() {
+    local _out="" _trimmed_extra
+    if [[ -n "${SYSTEMD_RESTART}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "Restart=${SYSTEMD_RESTART}")"
+    fi
+    if [[ -n "${SYSTEMD_RESTART_SEC}" ]]; then
+        _out="$(_units_dsl::append_line "${_out}" "RestartSec=${SYSTEMD_RESTART_SEC}")"
+    fi
+    if [[ "${SCHED_BACKEND}" == "systemd-219" ]]; then
+        if [[ -n "${SYSTEMD_START_LIMIT_INTERVAL_SEC}" ]]; then
+            _out="$(_units_dsl::append_line "${_out}" "StartLimitInterval=${SYSTEMD_START_LIMIT_INTERVAL_SEC}")"
+        fi
+        if [[ -n "${SYSTEMD_START_LIMIT_BURST}" ]]; then
+            _out="$(_units_dsl::append_line "${_out}" "StartLimitBurst=${SYSTEMD_START_LIMIT_BURST}")"
+        fi
+    fi
+    _trimmed_extra="$(_systemd::trim_multiline "$1")"
+    _units_dsl::append_line "${_out}" "${_trimmed_extra}"
+}
+
+# Build the trailing-space-terminated ExecStart prefix from SCHED_EXEC_WRAPPER
+# and (when $1 is 'true' and SCHED_FLOCK_FILE is set) SCHED_FLOCK_BIN/FILE.
+_systemd::build_exec_prefix() {
+    local _use_flock="$1" _prefix=""
+    if [[ -n "${SCHED_EXEC_WRAPPER}" ]]; then
+        _prefix="${SCHED_EXEC_WRAPPER} "
+    fi
+    if [[ "${_use_flock}" == "true" && -n "${SCHED_FLOCK_FILE}" ]]; then
+        _prefix="${_prefix}$(_systemd::format_arg "${SCHED_FLOCK_BIN//%/%%}")"
+        _prefix+=" $(_systemd::format_arg "${SCHED_FLOCK_FILE//%/%%}") "
+    fi
+    printf '%s' "${_prefix}"
+}
+
+# Emit TimeoutSec=$1 on systemd-219 or TimeoutStartSec=$1 on newer backends
+# when timeout $1 is non-empty.
+_systemd::build_timeout_line() {
+    local _timeout="$1"
+    [[ -n "${_timeout}" ]] || return 0
+    if [[ "${SCHED_BACKEND}" == "systemd-219" ]]; then
+        printf 'TimeoutSec=%s' "${_timeout}"
+    else
+        printf 'TimeoutStartSec=%s' "${_timeout}"
+    fi
+}
+
+# Write [Service] drop-in body $2 to "$1/10-restic-fleet.conf" (mode 0644).
+_systemd::write_dropin() {
+    local _dir="$1" _body="$2"
+    mkdir -p "${_dir}"
+    printf '[Service]\n%s\n' "${_body}" >"${_dir}/10-restic-fleet.conf"
+    chmod 0644 "${_dir}/10-restic-fleet.conf"
+}
+
+# Copy staged units from $1 to scratch dir $2 for systemd-analyze verify,
+# rewriting "${_BIN_DIR}/restic-fleet" literally via POSIX awk ENVIRON/index()
+# to DESTDIR or in-tree binaries when live binaries are not yet installed.
+_systemd::prepare_verify_copy() {
+    local _stage="$1" _vdir="$2"
+    mkdir -p "${_vdir}"
+
+    local _staged_bin_dir _verify_bin_dir=""
+    _staged_bin_dir="$(_units_dsl::prepend_destdir "${_BIN_DIR}")"
+    if [[ -n "${_DESTDIR}" && -d "${_staged_bin_dir}" ]]; then
+        _verify_bin_dir="${_staged_bin_dir}"
+    elif [[ ! -x "${_BIN_DIR}/restic-fleet" && -x "${_UNITS_DIR}/../../../bin/restic-fleet" ]]; then
+        _verify_bin_dir="$(cd -P "${_UNITS_DIR}/../../../bin" && pwd -P)"
+    fi
+
+    local _rel _src _dst
+    for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
+        _src="${_stage}/${_rel}"
+        _dst="${_vdir}/${_rel}"
+        mkdir -p "$(dirname "${_dst}")"
+        if [[ -n "${_verify_bin_dir}" ]]; then
+            _FROM_BIN="${_BIN_DIR}/restic-fleet" _TO_BIN="${_verify_bin_dir}/restic-fleet" \
+                awk '{
+                    from = ENVIRON["_FROM_BIN"]
+                    to = ENVIRON["_TO_BIN"]
+                    line = $0
+                    out = ""
+                    while ((idx = index(line, from)) > 0) {
+                        out = out substr(line, 1, idx - 1) to
+                        line = substr(line, idx + length(from))
+                    }
+                    print out line
+                }' "${_src}" >"${_dst}"
+        else
+            cp "${_src}" "${_dst}"
+        fi
+        chmod 0644 "${_dst}"
+    done
+}
+
+# Run systemctl (adding --user on systemd-user) with all given arguments.
+_systemd::systemctl_run() {
+    if [[ "${SCHED_BACKEND}" == "systemd-user" ]]; then
+        systemctl --user "$@"
+    else
+        systemctl "$@"
+    fi
+}
+
+# Rebuild deduplicated _DECLARED_TIMERS, _DECLARED_STATS, and
+# _DECLARED_SERVICES from loaded jobs and set _DECLARED_TARGETS_COLLECTED=1.
+_systemd::collect_declared_targets() {
+    _DECLARED_TIMERS=()
+    _DECLARED_STATS=()
+    _DECLARED_SERVICES=()
+    local -A _seen_stats=() _seen_services=()
+    local _i _type _sc _id _svc
+
+    for ((_i = 0; _i < ${#_JOB_TYPE[@]}; _i++)); do
+        _type="${_JOB_TYPE[_i]}"
+        _sc="${_JOB_SCHEDULE[_i]}"
+        _id="${_JOB_ID[_i]}"
+        if [[ "${_type}" == "custom" ]]; then
+            _DECLARED_TIMERS+=("${_id}.timer")
+            _svc="${_id}.service"
+        else
+            _DECLARED_TIMERS+=("restic-${_type}-${_sc}@${_id}.timer")
+            _svc="restic-${_type}@${_id}.service"
+            if [[ "${_type}" == "backup" && "${SCHED_STATS_ENABLED}" == "true" &&
+                -z "${_seen_stats[${_id}]:-}" ]]; then
+                _seen_stats["${_id}"]=1
+                _DECLARED_STATS+=("restic-stats@${_id}.service")
+            fi
+        fi
+        if [[ -z "${_seen_services[${_svc}]:-}" ]]; then
+            _seen_services["${_svc}"]=1
+            _DECLARED_SERVICES+=("${_svc}")
+        fi
+    done
+    _DECLARED_TARGETS_COLLECTED=1
+}
+
+# Return 0 if concrete unit $1 belongs to _DECLARED_TIMERS, _DECLARED_STATS,
+# or _DECLARED_SERVICES (preventing orphan drop-in pruning from disabling it).
+_systemd::is_declared_unit() {
+    local _unit="$1" _cand
+    for _cand in \
+        ${_DECLARED_TIMERS[@]+"${_DECLARED_TIMERS[@]}"} \
+        ${_DECLARED_STATS[@]+"${_DECLARED_STATS[@]}"} \
+        ${_DECLARED_SERVICES[@]+"${_DECLARED_SERVICES[@]}"}; do
+        if [[ "${_cand}" == "${_unit}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Best-effort "systemctl disable --now" for removed relative unit or drop-in
+# path $1, skipping bare *@.* templates.
+_systemd::disable_rel_live() {
+    local _rel="$1"
+    case "${_rel}" in
+        *@.*) return 0 ;;
+        *.timer.d/* | *.service.d/*)
+            _systemd::systemctl_run disable --now "${_rel%%.d/*}" 2>/dev/null || true
+            ;;
+        *.timer | *.service)
+            _systemd::systemctl_run disable --now "${_rel}" 2>/dev/null || true
+            ;;
+    esac
 }

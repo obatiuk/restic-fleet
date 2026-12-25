@@ -50,12 +50,12 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 | Module                                        | Role & Lazy-Load Trigger                                                                        |
 | :-------------------------------------------- | :---------------------------------------------------------------------------------------------- |
 | `src/bin/restic-fleet`                        | Standalone CLI (`backup`, `check`, `copy`, `exec`, `prune`, `stats`, `doctor`, `units`) + core  |
-| `src/lib/extensions/hooks.sh` (`311` lines)   | Loaded by `load_optional_libs` when `REPO_PREFLIGHT_*` or `REPO_POST_VERIFY_CMD` is active      |
-| `src/lib/extensions/mqtt.sh` (`915` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
+| `src/lib/extensions/hooks.sh` (`309` lines)   | Loaded by `load_optional_libs` when `REPO_PREFLIGHT_*` or `REPO_POST_VERIFY_CMD` is active      |
+| `src/lib/extensions/mqtt.sh` (`940` lines)    | Env loading, off-`argv` client runner, publishing, and `Home Assistant` discovery builders      |
 | `src/lib/extensions/notify.sh` (`319` lines)  | Loaded when `REPO_NOTIFY_BACKENDS` is non-empty and not `none`; fault-isolates each backend     |
 | `src/lib/extensions/scheduler.sh` (`302`)     | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection)       |
-| `src/lib/commands/units/manage.sh` (`1922`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
-| `src/lib/commands/units/systemd.sh` (`1514`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`      |
+| `src/lib/commands/units/manage.sh` (`1935`)   | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units` |
+| `src/lib/commands/units/systemd.sh` (`1529`)  | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`      |
 | `src/lib/commands/units/launchd.sh` (`896`)   | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`              |
 | `src/lib/commands/units/render-template.awk`  | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)    |
 
@@ -147,21 +147,24 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 
 - **Pre-source binary and mode gate**: `common::assert_not_binary` scans the full file for NUL bytes via POSIX `tr`
   and `wc` (prefixing bare names with `./` so leading-hyphen filenames never parse as options) and rejects binary files,
-  including locked `git-crypt` blobs. `common::check_file_perms` uses `find -L -prune` to reject world-writable (`-0002`)
-  files or parent directories before any shell code is sourced, and warns on group-writable or world/group-readable
-  secrets.
+  including locked `git-crypt` blobs. `common::check_file_perms` uses `find -L -prune` to reject world-writable
+  (`-0002`) files or parent directories before any shell code is sourced, and warns on group-writable or
+  world/group-readable secrets.
 - **Off-`argv` `MQTT_PASSWORD` delivery**: `common::source_env_file` runs `export -n MQTT_PASSWORD` immediately after
   sourcing so child processes (`restic`, `rclone`, hooks) never inherit broker credentials. When `MQTT_PASSWORD` is
   set (validated free of CR/LF), `mqtt::run_client` creates an ephemeral `0700` directory in
-  `$XDG_RUNTIME_DIR` or `$TMPDIR`, writes `-P <password>` to a `0600` `<dir>/mosquitto_{pub,sub}` file, registers the
-  directory for trap cleanup, runs the client with `XDG_CONFIG_HOME=<dir>`, and deletes `<dir>` immediately.
+  `$XDG_RUNTIME_DIR`, then `$RUNTIME_DIRECTORY` (first `:`-delimited entry, when writable, user-owned, and
+  non-world-writable), and finally `$TMPDIR` (`/tmp`), writes `-P <password>` to a `0600` `<dir>/mosquitto_{pub,sub}`
+  file, registers the directory for trap cleanup, runs the client with `XDG_CONFIG_HOME=<dir>`, and deletes `<dir>`
+  immediately.
 - **Isolated `copy` source credentials**: `restic-fleet copy` never sources `--from-env-file` in the target shell. A
   child subshell clears `RESTIC_*`, sets `RESTIC_FLEET_ENV_{NAME,FILE}` to the source repository, sources
   `--from-env-file`, and writes NUL-framed `RESTIC_{REPOSITORY,PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}` values
   mapped into `RESTIC_FROM_*` in the parent process.
-- **Child hook & notification scrubbing**: `hooks.sh` (`_hooks_exec_scoped_cmd`) and `notify.sh` (`_notify_exec`) run
-  external commands in a subshell that explicitly unsets `MQTT_PASSWORD` and `RESTIC_FROM_{PASSWORD,PASSWORD_FILE,
-  PASSWORD_COMMAND,KEY_HINT}` while keeping target `RESTIC_*` variables available for repository verification.
+- **Child hook & notification scrubbing**: `hooks.sh` (`_hooks::exec_scoped_cmd`) and `notify.sh` (`_notify::exec`)
+  delegate to `restic-fleet::common::run_with_scrubbed_env`, which closes any inherited lock FD and explicitly unsets
+  `MQTT_PASSWORD` and `RESTIC_FROM_{PASSWORD,PASSWORD_FILE,PASSWORD_COMMAND,KEY_HINT}` while keeping target `RESTIC_*`
+  variables available for repository verification.
 - **Safe temporary path cleanup**: `_config::cleanup_temp_files` strips trailing slashes and refuses `""`, `"/"`, `"."`,
   and `".."` before removing registered `BACKUP_TEMP_FILES` on `EXIT` or fatal signals.
 
@@ -177,14 +180,14 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
                       └─► cmp -s diff-install (0644) + prune .restic-fleet.manifest orphans + restorecon / reload
 ```
 
-| Dialect          | Target OS & Manager               | Key Dialect Adaptations                                                                  |
-| :--------------- | :-------------------------------- | :--------------------------------------------------------------------------------------- |
-| `systemd-system` | `Linux` system (`systemd 245+`)   | `@dummy.` template verification, `[Unit]` `StartLimit*`, `[Service]` `Restart*`, SELinux |
-| `systemd-user`   | `Linux` `--user` (`systemd 245+`) | `ConditionUser=!root`, `%u` cache isolation, `SCHED_EXEC_WRAPPER`, headless D-Bus skip   |
-| `systemd-219`    | `Synology DSM 7` (`systemd 219`)  | Bans `RandomizedDelaySec=`/`Restart=`/`CacheDirectory=`; `TimeoutSec=`; `shuf` jitter    |
-| `launchd-daemon` | `macOS` `/Library/LaunchDaemons`  | `system` domain, `LAUNCHD_DAEMON_USER`, inline `--with-stats`, `RESTIC_FLEET_LOG_*`      |
-| `launchd-agent`  | `macOS` `~/Library/LaunchAgents`  | `gui/<LAUNCHD_AGENT_UID>` domain, omits `UserName`, `$USER` cache isolation              |
-| Direct CLI       | `Synology DSM 6` (Task Scheduler) | Untested; runs `restic-fleet <cmd>` (`bootstrap_platform` keeps DSM paths first)         |
+| Dialect          | Target OS & Manager               | Key Dialect Adaptations                                                                     |
+| :--------------- | :-------------------------------- | :------------------------------------------------------------------------------------------ |
+| `systemd-system` | `Linux` system (`systemd 245+`)   | `@dummy.` verify, `RuntimeDirectory=restic-fleet`, `[Unit]` `StartLimit*`, `Restart*`, SELinux |
+| `systemd-user`   | `Linux` `--user` (`systemd 245+`) | `ConditionUser=!root`, `%u` cache isolation, `SCHED_EXEC_WRAPPER`, headless D-Bus skip      |
+| `systemd-219`    | `Synology DSM 7` (`systemd 219`)  | Bans `RandomizedDelaySec=`/`Restart=`/`CacheDirectory=`; `TimeoutSec=`; `shuf` jitter       |
+| `launchd-daemon` | `macOS` `/Library/LaunchDaemons`  | `system` domain, `LAUNCHD_DAEMON_USER`, inline `--with-stats`, `RESTIC_FLEET_LOG_*`         |
+| `launchd-agent`  | `macOS` `~/Library/LaunchAgents`  | `gui/<LAUNCHD_AGENT_UID>` domain, omits `UserName`, `$USER` cache isolation                 |
+| Direct CLI       | `Synology DSM 6` (Task Scheduler) | Untested; runs `restic-fleet <cmd>` (`bootstrap_platform` keeps DSM paths first)            |
 
 ## 6. Home Assistant MQTT Telemetry Contract
 

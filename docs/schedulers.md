@@ -310,8 +310,9 @@ Compatibility notes by scheduler dialect:
 
 - Installs into `/etc/systemd/system` by default and validates template units by symlinking `@.` templates to
   `@dummy.` inside a temporary staging directory before calling `systemd-analyze verify`.
-- Supports `RandomizedDelaySec=`, `TimeoutStartSec=`, and `RequiresMountsFor=` in `SYSTEMD_UNIT_EXTRA`, with
-  `SCHED_FLOCK_FILE="/run/restic-fleet.flock"` for host-wide serialization.
+- Supports `RandomizedDelaySec=`, `TimeoutStartSec=`, and `RequiresMountsFor=` in `SYSTEMD_UNIT_EXTRA`, emits
+  `RuntimeDirectory=restic-fleet` on rendered service units, and uses `SCHED_FLOCK_FILE="/run/restic-fleet.flock"` for
+  host-wide serialization.
 - Supports opt-in transient-failure retries across rendered `Type=oneshot` service units (never `.timer` units) via
   `SYSTEMD_RESTART="on-failure"`, `SYSTEMD_RESTART_SEC="3"`, `SYSTEMD_START_LIMIT_BURST="2"`, and
   `SYSTEMD_START_LIMIT_INTERVAL_SEC="10"` (all disabled by default). `Restart=` and `RestartSec=` render in `[Service]`

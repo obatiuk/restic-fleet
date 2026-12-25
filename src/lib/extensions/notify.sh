@@ -70,6 +70,76 @@ REPO_NOTIFY_MQTT_TOPIC="${REPO_NOTIFY_MQTT_TOPIC:-}"
 REPO_NOTIFY_MQTT_SEVERITIES="${REPO_NOTIFY_MQTT_SEVERITIES:-err}"
 REPO_NOTIFY_CMD="${REPO_NOTIFY_CMD:-}"
 
+# Dispatch a notification across REPO_NOTIFY_BACKENDS with per-backend isolation.
+# Validates that at least severity and title are supplied (message defaults to
+# "") and that severity is strictly "info", "warn", or "err". Iterates through
+# REPO_NOTIFY_BACKENDS in order, swallowing individual backend failures
+# ("|| true") so a warning or missing executable in one backend never prevents
+# remaining backends from running or aborts the caller. Empty entries and
+# "none" are ignored silently; unknown backend names emit a warning and
+# continue.
+#
+# Runs backend helpers in the current shell (no subshell) so _notify::desktop can
+# update REPO_NOTIFY_SEND_ID across repeated calls and _notify::mqtt can
+# lazy-source mqtt.sh once.
+# Globals:
+#   REPO_NOTIFY_BACKENDS     Whitespace-delimited backends (default "none").
+#   REPO_NOTIFY_SEND_APP, REPO_NOTIFY_SEND_ID
+#                            Used by notify-send; REPO_NOTIFY_SEND_ID may be updated.
+#   REPO_MQTT_ENABLED, REPO_NOTIFY_MQTT_TOPIC, REPO_NOTIFY_MQTT_SEVERITIES
+#                            Used by mqtt (lazy-sources mqtt.sh; needs jq).
+#   REPO_NOTIFY_CMD          Used by exec.
+#   _RESTIC_FLEET_MQTT_LOADED, _MQTT_LOADED_ENV_FILE, MQTT_ARGS
+#                            May be populated when the mqtt backend runs.
+# Arguments:
+#   $1  Severity: "info", "warn", or "err".
+#   $2  Notification title.
+#   $3  Optional notification message (defaults to "").
+# Side effects:
+#   Sends notifications via enabled backends; logs warnings to stderr on
+#   invalid arguments, unknown backends, missing binaries, or backend failures.
+# Returns:
+#   1 if fewer than 2 arguments are provided or severity is unrecognized.
+#   0 otherwise (including when one or more backends fail).
+restic-fleet::notify::send() {
+    if [[ $# -lt 2 ]]; then
+        restic-fleet::common::warn "restic-fleet::notify::send requires severity, title, and message arguments."
+        return 1
+    fi
+
+    local _severity="$1"
+    local _title="$2"
+    local _message="${3:-}"
+
+    case "${_severity}" in
+        info | warn | err) ;;
+        *)
+            restic-fleet::common::warn "Unknown notification severity: ${_severity}"
+            return 1
+            ;;
+    esac
+
+    local -a _backends=()
+    local IFS=$' \t\n'
+    read -r -d '' -a _backends <<<"${REPO_NOTIFY_BACKENDS:-none}" || true
+    if [[ "${#_backends[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    local _backend
+    for _backend in "${_backends[@]}"; do
+        case "${_backend}" in
+            "" | none) ;;
+            notify-send) _notify::desktop "${_severity}" "${_title}" "${_message}" || true ;;
+            synology) _notify::synology "${_severity}" "${_title}" "${_message}" || true ;;
+            mqtt) _notify::mqtt "${_severity}" "${_title}" "${_message}" || true ;;
+            exec) _notify::exec "${_severity}" "${_title}" "${_message}" || true ;;
+            *) restic-fleet::common::warn "Unknown notification backend: ${_backend}" ;;
+        esac
+    done
+    return 0
+}
+
 # Encode a two-key JSON object via jq so arbitrary text is safely escaped.
 # Emits the exact "jq executable not found in PATH." error and returns 1 when
 # jq is unavailable.
@@ -246,74 +316,4 @@ _notify::exec() {
         restic-fleet::common::warn "Notification command failed (exit ${_rc})."
         return "${_rc}"
     fi
-}
-
-# Dispatch a notification across REPO_NOTIFY_BACKENDS with per-backend isolation.
-# Validates that at least severity and title are supplied (message defaults to
-# "") and that severity is strictly "info", "warn", or "err". Iterates through
-# REPO_NOTIFY_BACKENDS in order, swallowing individual backend failures
-# ("|| true") so a warning or missing executable in one backend never prevents
-# remaining backends from running or aborts the caller. Empty entries and
-# "none" are ignored silently; unknown backend names emit a warning and
-# continue.
-#
-# Runs backend helpers in the current shell (no subshell) so _notify::desktop can
-# update REPO_NOTIFY_SEND_ID across repeated calls and _notify::mqtt can
-# lazy-source mqtt.sh once.
-# Globals:
-#   REPO_NOTIFY_BACKENDS     Whitespace-delimited backends (default "none").
-#   REPO_NOTIFY_SEND_APP, REPO_NOTIFY_SEND_ID
-#                            Used by notify-send; REPO_NOTIFY_SEND_ID may be updated.
-#   REPO_MQTT_ENABLED, REPO_NOTIFY_MQTT_TOPIC, REPO_NOTIFY_MQTT_SEVERITIES
-#                            Used by mqtt (lazy-sources mqtt.sh; needs jq).
-#   REPO_NOTIFY_CMD          Used by exec.
-#   _RESTIC_FLEET_MQTT_LOADED, _MQTT_LOADED_ENV_FILE, MQTT_ARGS
-#                            May be populated when the mqtt backend runs.
-# Arguments:
-#   $1  Severity: "info", "warn", or "err".
-#   $2  Notification title.
-#   $3  Optional notification message (defaults to "").
-# Side effects:
-#   Sends notifications via enabled backends; logs warnings to stderr on
-#   invalid arguments, unknown backends, missing binaries, or backend failures.
-# Returns:
-#   1 if fewer than 2 arguments are provided or severity is unrecognized.
-#   0 otherwise (including when one or more backends fail).
-restic-fleet::notify::send() {
-    if [[ $# -lt 2 ]]; then
-        restic-fleet::common::warn "restic-fleet::notify::send requires severity, title, and message arguments."
-        return 1
-    fi
-
-    local _severity="$1"
-    local _title="$2"
-    local _message="${3:-}"
-
-    case "${_severity}" in
-        info | warn | err) ;;
-        *)
-            restic-fleet::common::warn "Unknown notification severity: ${_severity}"
-            return 1
-            ;;
-    esac
-
-    local -a _backends=()
-    local IFS=$' \t\n'
-    read -r -d '' -a _backends <<<"${REPO_NOTIFY_BACKENDS:-none}" || true
-    if [[ "${#_backends[@]}" -eq 0 ]]; then
-        return 0
-    fi
-
-    local _backend
-    for _backend in "${_backends[@]}"; do
-        case "${_backend}" in
-            "" | none) ;;
-            notify-send) _notify::desktop "${_severity}" "${_title}" "${_message}" || true ;;
-            synology) _notify::synology "${_severity}" "${_title}" "${_message}" || true ;;
-            mqtt) _notify::mqtt "${_severity}" "${_title}" "${_message}" || true ;;
-            exec) _notify::exec "${_severity}" "${_title}" "${_message}" || true ;;
-            *) restic-fleet::common::warn "Unknown notification backend: ${_backend}" ;;
-        esac
-    done
-    return 0
 }

@@ -52,6 +52,61 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     unset _rf_sched_dir _rf_sched_bin
 fi
 
+# Discover the earliest next scheduled backup run for an instance in ISO-8601 UTC.
+# Selects the discovery strategy from the detected host platform:
+#   - darwin   Emits nothing (launchd exposes no next-run CLI).
+#   - synology Lists all timers across system and user managers in text mode.
+#   - linux    Lists all timers across system and user managers with
+#              --output=json (falling back to text mode on older systemd).
+#   - other    Emits nothing.
+# Returns 0 with empty output when systemctl is absent from PATH or no matching
+# restic-backup-*@<instance>.timer unit has an upcoming run. Fails only when
+# systemctl exists and neither manager call succeeds (or JSON output is corrupt).
+# Globals:
+#   RESTIC_FLEET_DSM_VERSION_FILE  Used indirectly via common::detect_platform.
+# Arguments:
+#   $1  Combined backup "<conf>-<env>" instance identifier (required).
+# Outputs:
+#   Writes a single ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to stdout when
+#   an upcoming run exists, or nothing otherwise. Diagnostics go to stderr.
+# Side effects:
+#   Invokes systemctl (and jq or date/gdate) on Linux and Synology hosts when
+#   systemctl is available on PATH.
+# Returns:
+#   0 on success (including darwin, missing systemctl, or no scheduled match).
+#   1 on missing instance name or unexpected extra arguments.
+#   * Non-zero exit status from systemctl (when both managers fail) or jq.
+restic-fleet::scheduler::next_run() {
+    local _instance="${1:-}"
+    if [[ $# -gt 1 ]]; then
+        restic-fleet::common::err "Unexpected argument for restic-fleet::scheduler::next_run: ${2:-}"
+        return 1
+    fi
+    if [[ -z "${_instance}" ]]; then
+        restic-fleet::common::err "restic-fleet::scheduler::next_run requires an instance name."
+        return 1
+    fi
+
+    local _platform
+    _platform="$(restic-fleet::common::detect_platform)"
+    case "${_platform}" in
+        darwin)
+            return 0
+            ;;
+        synology)
+            command -v systemctl >/dev/null 2>&1 || return 0
+            _scheduler::next_run_text "${_instance}"
+            ;;
+        linux)
+            command -v systemctl >/dev/null 2>&1 || return 0
+            _scheduler::next_run_linux "${_instance}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
 # Return 0 when unit token $1 matches restic-backup-<schedule>@<instance>.timer for $2.
 _scheduler::matches_backup_timer() {
     local _unit="$1"
@@ -244,59 +299,4 @@ _scheduler::next_run_linux() {
     fi
 
     _scheduler::next_run_text "${_instance}"
-}
-
-# Discover the earliest next scheduled backup run for an instance in ISO-8601 UTC.
-# Selects the discovery strategy from the detected host platform:
-#   - darwin   Emits nothing (launchd exposes no next-run CLI).
-#   - synology Lists all timers across system and user managers in text mode.
-#   - linux    Lists all timers across system and user managers with
-#              --output=json (falling back to text mode on older systemd).
-#   - other    Emits nothing.
-# Returns 0 with empty output when systemctl is absent from PATH or no matching
-# restic-backup-*@<instance>.timer unit has an upcoming run. Fails only when
-# systemctl exists and neither manager call succeeds (or JSON output is corrupt).
-# Globals:
-#   RESTIC_FLEET_DSM_VERSION_FILE  Used indirectly via common::detect_platform.
-# Arguments:
-#   $1  Combined backup "<conf>-<env>" instance identifier (required).
-# Outputs:
-#   Writes a single ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to stdout when
-#   an upcoming run exists, or nothing otherwise. Diagnostics go to stderr.
-# Side effects:
-#   Invokes systemctl (and jq or date/gdate) on Linux and Synology hosts when
-#   systemctl is available on PATH.
-# Returns:
-#   0 on success (including darwin, missing systemctl, or no scheduled match).
-#   1 on missing instance name or unexpected extra arguments.
-#   * Non-zero exit status from systemctl (when both managers fail) or jq.
-restic-fleet::scheduler::next_run() {
-    local _instance="${1:-}"
-    if [[ $# -gt 1 ]]; then
-        restic-fleet::common::err "Unexpected argument for restic-fleet::scheduler::next_run: ${2:-}"
-        return 1
-    fi
-    if [[ -z "${_instance}" ]]; then
-        restic-fleet::common::err "restic-fleet::scheduler::next_run requires an instance name."
-        return 1
-    fi
-
-    local _platform
-    _platform="$(restic-fleet::common::detect_platform)"
-    case "${_platform}" in
-        darwin)
-            return 0
-            ;;
-        synology)
-            command -v systemctl >/dev/null 2>&1 || return 0
-            _scheduler::next_run_text "${_instance}"
-            ;;
-        linux)
-            command -v systemctl >/dev/null 2>&1 || return 0
-            _scheduler::next_run_linux "${_instance}"
-            ;;
-        *)
-            return 0
-            ;;
-    esac
 }

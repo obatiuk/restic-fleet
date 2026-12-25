@@ -1,188 +1,120 @@
 # shellcheck shell=bash disable=SC2034,SC2168
-# Remote OpenWrt router backup over HTTPS LuCI without requiring SSH access.
+# Remote OpenWrt router backup over HTTPS LuCI (no SSH required).
 # Execution mode: Unattended (systemd-user with unlocked desktop keyring) or interactive desktop terminal.
 # Cannot run headless as root / systemd-system; uses no sudo.
-# Sourced by restic-fleet in a function scope: top-level `local` variables stay private and are
-# freed automatically (`SC2168` above silences standalone shellcheck on top-level `local`).
+# Sourced inside a function scope, so top-level `local` variables stay private (`SC2168`).
 #
-# How it works:
-#   1. Fetches the router URL, username, and password from your Linux desktop keyring via `secret-tool`.
-#   2. Queries OpenWrt's LuCI JSON-RPC API to read the exact firmware version for snapshot tagging.
-#   3. Logs into the LuCI web interface to obtain a temporary `sysauth` session cookie.
-#   4. Streams `/cgi-bin/cgi-backup` straight into Restic using `--stdin-from-command` with zero temp files.
+# Copy to ~/.config/restic-fleet/.conf.backup.router and schedule `--instance router-<env>`.
+# Keep the filename suffix matching `_router_host_name` so `backup` and `stats` agree.
 #
-# How to use this file:
-#   Copy to ~/.config/restic-fleet/.conf.backup.router and schedule with `--instance router-<env>`.
-#   Keep the `.conf.backup.<name>` filename suffix matching `_router_host_name` below so `restic-fleet backup`
-#   and `restic-fleet stats` report the same configuration name.
+# Requirements: Restic 0.17+ (--stdin-from-command), curl, jq, secret-tool, and luci-mod-rpc (optional).
 #
-# Requirements:
-#   - Restic 0.17+ for `--stdin-from-command`
-#     See https://restic.readthedocs.io/en/stable/040_backup.html#reading-data-from-stdin
-#   - `curl`, `jq`, and `secret-tool` installed on the backup host.
-#   - `SCHED_BACKEND="systemd-user"` or an interactive desktop terminal with an unlocked keyring.
-#   - `luci-mod-rpc` installed on the OpenWrt router for automatic firmware version tagging.
-#     If you do not want `luci-mod-rpc`, set `_os_ver="unknown"` and remove Step 4 below.
-#
-# One-time setup: store your router URL and LuCI login credentials in the desktop keyring:
-#   secret-tool store --label="OpenWrt router URL"      device router app_id openwrt host router.example.com type url
-#   secret-tool store --label="OpenWrt router username" \
-#       device router app_id openwrt host router.example.com type username
-#   secret-tool store --label="OpenWrt router password" \
-#       device router app_id openwrt host router.example.com type password
-#
-# Example URL to store in the keyring: https://router.example.com
-
-# --- 1. Check required tools ---
+# One-time keyring setup (example URL: https://router.example.com):
+#   secret-tool store --label="OpenWrt URL"      device router app_id openwrt host router.example.com type url
+#   secret-tool store --label="OpenWrt username" device router app_id openwrt host router.example.com type username
+#   secret-tool store --label="OpenWrt password" device router app_id openwrt host router.example.com type password
 
 restic-fleet::common::require_cmd curl jq secret-tool || return 1
 
-# --- 2. Load credentials, query OpenWrt, and build Restic arguments ---
+# --- 1. Router and TLS settings ---
 
-# `restic-fleet` sources this file inside a function scope, so top-level `local` variables
-# keep temporary values and plaintext credentials private and free them on every return path.
-
-# Short host label used for snapshot `--host` (keep matching the `.conf.backup.<name>` filename suffix).
 local _router_host_name="router"
+local _host="${_router_host_name}.example.com"
 
-# Full hostname stored in the desktop keyring `host` attribute and embedded in the backup filename.
-local _router_host="${_router_host_name}.example.com"
+# Strict system CA check by default.
+# Private CA: (--cacert /etc/pki/ca-trust/source/anchors/router-ca.crt)
+# Last resort on an isolated network only (disables TLS verification): (-k)
+local -a _tls_args=()
 
-# Keyring attributes shared across all three router secrets.
-local -a _lookup_base=(
-    device router
-    app_id openwrt
-    host "${_router_host}"
-)
+# --- 2. Load URL and credentials from the desktop keyring ---
 
-# TLS options passed to curl.
-# Defaults to strict system CA verification (`()`).
-# If your router uses a private CA, set `(--cacert /etc/pki/ca-trust/source/anchors/router-ca.crt)`.
-# Only opt into `(-k)` as a last resort on an isolated management network; `-k` disables certificate verification.
-local -a _curl_tls_args=()
+local -a _keyring_attrs=(device router app_id openwrt host "${_host}")
+local _url="" _user="" _pass=""
+local _key="" _val=""
+for _key in url username password; do
+    if ! _val="$(secret-tool lookup "${_keyring_attrs[@]}" type "${_key}")" || [[ -z "${_val}" ]]; then
+        printf 'ERROR: secret-tool returned no %s for %s.\n' "${_key}" "${_host}" >&2
+        return 1
+    fi
+    case "${_key}" in
+        url) _url="${_val%/}/cgi-bin" ;;
+        username) _user="${_val}" ;;
+        password) _pass="${_val}" ;;
+    esac
+done
 
-# --- 3. Load router URL and credentials from the desktop keyring ---
+# --- 3. Query OpenWrt firmware version (optional; needs luci-mod-rpc) ---
+# To skip this step, replace it with: local _os_ver="unknown"
+# Credentials and auth tokens travel on stdin so they stay out of process lists (`ps`).
 
-local _router_luci_url=""
-local _router_luci_username=""
-local _router_luci_password=""
-
-if ! _router_luci_url="$(secret-tool lookup "${_lookup_base[@]}" type url)" || [[ -z "${_router_luci_url}" ]]; then
-    printf 'ERROR: secret-tool lookup returned no LuCI URL for %s.\n' "${_router_host}" >&2
-    return 1
-fi
-if ! _router_luci_username="$(secret-tool lookup "${_lookup_base[@]}" type username)" ||
-    [[ -z "${_router_luci_username}" ]]; then
-    printf 'ERROR: secret-tool lookup returned no LuCI username for %s.\n' "${_router_host}" >&2
-    return 1
-fi
-if ! _router_luci_password="$(secret-tool lookup "${_lookup_base[@]}" type password)" ||
-    [[ -z "${_router_luci_password}" ]]; then
-    printf 'ERROR: secret-tool lookup returned no LuCI password for %s.\n' "${_router_host}" >&2
-    return 1
-fi
-
-# Strip any trailing slash from the stored URL before appending /cgi-bin.
-_router_luci_url="${_router_luci_url%/}/cgi-bin"
-
-# --- 4. Query OpenWrt firmware version via LuCI JSON-RPC ---
-
-# Build a JSON-RPC login request via stdin so credentials stay out of jq and curl argv.
-local _auth_token_payload
-_auth_token_payload="$(
-    printf '%s\0%s' "${_router_luci_username}" "${_router_luci_password}" |
-        jq -Rsc 'split("\u0000") | {id: 1, method: "login", params: [.[0], .[1]]}'
-)" || return 1
-
-local _auth_response
-_auth_response="$(
-    printf '%s' "${_auth_token_payload}" |
-        curl -fsS ${_curl_tls_args[@]+"${_curl_tls_args[@]}"} \
-            -X POST "${_router_luci_url}/luci/rpc/auth" \
+local _rpc_auth=""
+_rpc_auth="$(
+    printf '%s\0%s' "${_user}" "${_pass}" |
+        jq -Rsc 'split("\u0000") | {id: 1, method: "login", params: [.[0], .[1]]}' |
+        curl -fsS ${_tls_args[@]+"${_tls_args[@]}"} \
+            -X POST "${_url}/luci/rpc/auth" \
             -H "Content-Type: application/json" \
-            --data-binary @-
+            --data-binary @- |
+        jq -r '.result // empty'
 )" || return 1
-local _rpc_auth_token
-_rpc_auth_token="$(printf '%s\n' "${_auth_response}" | jq -r '.result // empty')" || return 1
 
-if [[ -z "${_rpc_auth_token}" || "${_rpc_auth_token}" == "null" ||
-    ! "${_rpc_auth_token}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    printf 'ERROR: Failed to retrieve LuCI RPC auth token. Check credentials, URL, and luci-mod-rpc.\n' >&2
+if [[ -z "${_rpc_auth}" || "${_rpc_auth}" == "null" || ! "${_rpc_auth}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf 'ERROR: Failed to get LuCI RPC token for %s (check credentials and luci-mod-rpc).\n' "${_host}" >&2
     return 1
 fi
 
-# Ask OpenWrt's `ubus call system board` for the running release version and revision string.
-# Pass the RPC URL containing the auth token via curl `-K -` so the token stays off argv.
-local _rpc_url_escaped="${_router_luci_url}/luci/rpc/sys?auth=${_rpc_auth_token}"
-_rpc_url_escaped="${_rpc_url_escaped//\\/\\\\}"
-_rpc_url_escaped="${_rpc_url_escaped//\"/\\\"}"
-local _os_version_payload='{"id": 1, "method": "exec", "params": ["ubus call system board"]}'
-local _os_version_response
-_os_version_response="$(
-    printf 'url = "%s"\n' "${_rpc_url_escaped}" |
-        curl -fsS ${_curl_tls_args[@]+"${_curl_tls_args[@]}"} \
-            -K - \
-            -X POST \
-            -H "Content-Type: application/json" \
-            --data-binary "${_os_version_payload}"
-)" || return 1
-local _os_ver
+local _rpc_url="${_url}/luci/rpc/sys?auth=${_rpc_auth}"
+_rpc_url="${_rpc_url//\\/\\\\}"
+_rpc_url="${_rpc_url//\"/\\\"}"
+
+local _os_ver=""
 _os_ver="$(
-    printf '%s\n' "${_os_version_response}" |
+    printf 'url = "%s"\n' "${_rpc_url}" |
+        curl -fsS ${_tls_args[@]+"${_tls_args[@]}"} -K - \
+            -X POST -H "Content-Type: application/json" \
+            --data-binary '{"id": 1, "method": "exec", "params": ["ubus call system board"]}' |
         jq -r '.result | fromjson | .release | "\(.version)-\(.revision)"'
 )" || return 1
 _os_ver="${_os_ver:-unknown}"
 
-# --- 5. Obtain a LuCI web session cookie for /cgi-bin/cgi-backup ---
+# --- 4. Log into LuCI and get a session cookie ---
 
-# Submit the LuCI login form via stdin (`--data-binary @-`) and print cookies (`-c -`).
-# URL-encode credentials via jq stdin so special characters stay safe and off process argv.
-local _login_form
-_login_form="$(
-    printf '%s\0%s' "${_router_luci_username}" "${_router_luci_password}" |
-        jq -Rsr 'split("\u0000") | "luci_username=\(.[0] | @uri)&luci_password=\(.[1] | @uri)"'
-)" || return 1
-local _cookie_jar
-_cookie_jar="$(
-    printf '%s' "${_login_form}" |
-        curl -sS ${_curl_tls_args[@]+"${_curl_tls_args[@]}"} \
+local _session_id=""
+_session_id="$(
+    printf '%s\0%s' "${_user}" "${_pass}" |
+        jq -Rsr 'split("\u0000") | "luci_username=\(.[0] | @uri)&luci_password=\(.[1] | @uri)"' |
+        curl -sS ${_tls_args[@]+"${_tls_args[@]}"} \
             -H "Content-Type: application/x-www-form-urlencoded" \
             --data-binary @- \
-            -c - "${_router_luci_url}/luci"
+            -c - "${_url}/luci" |
+        awk '$6 ~ /^sysauth/ { print $7; exit }'
 )" || return 1
 
-# Extract the session token from column 7 where column 6 is `sysauth`, `sysauth_http`, or `sysauth_https`.
-local _session_id
-_session_id="$(printf '%s\n' "${_cookie_jar}" | awk '$6 ~ /^sysauth/ { print $7; exit }')" || return 1
-
-# Verify the session ID looks like a valid token before embedding it in the backup command.
 if [[ -z "${_session_id}" || ! "${_session_id}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    printf 'ERROR: Failed to retrieve LuCI session ID. Check LuCI URL and credentials.\n' >&2
+    printf 'ERROR: Failed to get LuCI session cookie for %s (check URL and credentials).\n' "${_host}" >&2
     return 1
 fi
 
-# --- 6. Build Restic command argument arrays ---
+# --- 5. Stream /cgi-bin/cgi-backup into Restic (no temp files) ---
 
-# Replace any spaces in the version string with hyphens so it forms a single Restic tag.
 BACKUP_TAG_OS_NAME="openwrt"
 BACKUP_TAG_OS_VERSION="openwrt:${_os_ver// /-}"
 
-# Compare, prune, and stats omit the firmware version tag so retention continues across OpenWrt upgrades.
+# Omit the firmware version tag from compare/prune/stats so retention spans upgrades.
 restic-fleet::backup::build_standard_args \
     --host "${_router_host_name}" \
     --tag-prefix "system,stream" || return 1
 
-# Stream `/cgi-bin/cgi-backup` straight into Restic via `--stdin-from-command` with no local temp files.
-# Pass the validated session ID via environment and pipe it to curl on stdin so it stays off curl's argv.
+# Pass the validated session ID via env + stdin so it stays off curl's argv.
 export OPENWRT_LUCI_SESSION_ID="${_session_id}"
 # shellcheck disable=SC2016
 BACKUP_ARGS_BACKUP+=(
     --no-cache
-    --stdin-filename "openwrt-luci-backup-${_router_host}.tgz"
+    --stdin-filename "openwrt-luci-backup-${_host}.tgz"
     --stdin-from-command
     --
     sh -c 'printf "sessionid=%s" "${OPENWRT_LUCI_SESSION_ID}" | curl -fsS "$@" --data-binary @-'
     sh
-    ${_curl_tls_args[@]+"${_curl_tls_args[@]}"}
-    "${_router_luci_url}/cgi-backup"
+    ${_tls_args[@]+"${_tls_args[@]}"}
+    "${_url}/cgi-backup"
 )

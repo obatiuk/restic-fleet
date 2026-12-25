@@ -20,7 +20,7 @@
 #
 # Manifest settings consumed:
 #   LAUNCHD_LABEL_PREFIX  Reverse-DNS label prefix (default: local.restic).
-#   LAUNCHD_DAEMON_USER          Optional UserName for launchd-daemon plists (also
+#   LAUNCHD_DAEMON_USER   Optional UserName for launchd-daemon plists (also
 #                         default cache isolation user for launchd-daemon).
 #   LAUNCHD_LOG_DIR       Optional directory for StandardOutPath,
 #                         StandardErrorPath, and RESTIC_FLEET_LOG_DIR.
@@ -31,7 +31,7 @@
 #                         RESTIC_FLEET_LOG_MAX_GENERATIONS in EnvironmentVariables.
 #   LAUNCHD_PATH          Optional PATH injected into EnvironmentVariables.
 #   LAUNCHD_EXTRA_XML     Optional raw XML fragment appended to the root <dict>.
-#   LAUNCHD_AGENT_UID           Optional GUI domain UID override for launchd-agent.
+#   LAUNCHD_AGENT_UID     Optional GUI domain UID override for launchd-agent.
 #   Also reads SCHED_BACKEND, SCHED_CONFIG_DIR, SCHED_UNIT_DIR, SCHED_FLOCK_BIN,
 #   SCHED_FLOCK_FILE, SCHED_EXEC_WRAPPER, SCHED_WORKING_DIR, SCHED_CACHE_DIR,
 #   SCHED_CACHE_ISOLATION, SCHED_CACHE_USER, SCHED_XDG_CACHE_HOME,
@@ -65,394 +65,6 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
 fi
 
 if ! declare -p _SHELL_WORDS >/dev/null 2>&1; then _SHELL_WORDS=(); fi
-
-# Escape XML special characters (&, <, >, ", ') via POSIX awk reading ENVIRON
-# (avoiding Bash 5.2+ patsub_replacement '&' expansion and awk -v backslash
-# mangling).
-_launchd::xml_escape() {
-    _XML_IN="${1:-}" awk 'BEGIN {
-        s = ENVIRON["_XML_IN"]
-        gsub(/&/, "\\&amp;", s)
-        gsub(/</, "\\&lt;", s)
-        gsub(/>/, "\\&gt;", s)
-        gsub(/"/, "\\&quot;", s)
-        gsub(/\047/, "\\&apos;", s)
-        printf "%s", s
-    }'
-}
-
-# Emit an indented, XML-escaped <key>$2</key> and <string>$3</string> pair.
-_launchd::plist_string_kv() {
-    local _indent="$1" _key="$2" _val="$3"
-    printf '%s<key>%s</key>\n%s<string>%s</string>' \
-        "${_indent}" "$(_launchd::xml_escape "${_key}")" "${_indent}" "$(_launchd::xml_escape "${_val}")"
-}
-
-# Split shell-quoted command string $1 into _SHELL_WORDS without a subshell,
-# honoring whitespace, single/double quotes, and POSIX double-quote escapes
-# without variable or glob expansion.
-_launchd::split_shell_words() {
-    local _input="${1:-}"
-    _SHELL_WORDS=()
-    local _len="${#_input}" _i=0 _state="normal" _token="" _in_token=0 _ch _next
-    local _bs=$'\\'
-
-    while ((_i < _len)); do
-        _ch="${_input:_i:1}"
-        case "${_state}" in
-            normal)
-                if [[ "${_ch}" == " " || "${_ch}" == $'\t' || "${_ch}" == $'\n' ]]; then
-                    if ((_in_token == 1)); then
-                        _SHELL_WORDS+=("${_token}")
-                        _token=""
-                        _in_token=0
-                    fi
-                elif [[ "${_ch}" == "'" ]]; then
-                    _state="single"
-                    _in_token=1
-                elif [[ "${_ch}" == '"' ]]; then
-                    _state="double"
-                    _in_token=1
-                elif [[ "${_ch}" == "${_bs}" ]]; then
-                    if ((_i + 1 >= _len)); then
-                        restic-fleet::common::err "Trailing backslash in command string: ${_input}"
-                        return 1
-                    fi
-                    _i=$((_i + 1))
-                    _token+="${_input:_i:1}"
-                    _in_token=1
-                else
-                    _token+="${_ch}"
-                    _in_token=1
-                fi
-                ;;
-            single)
-                if [[ "${_ch}" == "'" ]]; then
-                    _state="normal"
-                else
-                    _token+="${_ch}"
-                fi
-                ;;
-            double)
-                if [[ "${_ch}" == '"' ]]; then
-                    _state="normal"
-                elif [[ "${_ch}" == "${_bs}" ]]; then
-                    if ((_i + 1 >= _len)); then
-                        restic-fleet::common::err "Unclosed escape inside double-quoted string: ${_input}"
-                        return 1
-                    fi
-                    _next="${_input:_i+1:1}"
-                    if [[ "${_next}" == '"' || "${_next}" == "${_bs}" || "${_next}" == '$' || "${_next}" == '`' ]]; then
-                        _token+="${_next}"
-                        _i=$((_i + 1))
-                    else
-                        _token+="${_ch}"
-                    fi
-                else
-                    _token+="${_ch}"
-                fi
-                ;;
-        esac
-        _i=$((_i + 1))
-    done
-
-    if [[ "${_state}" != "normal" ]]; then
-        restic-fleet::common::err "Unclosed quote in command string: ${_input}"
-        return 1
-    fi
-    if ((_in_token == 1)); then
-        _SHELL_WORDS+=("${_token}")
-    fi
-}
-
-# Print the launchd job label for index $1 (--label override, "<prefix>.<id>"
-# for custom jobs, or "<prefix>-<type>-<schedule>.<id>" otherwise).
-_launchd::job_label() {
-    local _idx="$1"
-    if [[ -n "${_JOB_KV_LABEL[_idx]}" ]]; then
-        printf '%s' "${_JOB_KV_LABEL[_idx]}"
-    elif [[ "${_JOB_TYPE[_idx]}" == "custom" ]]; then
-        printf '%s.%s' "${LAUNCHD_LABEL_PREFIX}" "${_JOB_ID[_idx]}"
-    else
-        printf '%s-%s-%s.%s' "${LAUNCHD_LABEL_PREFIX}" "${_JOB_TYPE[_idx]}" "${_JOB_SCHEDULE[_idx]}" "${_JOB_ID[_idx]}"
-    fi
-}
-
-# Format unsigned decimal string $1 as a canonical base-10 integer without
-# leading zeros so plist <integer> tags and Bash arithmetic avoid octal parsing.
-_launchd::strip_leading_zeros() {
-    printf '%d' "$((10#$1))"
-}
-
-# Map English weekday name or 3-letter abbreviation $1 (case-insensitive) to
-# launchd's integer convention (0=Sunday through 6=Saturday).
-_launchd::weekday_to_int() {
-    local _low
-    _low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-    case "${_low}" in
-        sun | sunday) printf '0' ;;
-        mon | monday) printf '1' ;;
-        tue | tuesday) printf '2' ;;
-        wed | wednesday) printf '3' ;;
-        thu | thursday) printf '4' ;;
-        fri | friday) printf '5' ;;
-        sat | saturday) printf '6' ;;
-        *) return 1 ;;
-    esac
-}
-
-# Validate launchd StartCalendarInterval field $2=$3 (Month 1-12, Day 1-31,
-# Weekday 0-7, Hour 0-23, Minute 0-59) and emit its <key>/<integer> XML pair.
-_launchd::cal_entry() {
-    local _indent="$1" _key="$2" _val="$3" _err_prefix="$4"
-    local _min _max
-    case "${_key}" in
-        Month) _min=1 _max=12 ;;
-        Day) _min=1 _max=31 ;;
-        Weekday) _min=0 _max=7 ;;
-        Hour) _min=0 _max=23 ;;
-        Minute) _min=0 _max=59 ;;
-        *)
-            restic-fleet::common::err "Unsupported launchd StartCalendarInterval key: '${_key}'"
-            return 1
-            ;;
-    esac
-    if ((_val < _min || _val > _max)); then
-        restic-fleet::common::err "${_err_prefix} ${_key} out of range (${_min}-${_max}): ${_val}"
-        return 1
-    fi
-    printf '%s    <key>%s</key>\n%s    <integer>%d</integer>' "${_indent}" "${_key}" "${_indent}" "${_val}"
-}
-
-# Convert one launchd Key=Int list, daily/weekly/monthly shorthand, or simple
-# systemd OnCalendar expression ($1, indented by $2) into a plist <dict> block
-# (ignoring optional seconds because StartCalendarInterval has minute precision).
-_launchd::render_cal_dict_xml() {
-    local _expr="$1" _indent="$2"
-    local _trimmed _body="" _entry
-    _trimmed="$(restic-fleet::common::trim_ws "${_expr}")"
-
-    if [[ "${_trimmed}" == *=* ]]; then
-        local -a _parts=()
-        local IFS=','
-        read -r -a _parts <<<"${_trimmed}" || true
-        local _part _k _v _num
-        for _part in ${_parts[@]+"${_parts[@]}"}; do
-            _part="$(restic-fleet::common::trim_ws "${_part}")"
-            [[ -n "${_part}" ]] || continue
-            if [[ "${_part}" != *=* ]]; then
-                restic-fleet::common::err "Invalid launchd calendar entry '${_part}' in '${_expr}'."
-                return 1
-            fi
-            _k="$(restic-fleet::common::trim_ws "${_part%%=*}")"
-            _v="$(restic-fleet::common::trim_ws "${_part#*=}")"
-            if [[ ! "${_v}" =~ ^[0-9]+$ ]]; then
-                restic-fleet::common::err "Launchd calendar key '${_k}' requires an integer value (got '${_v}')."
-                return 1
-            fi
-            _num="$(_launchd::strip_leading_zeros "${_v}")"
-            _entry="$(_launchd::cal_entry "${_indent}" "${_k}" "${_num}" "Launchd")" || return 1
-            _body="$(_units_dsl::append_line "${_body}" "${_entry}")"
-        done
-    else
-        local _month="" _day="" _wd="" _hour="" _min=""
-        case "${_trimmed}" in
-            daily)
-                _hour="0"
-                _min="0"
-                ;;
-            weekly)
-                _wd="1"
-                _hour="0"
-                _min="0"
-                ;;
-            monthly)
-                _day="1"
-                _hour="0"
-                _min="0"
-                ;;
-            *)
-                local _dow_re='^([A-Za-z]+)[[:space:]]+\*-\*-\*[[:space:]]+'
-                _dow_re+='([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$'
-                local _md_re='^\*-([0-9]{1,2})-([0-9]{1,2})[[:space:]]+'
-                _md_re+='([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$'
-                if [[ "${_trimmed}" =~ ${_dow_re} ]]; then
-                    _wd="$(_launchd::weekday_to_int "${BASH_REMATCH[1]}")" || {
-                        restic-fleet::common::err "Unknown weekday in calendar expression: '${_trimmed}'"
-                        return 1
-                    }
-                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
-                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
-                elif [[ "${_trimmed}" =~ ^\*-\*-\*[[:space:]]+([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$ ]]; then
-                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
-                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
-                elif [[ "${_trimmed}" =~ ^\*-\*-([0-9]{1,2})[[:space:]]+([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$ ]]; then
-                    _day="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
-                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
-                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
-                elif [[ "${_trimmed}" =~ ${_md_re} ]]; then
-                    _month="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
-                    _day="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
-                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
-                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[4]}")"
-                else
-                    restic-fleet::common::err \
-                        "Cannot convert calendar expression to launchd StartCalendarInterval: '${_trimmed}'"
-                    return 1
-                fi
-                ;;
-        esac
-
-        local _field _fval
-        for _field in Month Day Weekday Hour Minute; do
-            case "${_field}" in
-                Month) _fval="${_month}" ;;
-                Day) _fval="${_day}" ;;
-                Weekday) _fval="${_wd}" ;;
-                Hour) _fval="${_hour}" ;;
-                Minute) _fval="${_min}" ;;
-            esac
-            [[ -n "${_fval}" ]] || continue
-            _entry="$(_launchd::cal_entry "${_indent}" "${_field}" "${_fval}" "Calendar")" || return 1
-            _body="$(_units_dsl::append_line "${_body}" "${_entry}")"
-        done
-    fi
-
-    if [[ -z "${_body}" ]]; then
-        restic-fleet::common::err "Empty launchd calendar dictionary in '${_expr}'."
-        return 1
-    fi
-    printf '%s<dict>\n%s\n%s</dict>' "${_indent}" "${_body}" "${_indent}"
-}
-
-# Render StartCalendarInterval XML for ';'-separated calendar spec $1 (a single
-# <dict> for one schedule, or an <array> of <dict> elements for multiple).
-_launchd::build_calendar_xml() {
-    local -a _raw_dicts=() _dicts=()
-    local IFS=';'
-    read -r -a _raw_dicts <<<"$1" || true
-
-    local _d _td _dict_xml
-    for _d in ${_raw_dicts[@]+"${_raw_dicts[@]}"}; do
-        _td="$(restic-fleet::common::trim_ws "${_d}")"
-        [[ -n "${_td}" ]] || continue
-        _dicts+=("${_td}")
-    done
-
-    if [[ "${#_dicts[@]}" -eq 0 ]]; then
-        restic-fleet::common::err "Empty launchd StartCalendarInterval specification."
-        return 1
-    fi
-
-    local _xml="    <key>StartCalendarInterval</key>"
-    if [[ "${#_dicts[@]}" -eq 1 ]]; then
-        _dict_xml="$(_launchd::render_cal_dict_xml "${_dicts[0]}" "    ")" || return 1
-        _xml="$(_units_dsl::append_line "${_xml}" "${_dict_xml}")"
-    else
-        _xml="$(_units_dsl::append_line "${_xml}" "    <array>")"
-        for _d in "${_dicts[@]}"; do
-            _dict_xml="$(_launchd::render_cal_dict_xml "${_d}" "        ")" || return 1
-            _xml="$(_units_dsl::append_line "${_xml}" "${_dict_xml}")"
-        done
-        _xml="$(_units_dsl::append_line "${_xml}" "    </array>")"
-    fi
-    printf '%s' "${_xml}"
-}
-
-# Print SCHED_CACHE_DIR for job ID $1 with _CACHE_USER_EFFECTIVE and/or job
-# ID subdirectories appended per _CACHE_ISOLATION_EFFECTIVE.
-_launchd::build_cache_dir_value() {
-    local _path="${SCHED_CACHE_DIR}"
-    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "user" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
-        _path="${_path}/${_CACHE_USER_EFFECTIVE}"
-    fi
-    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "env" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
-        _path="${_path}/$1"
-    fi
-    printf '%s' "${_path}"
-}
-
-# Assemble the plist EnvironmentVariables <dict> for job index $1: auto-inject
-# LAUNCHD_PATH, LAUNCHD_LOG_*, SCHED_XDG_CACHE_HOME, and RESTIC_CACHE_DIR when
-# absent from SCHED_ENVIRONMENT, then emit SCHED_ENVIRONMENT entries (with
-# per-job --cache-dir overriding RESTIC_CACHE_DIR).
-_launchd::build_env_xml() {
-    local _idx="$1"
-    local -a _keys=() _vals=()
-    local -A _has_env=()
-    local _i _job_cache_dir="${_JOB_KV_CACHE_DIR[_idx]:-}"
-
-    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
-        _has_env["${_ENV_KEYS[_i]}"]=1
-    done
-
-    if [[ -n "${LAUNCHD_PATH}" && -z "${_has_env[PATH]:-}" ]]; then
-        _keys+=(PATH)
-        _vals+=("${LAUNCHD_PATH}")
-    fi
-    if [[ -n "${LAUNCHD_LOG_DIR}" && -z "${_has_env[RESTIC_FLEET_LOG_DIR]:-}" ]]; then
-        _keys+=(RESTIC_FLEET_LOG_DIR)
-        _vals+=("${LAUNCHD_LOG_DIR}")
-    fi
-    if [[ -n "${LAUNCHD_LOG_MAX_BYTES}" && -z "${_has_env[RESTIC_FLEET_LOG_MAX_BYTES]:-}" ]]; then
-        _keys+=(RESTIC_FLEET_LOG_MAX_BYTES)
-        _vals+=("${LAUNCHD_LOG_MAX_BYTES}")
-    fi
-    if [[ -n "${LAUNCHD_LOG_MAX_GENERATIONS}" && -z "${_has_env[RESTIC_FLEET_LOG_MAX_GENERATIONS]:-}" ]]; then
-        _keys+=(RESTIC_FLEET_LOG_MAX_GENERATIONS)
-        _vals+=("${LAUNCHD_LOG_MAX_GENERATIONS}")
-    fi
-    if [[ -n "${SCHED_XDG_CACHE_HOME}" && -z "${_has_env[XDG_CACHE_HOME]:-}" ]]; then
-        _keys+=(XDG_CACHE_HOME)
-        _vals+=("${SCHED_XDG_CACHE_HOME}")
-    fi
-    if [[ -z "${_has_env[RESTIC_CACHE_DIR]:-}" ]]; then
-        if [[ -n "${_job_cache_dir}" ]]; then
-            _keys+=(RESTIC_CACHE_DIR)
-            _vals+=("${_job_cache_dir}")
-        elif [[ -n "${SCHED_CACHE_DIR}" ]]; then
-            _keys+=(RESTIC_CACHE_DIR)
-            _vals+=("$(_launchd::build_cache_dir_value "${_JOB_ID[_idx]}")")
-        fi
-    fi
-    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
-        _keys+=("${_ENV_KEYS[_i]}")
-        if [[ "${_ENV_KEYS[_i]}" == "RESTIC_CACHE_DIR" && -n "${_job_cache_dir}" ]]; then
-            _vals+=("${_job_cache_dir}")
-        else
-            _vals+=("${_ENV_VALS[_i]}")
-        fi
-    done
-
-    [[ "${#_keys[@]}" -gt 0 ]] || return 0
-
-    local _xml="    <key>EnvironmentVariables</key>"
-    _xml="$(_units_dsl::append_line "${_xml}" "    <dict>")"
-    for ((_i = 0; _i < ${#_keys[@]}; _i++)); do
-        _xml="$(
-            _units_dsl::append_line \
-                "${_xml}" \
-                "$(_launchd::plist_string_kv "        " "${_keys[_i]}" "${_vals[_i]}")"
-        )"
-    done
-    _units_dsl::append_line "${_xml}" "    </dict>"
-}
-
-# Return 0 if LAUNCHD_EXTRA_XML already defines <key>EnvironmentVariables</key>
-# so callers can prevent duplicate plist dictionary keys.
-_launchd::has_env_xml() {
-    grep -qE '<key>[[:space:]]*EnvironmentVariables[[:space:]]*</key>' <<<"${LAUNCHD_EXTRA_XML}"
-}
-
-# Print the launchctl domain target ('system' for launchd-daemon, or
-# 'gui/<LAUNCHD_AGENT_UID|id -u>' for launchd-agent).
-_launchd::domain() {
-    if [[ "${SCHED_BACKEND}" == "launchd-daemon" ]]; then
-        printf 'system'
-    else
-        printf 'gui/%s' "${LAUNCHD_AGENT_UID:-$(id -u)}"
-    fi
-}
 
 # Apply launchd backend defaults and validate global cache/log/XML interactions.
 # Sets default SCHED_UNIT_DIR (/Library/LaunchDaemons for launchd-daemon or
@@ -893,4 +505,392 @@ restic-fleet::units::launchd::uninstall_live() {
 #   0 always.
 restic-fleet::units::launchd::post_uninstall_live() {
     return 0
+}
+
+# Escape XML special characters (&, <, >, ", ') via POSIX awk reading ENVIRON
+# (avoiding Bash 5.2+ patsub_replacement '&' expansion and awk -v backslash
+# mangling).
+_launchd::xml_escape() {
+    _XML_IN="${1:-}" awk 'BEGIN {
+        s = ENVIRON["_XML_IN"]
+        gsub(/&/, "\\&amp;", s)
+        gsub(/</, "\\&lt;", s)
+        gsub(/>/, "\\&gt;", s)
+        gsub(/"/, "\\&quot;", s)
+        gsub(/\047/, "\\&apos;", s)
+        printf "%s", s
+    }'
+}
+
+# Emit an indented, XML-escaped <key>$2</key> and <string>$3</string> pair.
+_launchd::plist_string_kv() {
+    local _indent="$1" _key="$2" _val="$3"
+    printf '%s<key>%s</key>\n%s<string>%s</string>' \
+        "${_indent}" "$(_launchd::xml_escape "${_key}")" "${_indent}" "$(_launchd::xml_escape "${_val}")"
+}
+
+# Split shell-quoted command string $1 into _SHELL_WORDS without a subshell,
+# honoring whitespace, single/double quotes, and POSIX double-quote escapes
+# without variable or glob expansion.
+_launchd::split_shell_words() {
+    local _input="${1:-}"
+    _SHELL_WORDS=()
+    local _len="${#_input}" _i=0 _state="normal" _token="" _in_token=0 _ch _next
+    local _bs=$'\\'
+
+    while ((_i < _len)); do
+        _ch="${_input:_i:1}"
+        case "${_state}" in
+            normal)
+                if [[ "${_ch}" == " " || "${_ch}" == $'\t' || "${_ch}" == $'\n' ]]; then
+                    if ((_in_token == 1)); then
+                        _SHELL_WORDS+=("${_token}")
+                        _token=""
+                        _in_token=0
+                    fi
+                elif [[ "${_ch}" == "'" ]]; then
+                    _state="single"
+                    _in_token=1
+                elif [[ "${_ch}" == '"' ]]; then
+                    _state="double"
+                    _in_token=1
+                elif [[ "${_ch}" == "${_bs}" ]]; then
+                    if ((_i + 1 >= _len)); then
+                        restic-fleet::common::err "Trailing backslash in command string: ${_input}"
+                        return 1
+                    fi
+                    _i=$((_i + 1))
+                    _token+="${_input:_i:1}"
+                    _in_token=1
+                else
+                    _token+="${_ch}"
+                    _in_token=1
+                fi
+                ;;
+            single)
+                if [[ "${_ch}" == "'" ]]; then
+                    _state="normal"
+                else
+                    _token+="${_ch}"
+                fi
+                ;;
+            double)
+                if [[ "${_ch}" == '"' ]]; then
+                    _state="normal"
+                elif [[ "${_ch}" == "${_bs}" ]]; then
+                    if ((_i + 1 >= _len)); then
+                        restic-fleet::common::err "Unclosed escape inside double-quoted string: ${_input}"
+                        return 1
+                    fi
+                    _next="${_input:_i+1:1}"
+                    if [[ "${_next}" == '"' || "${_next}" == "${_bs}" || "${_next}" == '$' || "${_next}" == '`' ]]; then
+                        _token+="${_next}"
+                        _i=$((_i + 1))
+                    else
+                        _token+="${_ch}"
+                    fi
+                else
+                    _token+="${_ch}"
+                fi
+                ;;
+        esac
+        _i=$((_i + 1))
+    done
+
+    if [[ "${_state}" != "normal" ]]; then
+        restic-fleet::common::err "Unclosed quote in command string: ${_input}"
+        return 1
+    fi
+    if ((_in_token == 1)); then
+        _SHELL_WORDS+=("${_token}")
+    fi
+}
+
+# Print the launchd job label for index $1 (--label override, "<prefix>.<id>"
+# for custom jobs, or "<prefix>-<type>-<schedule>.<id>" otherwise).
+_launchd::job_label() {
+    local _idx="$1"
+    if [[ -n "${_JOB_KV_LABEL[_idx]}" ]]; then
+        printf '%s' "${_JOB_KV_LABEL[_idx]}"
+    elif [[ "${_JOB_TYPE[_idx]}" == "custom" ]]; then
+        printf '%s.%s' "${LAUNCHD_LABEL_PREFIX}" "${_JOB_ID[_idx]}"
+    else
+        printf '%s-%s-%s.%s' "${LAUNCHD_LABEL_PREFIX}" "${_JOB_TYPE[_idx]}" "${_JOB_SCHEDULE[_idx]}" "${_JOB_ID[_idx]}"
+    fi
+}
+
+# Format unsigned decimal string $1 as a canonical base-10 integer without
+# leading zeros so plist <integer> tags and Bash arithmetic avoid octal parsing.
+_launchd::strip_leading_zeros() {
+    printf '%d' "$((10#$1))"
+}
+
+# Map English weekday name or 3-letter abbreviation $1 (case-insensitive) to
+# launchd's integer convention (0=Sunday through 6=Saturday).
+_launchd::weekday_to_int() {
+    local _low
+    _low="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "${_low}" in
+        sun | sunday) printf '0' ;;
+        mon | monday) printf '1' ;;
+        tue | tuesday) printf '2' ;;
+        wed | wednesday) printf '3' ;;
+        thu | thursday) printf '4' ;;
+        fri | friday) printf '5' ;;
+        sat | saturday) printf '6' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Validate launchd StartCalendarInterval field $2=$3 (Month 1-12, Day 1-31,
+# Weekday 0-7, Hour 0-23, Minute 0-59) and emit its <key>/<integer> XML pair.
+_launchd::cal_entry() {
+    local _indent="$1" _key="$2" _val="$3" _err_prefix="$4"
+    local _min _max
+    case "${_key}" in
+        Month) _min=1 _max=12 ;;
+        Day) _min=1 _max=31 ;;
+        Weekday) _min=0 _max=7 ;;
+        Hour) _min=0 _max=23 ;;
+        Minute) _min=0 _max=59 ;;
+        *)
+            restic-fleet::common::err "Unsupported launchd StartCalendarInterval key: '${_key}'"
+            return 1
+            ;;
+    esac
+    if ((_val < _min || _val > _max)); then
+        restic-fleet::common::err "${_err_prefix} ${_key} out of range (${_min}-${_max}): ${_val}"
+        return 1
+    fi
+    printf '%s    <key>%s</key>\n%s    <integer>%d</integer>' "${_indent}" "${_key}" "${_indent}" "${_val}"
+}
+
+# Convert one launchd Key=Int list, daily/weekly/monthly shorthand, or simple
+# systemd OnCalendar expression ($1, indented by $2) into a plist <dict> block
+# (ignoring optional seconds because StartCalendarInterval has minute precision).
+_launchd::render_cal_dict_xml() {
+    local _expr="$1" _indent="$2"
+    local _trimmed _body="" _entry
+    _trimmed="$(restic-fleet::common::trim_ws "${_expr}")"
+
+    if [[ "${_trimmed}" == *=* ]]; then
+        local -a _parts=()
+        local IFS=','
+        read -r -a _parts <<<"${_trimmed}" || true
+        local _part _k _v _num
+        for _part in ${_parts[@]+"${_parts[@]}"}; do
+            _part="$(restic-fleet::common::trim_ws "${_part}")"
+            [[ -n "${_part}" ]] || continue
+            if [[ "${_part}" != *=* ]]; then
+                restic-fleet::common::err "Invalid launchd calendar entry '${_part}' in '${_expr}'."
+                return 1
+            fi
+            _k="$(restic-fleet::common::trim_ws "${_part%%=*}")"
+            _v="$(restic-fleet::common::trim_ws "${_part#*=}")"
+            if [[ ! "${_v}" =~ ^[0-9]+$ ]]; then
+                restic-fleet::common::err "Launchd calendar key '${_k}' requires an integer value (got '${_v}')."
+                return 1
+            fi
+            _num="$(_launchd::strip_leading_zeros "${_v}")"
+            _entry="$(_launchd::cal_entry "${_indent}" "${_k}" "${_num}" "Launchd")" || return 1
+            _body="$(_units_dsl::append_line "${_body}" "${_entry}")"
+        done
+    else
+        local _month="" _day="" _wd="" _hour="" _min=""
+        case "${_trimmed}" in
+            daily)
+                _hour="0"
+                _min="0"
+                ;;
+            weekly)
+                _wd="1"
+                _hour="0"
+                _min="0"
+                ;;
+            monthly)
+                _day="1"
+                _hour="0"
+                _min="0"
+                ;;
+            *)
+                local _dow_re='^([A-Za-z]+)[[:space:]]+\*-\*-\*[[:space:]]+'
+                _dow_re+='([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$'
+                local _md_re='^\*-([0-9]{1,2})-([0-9]{1,2})[[:space:]]+'
+                _md_re+='([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$'
+                if [[ "${_trimmed}" =~ ${_dow_re} ]]; then
+                    _wd="$(_launchd::weekday_to_int "${BASH_REMATCH[1]}")" || {
+                        restic-fleet::common::err "Unknown weekday in calendar expression: '${_trimmed}'"
+                        return 1
+                    }
+                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
+                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
+                elif [[ "${_trimmed}" =~ ^\*-\*-\*[[:space:]]+([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$ ]]; then
+                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
+                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
+                elif [[ "${_trimmed}" =~ ^\*-\*-([0-9]{1,2})[[:space:]]+([0-9]{1,2}):([0-9]{2})(:[0-9]{2})?$ ]]; then
+                    _day="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
+                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
+                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
+                elif [[ "${_trimmed}" =~ ${_md_re} ]]; then
+                    _month="$(_launchd::strip_leading_zeros "${BASH_REMATCH[1]}")"
+                    _day="$(_launchd::strip_leading_zeros "${BASH_REMATCH[2]}")"
+                    _hour="$(_launchd::strip_leading_zeros "${BASH_REMATCH[3]}")"
+                    _min="$(_launchd::strip_leading_zeros "${BASH_REMATCH[4]}")"
+                else
+                    restic-fleet::common::err \
+                        "Cannot convert calendar expression to launchd StartCalendarInterval: '${_trimmed}'"
+                    return 1
+                fi
+                ;;
+        esac
+
+        local _field _fval
+        for _field in Month Day Weekday Hour Minute; do
+            case "${_field}" in
+                Month) _fval="${_month}" ;;
+                Day) _fval="${_day}" ;;
+                Weekday) _fval="${_wd}" ;;
+                Hour) _fval="${_hour}" ;;
+                Minute) _fval="${_min}" ;;
+            esac
+            [[ -n "${_fval}" ]] || continue
+            _entry="$(_launchd::cal_entry "${_indent}" "${_field}" "${_fval}" "Calendar")" || return 1
+            _body="$(_units_dsl::append_line "${_body}" "${_entry}")"
+        done
+    fi
+
+    if [[ -z "${_body}" ]]; then
+        restic-fleet::common::err "Empty launchd calendar dictionary in '${_expr}'."
+        return 1
+    fi
+    printf '%s<dict>\n%s\n%s</dict>' "${_indent}" "${_body}" "${_indent}"
+}
+
+# Render StartCalendarInterval XML for ';'-separated calendar spec $1 (a single
+# <dict> for one schedule, or an <array> of <dict> elements for multiple).
+_launchd::build_calendar_xml() {
+    local -a _raw_dicts=() _dicts=()
+    local IFS=';'
+    read -r -a _raw_dicts <<<"$1" || true
+
+    local _d _td _dict_xml
+    for _d in ${_raw_dicts[@]+"${_raw_dicts[@]}"}; do
+        _td="$(restic-fleet::common::trim_ws "${_d}")"
+        [[ -n "${_td}" ]] || continue
+        _dicts+=("${_td}")
+    done
+
+    if [[ "${#_dicts[@]}" -eq 0 ]]; then
+        restic-fleet::common::err "Empty launchd StartCalendarInterval specification."
+        return 1
+    fi
+
+    local _xml="    <key>StartCalendarInterval</key>"
+    if [[ "${#_dicts[@]}" -eq 1 ]]; then
+        _dict_xml="$(_launchd::render_cal_dict_xml "${_dicts[0]}" "    ")" || return 1
+        _xml="$(_units_dsl::append_line "${_xml}" "${_dict_xml}")"
+    else
+        _xml="$(_units_dsl::append_line "${_xml}" "    <array>")"
+        for _d in "${_dicts[@]}"; do
+            _dict_xml="$(_launchd::render_cal_dict_xml "${_d}" "        ")" || return 1
+            _xml="$(_units_dsl::append_line "${_xml}" "${_dict_xml}")"
+        done
+        _xml="$(_units_dsl::append_line "${_xml}" "    </array>")"
+    fi
+    printf '%s' "${_xml}"
+}
+
+# Print SCHED_CACHE_DIR for job ID $1 with _CACHE_USER_EFFECTIVE and/or job
+# ID subdirectories appended per _CACHE_ISOLATION_EFFECTIVE.
+_launchd::build_cache_dir_value() {
+    local _path="${SCHED_CACHE_DIR}"
+    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "user" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
+        _path="${_path}/${_CACHE_USER_EFFECTIVE}"
+    fi
+    if [[ "${_CACHE_ISOLATION_EFFECTIVE}" == "env" || "${_CACHE_ISOLATION_EFFECTIVE}" == "user-env" ]]; then
+        _path="${_path}/$1"
+    fi
+    printf '%s' "${_path}"
+}
+
+# Assemble the plist EnvironmentVariables <dict> for job index $1: auto-inject
+# LAUNCHD_PATH, LAUNCHD_LOG_*, SCHED_XDG_CACHE_HOME, and RESTIC_CACHE_DIR when
+# absent from SCHED_ENVIRONMENT, then emit SCHED_ENVIRONMENT entries (with
+# per-job --cache-dir overriding RESTIC_CACHE_DIR).
+_launchd::build_env_xml() {
+    local _idx="$1"
+    local -a _keys=() _vals=()
+    local -A _has_env=()
+    local _i _job_cache_dir="${_JOB_KV_CACHE_DIR[_idx]:-}"
+
+    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
+        _has_env["${_ENV_KEYS[_i]}"]=1
+    done
+
+    if [[ -n "${LAUNCHD_PATH}" && -z "${_has_env[PATH]:-}" ]]; then
+        _keys+=(PATH)
+        _vals+=("${LAUNCHD_PATH}")
+    fi
+    if [[ -n "${LAUNCHD_LOG_DIR}" && -z "${_has_env[RESTIC_FLEET_LOG_DIR]:-}" ]]; then
+        _keys+=(RESTIC_FLEET_LOG_DIR)
+        _vals+=("${LAUNCHD_LOG_DIR}")
+    fi
+    if [[ -n "${LAUNCHD_LOG_MAX_BYTES}" && -z "${_has_env[RESTIC_FLEET_LOG_MAX_BYTES]:-}" ]]; then
+        _keys+=(RESTIC_FLEET_LOG_MAX_BYTES)
+        _vals+=("${LAUNCHD_LOG_MAX_BYTES}")
+    fi
+    if [[ -n "${LAUNCHD_LOG_MAX_GENERATIONS}" && -z "${_has_env[RESTIC_FLEET_LOG_MAX_GENERATIONS]:-}" ]]; then
+        _keys+=(RESTIC_FLEET_LOG_MAX_GENERATIONS)
+        _vals+=("${LAUNCHD_LOG_MAX_GENERATIONS}")
+    fi
+    if [[ -n "${SCHED_XDG_CACHE_HOME}" && -z "${_has_env[XDG_CACHE_HOME]:-}" ]]; then
+        _keys+=(XDG_CACHE_HOME)
+        _vals+=("${SCHED_XDG_CACHE_HOME}")
+    fi
+    if [[ -z "${_has_env[RESTIC_CACHE_DIR]:-}" ]]; then
+        if [[ -n "${_job_cache_dir}" ]]; then
+            _keys+=(RESTIC_CACHE_DIR)
+            _vals+=("${_job_cache_dir}")
+        elif [[ -n "${SCHED_CACHE_DIR}" ]]; then
+            _keys+=(RESTIC_CACHE_DIR)
+            _vals+=("$(_launchd::build_cache_dir_value "${_JOB_ID[_idx]}")")
+        fi
+    fi
+    for ((_i = 0; _i < ${#_ENV_KEYS[@]}; _i++)); do
+        _keys+=("${_ENV_KEYS[_i]}")
+        if [[ "${_ENV_KEYS[_i]}" == "RESTIC_CACHE_DIR" && -n "${_job_cache_dir}" ]]; then
+            _vals+=("${_job_cache_dir}")
+        else
+            _vals+=("${_ENV_VALS[_i]}")
+        fi
+    done
+
+    [[ "${#_keys[@]}" -gt 0 ]] || return 0
+
+    local _xml="    <key>EnvironmentVariables</key>"
+    _xml="$(_units_dsl::append_line "${_xml}" "    <dict>")"
+    for ((_i = 0; _i < ${#_keys[@]}; _i++)); do
+        _xml="$(
+            _units_dsl::append_line \
+                "${_xml}" \
+                "$(_launchd::plist_string_kv "        " "${_keys[_i]}" "${_vals[_i]}")"
+        )"
+    done
+    _units_dsl::append_line "${_xml}" "    </dict>"
+}
+
+# Return 0 if LAUNCHD_EXTRA_XML already defines <key>EnvironmentVariables</key>
+# so callers can prevent duplicate plist dictionary keys.
+_launchd::has_env_xml() {
+    grep -qE '<key>[[:space:]]*EnvironmentVariables[[:space:]]*</key>' <<<"${LAUNCHD_EXTRA_XML}"
+}
+
+# Print the launchctl domain target ('system' for launchd-daemon, or
+# 'gui/<LAUNCHD_AGENT_UID|id -u>' for launchd-agent).
+_launchd::domain() {
+    if [[ "${SCHED_BACKEND}" == "launchd-daemon" ]]; then
+        printf 'system'
+    else
+        printf 'gui/%s' "${LAUNCHD_AGENT_UID:-$(id -u)}"
+    fi
 }
