@@ -4,6 +4,8 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Add project-local AST search and shell inspection tooling with checksum-verified bootstrapping, extensionless file
+  mapping, and refactor drift checks
 - List installed extensions in top-level help from header summaries without sourcing them and display per-extension
   variable references through help callbacks in isolated subshells
 - Add an 8-slot lifecycle-hook registry with explicit extension ordering, path-traversal rejection, and read-only

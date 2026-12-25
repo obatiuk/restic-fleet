@@ -86,6 +86,10 @@ endef
 bootstrap-bats: build/bootstrap-bats.sh ## Install pinned bats-core and helper libraries into .tools/
 	@./$< --prefix "$(TOOLS_DIR)"
 
+.PHONY: bootstrap-ast-grep
+bootstrap-ast-grep: build/bootstrap-ast-grep.sh ## Install pinned ast-grep binary into .tools/bin/
+	@./$< --prefix "$(TOOLS_DIR)"
+
 ########################################################################################################################
 #
 # Installation

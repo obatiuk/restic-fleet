@@ -1,0 +1,8 @@
+# ast-grep configuration for restic-fleet.
+# Maps extensionless Bash entrypoint and example configs to the bash parser.
+ruleDirs: []
+languageGlobs:
+  bash:
+    - "restic-fleet"
+    - ".env.*"
+    - ".conf.*"
