@@ -974,14 +974,6 @@ EOF
     assert_equal "$(cat "${_post_out}")" "${_exp}"
 }
 
-_run_with_default_signals() {
-    if env --default-signal=HUP --default-signal=INT --default-signal=TERM true 2>/dev/null; then
-        env --default-signal=HUP --default-signal=INT --default-signal=TERM "$@"
-    else
-        "$@"
-    fi
-}
-
 @test "hooks: Regression: interrupting preflight_mqtt with SIGTERM or SIGINT removes temporary credential files" {
     local _entry _mode _sig _expected_rc
     for _entry in "config:TERM:143" "config:INT:130" "standalone:TERM:143"; do
@@ -1030,7 +1022,7 @@ EOF
         ) 3>&- &
         local _signaller_pid=$!
 
-        run --separate-stderr _run_with_default_signals env \
+        run --separate-stderr run_with_default_signals env \
             -u REPO_MQTT_ENV_FILE -u MQTT_ENV_FILE \
             -u BACKUP_PREFLIGHT_MQTT -u BACKUP_PREFLIGHT_MQTT_TOPIC -u BACKUP_PREFLIGHT_MQTT_CMD \
             PATH="${_mock_bin}:${PATH}" \

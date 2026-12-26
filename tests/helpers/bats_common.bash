@@ -65,3 +65,19 @@ setup_prefix_layout() {
     done
     cp "${REPO_ROOT}"/src/lib/extensions/*.sh "${_prefix}/lib/restic-fleet/extensions/"
 }
+
+# Execute a command with HUP, INT, and TERM restored to SIG_DFL.
+# Falls back to perl when BSD env lacks --default-signal (e.g. macOS under parallel Bats).
+# Must be invoked inside a subshell (such as Bats `run`).
+run_with_default_signals() {
+    if env --default-signal=HUP --default-signal=INT --default-signal=TERM true 2>/dev/null; then
+        exec env --default-signal=HUP --default-signal=INT --default-signal=TERM "$@"
+    elif command -v perl >/dev/null 2>&1; then
+        exec perl -e '
+            $SIG{HUP} = $SIG{INT} = $SIG{TERM} = "DEFAULT";
+            exec { $ARGV[0] } @ARGV or die "exec: $!\n";
+        ' -- "$@"
+    else
+        exec "$@"
+    fi
+}

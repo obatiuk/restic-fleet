@@ -1202,14 +1202,6 @@ EOF
     assert_equal "${output}" "${_float_payload}"
 }
 
-_run_with_default_signals() {
-    if env --default-signal=HUP --default-signal=INT --default-signal=TERM true 2>/dev/null; then
-        env --default-signal=HUP --default-signal=INT --default-signal=TERM "$@"
-    else
-        "$@"
-    fi
-}
-
 @test "stats-schedulers: Regression: restic-fleet stats handles SIGTERM and signal exits without leaving Running state" {
     _setup_stats_case
 
@@ -1299,7 +1291,7 @@ EOF
         ) 3>&- &
         local _signaller_pid=$!
 
-        run --separate-stderr _run_with_default_signals env \
+        run --separate-stderr run_with_default_signals env \
             PATH="${_sig_bin}:${MOCK_BIN}:${PATH}" \
             RESTIC_FLEET_BIN_PATH="${_sig_bin}:${MOCK_BIN}" \
             RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \

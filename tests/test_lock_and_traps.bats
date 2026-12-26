@@ -20,14 +20,6 @@ teardown() {
     done
 }
 
-_run_with_default_signals() {
-    if env --default-signal=HUP --default-signal=INT --default-signal=TERM true 2>/dev/null; then
-        env --default-signal=HUP --default-signal=INT --default-signal=TERM "$@"
-    else
-        "$@"
-    fi
-}
-
 _make_unlock_mocks() {
     local _bin_dir="$1"
     local _log_file="$2"
@@ -800,7 +792,7 @@ EOF
         ) 3>&- &
         local _signaller_pid=$!
 
-        run --separate-stderr _run_with_default_signals env PATH="${_mock_bin}:${PATH}" \
+        run --separate-stderr run_with_default_signals env PATH="${_mock_bin}:${PATH}" \
             "${BASH}" -euo pipefail -c '
                 source "$1"
                 source "$2"
@@ -924,7 +916,7 @@ EOF
     ) 3>&- &
     local _defer_sig_pid=$!
 
-    run --separate-stderr _run_with_default_signals env \
+    run --separate-stderr run_with_default_signals env \
         PATH="${_mock_bin}:${PATH}" \
         MOCK_UNLOCK_STARTED_FIFO="${_unlock_started}" \
         MOCK_UNLOCK_RELEASE_FIFO="${_unlock_release}" \
@@ -1033,7 +1025,7 @@ EOF
         ) 3>&- &
         local _signaller_pid=$!
 
-        run --separate-stderr _run_with_default_signals env PATH="${_mock_bin}:${PATH}" \
+        run --separate-stderr run_with_default_signals env PATH="${_mock_bin}:${PATH}" \
             "${BASH}" -euo pipefail -c '
                 source "$1"
                 _cb_file="$2"
