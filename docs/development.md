@@ -43,16 +43,16 @@ invoked directly.
 Run these targets from the repository root. Usage-only install and uninstall targets are listed in
 [README.md](../README.md#common-makefile-targets).
 
-| Target               | Action                                                                                           |
-| :------------------- | :----------------------------------------------------------------------------------------------- |
-| `check`              | Run `lint`, `fmt-check`, `check-pii`, and `test` without modifying repository files              |
-| `lint`               | Run `shellcheck -x` across `src/`, `build/`, `tests/helpers/`, and `docs/examples/` shell files  |
-| `fmt-check`          | Run `shfmt -d` across the same `SHELL_FILES` list                                                |
-| `check-pii`          | Run `build/check-pii.sh` for PII, private IPs, internal domains, secrets, and binary blobs       |
-| `test`               | Run `tests/test_*.bats` via `.tools/bin/bats` (or `bats` on `PATH`)                              |
-| `bootstrap-bats`     | Download and SHA-256-verify pinned `bats-core`, `bats-support`, and `bats-assert` into `.tools/` |
-| `bootstrap-ast-grep` | Download and SHA-256-verify pinned `ast-grep` into `.tools/bin/`                                 |
-| `print-vars`         | Print effective `Makefile` variables (`PREFIX`, `EXTENSIONS`, `COMMANDS`, `SHELL_FILES`, etc.)   |
+| Target               | Action                                                                                                                                                               |
+| :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check`              | Run `lint`, `fmt-check`, `check-pii`, and `test` without modifying repository files                                                                                  |
+| `lint`               | Run `shellcheck -x` across `src/`, `build/`, `tests/helpers/`, and `docs/examples/` shell files                                                                      |
+| `fmt-check`          | Run `shfmt -d` across the same `SHELL_FILES` list                                                                                                                    |
+| `check-pii`          | Run `build/check-pii.sh` for PII, private IPs, internal domains, secrets, and binary blobs                                                                           |
+| `test`               | Run `tests/test_*.bats` via `.tools/bin/bats` (or `bats` on `PATH`)                                                                                                  |
+| `bootstrap-bats`     | Download and SHA-256-verify pinned `bats-core`, `bats-support`, and `bats-assert` into `.tools/`                                                                     |
+| `bootstrap-ast-grep` | Download and SHA-256-verify pinned `ast-grep` into `.tools/bin/`                                                                                                     |
+| `print-vars`         | Print effective `Makefile` variables (`PREFIX`, `DATADIR`, `COMPLETIONS`, `BASHCOMPDIR`, `ZSHCOMPDIR`, `FISHCOMPDIR`, `EXTENSIONS`, `COMMANDS`, `SHELL_FILES`, etc.) |
 
 Tune test runs with `Makefile` variables:
 
@@ -119,9 +119,39 @@ No `# shellcheck source=` directive is required.
   on `Linux`, and `bash`, `coreutils`, `flock`, `make`, and GNU `parallel` via Homebrew on `macOS`), creates
   `~/.parallel/will-cite`, bootstraps pinned Bats, and runs `make check`.
 - **Release job (`v*` tags only)**: Validates the tag format and `HEAD` commit, builds the tarball and `SHA256SUMS`,
-  smoke-tests `install-core`, selective `install-extensions`, selective `install-commands`, and full `install` with
-  `DESTDIR`, runs `build/check-pii.sh`, checks version matching, attests build provenance, and publishes the GitHub
-  release.
+  smoke-tests `install-core` (verifying both `lib/restic-fleet` and `share/` are omitted), selective
+  `install-extensions`, selective `install-commands`, selective `install-completions` (`COMPLETIONS="bash"`), and full
+  `install` with `DESTDIR` (verifying all three shell completions and `doctor` output for `bash`, `zsh`, and `fish`),
+  runs `build/check-pii.sh`, checks version matching, attests build provenance, and publishes the GitHub release.
+
+## Packaging (`RPM` / `Fedora Copr`)
+
+`packaging/rpm/restic-fleet.spec` builds a `noarch` `RPM` package using
+`%make_install PREFIX=%{_prefix} DATADIR=%{_datadir}` so shell completions land under standard `/usr/share` paths.
+Keep `Version:` aligned with `v*` release tags without the leading `v` prefix (for example, `0.0.1` for tag `v0.0.1`).
+
+Verify the spec in a scratch directory under `.tmp/` (outside tracked paths):
+
+```bash
+mkdir -p .tmp/rpmbuild/SOURCES .tmp/rpmbuild/SPECS
+git archive --format=tar --prefix=restic-fleet-v0.0.1/ HEAD | gzip -n -9 > .tmp/rpmbuild/SOURCES/restic-fleet-v0.0.1.tar.gz
+cp packaging/rpm/restic-fleet.spec .tmp/rpmbuild/SPECS/
+rpmbuild --define "_topdir $PWD/.tmp/rpmbuild" -ba .tmp/rpmbuild/SPECS/restic-fleet.spec
+```
+
+- **Maintainer email in `%changelog`**: `build/check-pii.sh` grants a narrow `email-address` exemption strictly for
+  `RPM` `%changelog` header lines in `packaging/rpm/restic-fleet.spec`; all other lines, sections, and rules stay
+  enforced.
+- **Fedora AI-Assisted Contributions Policy**: Maintain human review, testing, and accountability, preserve the
+  `MIT` license, and disclose AI assistance in `Fedora Copr` project descriptions.
+
+### Pre-Tag Release Checklist
+
+Before tagging `vX.Y.Z`, align all three version locations and confirm `make check` passes:
+
+1. `RESTIC_FLEET_VERSION="vX.Y.Z"` in `src/bin/restic-fleet`.
+2. `Version: X.Y.Z` (without the leading `v`) in `packaging/rpm/restic-fleet.spec`.
+3. Top heading `## vX.Y.Z` (renamed from `## dev`) in `CHANGELOG.md`, with non-empty release-note bullets.
 
 ## Related Documents
 

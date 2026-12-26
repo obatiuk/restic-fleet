@@ -13,9 +13,10 @@ Before finishing any change or committing, run these read-only checks from the r
 ## Project-Wide Rules
 
 - **Strict Public Zero-PII**: This repository is public under `MIT`. Never commit personal home directory paths, real
-  usernames, real emails, private domains (`*.lan`, `*.home.arpa`, `*.internal`), `RFC 1918` `IP`s, internal hostnames,
-  private `CA` paths, or real/partially-redacted secrets. Use `~/` / `$HOME/`, `RFC 2606` domains (`example.com`,
-  `example.org`, `example.net`), and synthetic fixtures (`alice`, `myhost`) only.
+  usernames, real emails (sole exception: `RPM` `%changelog` maintainer header in `packaging/rpm/restic-fleet.spec`),
+  private domains (`*.lan`, `*.home.arpa`, `*.internal`), `RFC 1918` `IP`s, internal hostnames, private `CA` paths, or
+  real/partially-redacted secrets. Use `~/` / `$HOME/`, `RFC 2606` domains (`example.com`, `example.org`,
+  `example.net`), and synthetic fixtures (`alice`, `myhost`) only.
 - **Opt-In Integrations Only**: `MQTT` / `Home Assistant` discovery, desktop notifications, `Synology` notifications,
   session inhibition, network online checks, and post-upload verification hooks must stay disabled or generic by
   default and activate solely through user configuration.

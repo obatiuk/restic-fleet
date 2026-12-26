@@ -1,0 +1,375 @@
+# shellcheck shell=bash
+#
+# Bash completion for restic-fleet (sourced; no shebang, no strict mode).
+# Compatible with Bash 4.1+ and works with or without the bash-completion package.
+# Never sources, evaluates, or executes any configuration or extension files.
+
+if [[ -n "${_RESTIC_FLEET_BASH_COMPLETION_LOADED:-}" ]]; then
+    complete -F _restic_fleet restic-fleet
+    return 0
+fi
+_RESTIC_FLEET_BASH_COMPLETION_LOADED=1
+
+# Append items matching a literal prefix into COMPREPLY (no word-splitting/globbing).
+_restic_fleet_add_matches() {
+    local _prefix="$1"
+    local _val="$2"
+    shift 2
+    local _item
+    for _item in "$@"; do
+        [[ "${_item}" == "${_val}"* ]] || continue
+        COMPREPLY+=("${_prefix}${_item}")
+    done
+}
+
+# Complete file or directory paths via _filedir when available, else pure Bash compgen.
+_restic_fleet_complete_path() {
+    local _kind="$1"
+    local _val="$2"
+    local _prefix="$3"
+    local _flag="-f" _line=""
+    [[ "${_kind}" == "dir" ]] && _flag="-d"
+    if [[ -z "${_prefix}" ]] && declare -F _filedir >/dev/null 2>&1; then
+        if [[ "${_kind}" == "dir" ]]; then _filedir -d; else _filedir; fi
+        return 0
+    fi
+    compopt -o filenames 2>/dev/null || true
+    while IFS= read -r _line; do
+        COMPREPLY+=("${_prefix}${_line}")
+    done < <(compgen "${_flag}" -- "${_val}")
+}
+
+# Locate installed extensions directory without executing any extension files.
+_restic_fleet_ext_dir() {
+    local _bin="$1"
+    if [[ -n "${EXT_DIR:-}" && -d "${EXT_DIR}" ]]; then
+        printf '%s\n' "${EXT_DIR}"
+        return 0
+    fi
+    if [[ -n "${RESTIC_FLEET_LIB_DIR:-}" && -d "${RESTIC_FLEET_LIB_DIR}/extensions" ]]; then
+        printf '%s\n' "${RESTIC_FLEET_LIB_DIR}/extensions"
+        return 0
+    fi
+    local _resolved="" _bin_dir=""
+    if [[ "${_bin}" == */* ]]; then
+        [[ -f "${_bin}" ]] && _resolved="${_bin}"
+    elif [[ -n "${_bin}" ]]; then
+        _resolved="$(command -v -- "${_bin}" 2>/dev/null || true)"
+    fi
+    if [[ -n "${_resolved}" ]]; then
+        if command -v readlink >/dev/null 2>&1; then
+            _resolved="$(readlink -f -- "${_resolved}" 2>/dev/null || printf '%s' "${_resolved}")"
+        fi
+        _bin_dir="$(dirname -- "${_resolved}")"
+        if [[ -d "${_bin_dir}/../lib/restic-fleet/extensions" ]]; then
+            printf '%s\n' "${_bin_dir}/../lib/restic-fleet/extensions"
+            return 0
+        fi
+        if [[ -d "${_bin_dir}/../lib/extensions" ]]; then
+            printf '%s\n' "${_bin_dir}/../lib/extensions"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Print installed extension names using glob and basename manipulation only.
+_restic_fleet_list_extensions() {
+    local _ext_dir="" _path="" _name=""
+    _ext_dir="$(_restic_fleet_ext_dir "$1")" || return 0
+    for _path in "${_ext_dir}"/*.sh; do
+        [[ -f "${_path}" && -r "${_path}" ]] || continue
+        _name="${_path##*/}"
+        _name="${_name%.sh}"
+        [[ "${_name}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || continue
+        printf '%s\n' "${_name}"
+    done
+}
+
+# Resolve config directory from prior CLI args, RESTIC_FLEET_CONFIG_DIR, XDG/HOME, or /etc.
+_restic_fleet_config_dir() {
+    local _dir="" _i=0 _w="" _next=""
+    local -a _args=("$@")
+    local _count="${#_args[@]}"
+    for ((_i = 0; _i < _count; _i++)); do
+        _w="${_args[_i]}"
+        case "${_w}" in
+        --) break ;;
+        --config-dir)
+            if ((_i + 1 < _count)); then
+                _next="${_args[_i + 1]}"
+                if [[ "${_next}" == "=" && $((_i + 2)) -lt "${_count}" ]]; then
+                    _dir="${_args[_i + 2]}"
+                    _i=$((_i + 2))
+                else
+                    _dir="${_next}"
+                    _i=$((_i + 1))
+                fi
+            fi
+            ;;
+        --config-dir=*) _dir="${_w#--config-dir=}" ;;
+        esac
+    done
+    if [[ -n "${_dir}" ]]; then
+        if [[ "${_dir:0:1}" == '~' && "${_dir:1:1}" == '/' && -n "${HOME:-}" ]]; then
+            _dir="${HOME}/${_dir:2}"
+        fi
+        [[ -d "${_dir}" ]] && printf '%s\n' "${_dir}" && return 0
+        return 1
+    fi
+    if [[ -n "${RESTIC_FLEET_CONFIG_DIR:-}" ]]; then
+        [[ -d "${RESTIC_FLEET_CONFIG_DIR}" ]] && printf '%s\n' "${RESTIC_FLEET_CONFIG_DIR}" && return 0
+        return 1
+    fi
+    local _user_base="${XDG_CONFIG_HOME:-${HOME:+${HOME}/.config}}"
+    local _candidate=""
+    for _candidate in "${_user_base:+${_user_base}/restic-fleet}" "/etc/restic-fleet"; do
+        [[ -n "${_candidate}" && -d "${_candidate}" ]] && printf '%s\n' "${_candidate}" && return 0
+    done
+    return 1
+}
+
+# Print discovered env, conf, or <conf>-<env> names without reading or executing files.
+_restic_fleet_list_configs() {
+    local _kind="$1"
+    shift
+    local _cfg_dir="" _path="" _name="" _conf="" _env=""
+    local -a _confs=() _envs=()
+    _cfg_dir="$(_restic_fleet_config_dir "$@")" || return 0
+    if [[ "${_kind}" == "env" || "${_kind}" == "instance" ]]; then
+        for _path in "${_cfg_dir}"/.env.restic.*; do
+            [[ -f "${_path}" ]] || continue
+            _name="${_path##*/.env.restic.}"
+            [[ -n "${_name}" && "${_name}" != */* && "${_name}" != "." && "${_name}" != ".." ]] || continue
+            [[ "${_name}" == *.example ]] && continue
+            _envs+=("${_name}")
+        done
+    fi
+    if [[ "${_kind}" == "conf" || "${_kind}" == "instance" ]]; then
+        for _path in "${_cfg_dir}"/.conf.backup.*; do
+            [[ -f "${_path}" ]] || continue
+            _name="${_path##*/.conf.backup.}"
+            [[ -n "${_name}" && "${_name}" != */* && "${_name}" != "." && "${_name}" != ".." ]] || continue
+            [[ "${_name}" == *.example ]] && continue
+            _confs+=("${_name}")
+        done
+    fi
+    case "${_kind}" in
+    env) for _env in ${_envs[@]+"${_envs[@]}"}; do printf '%s\n' "${_env}"; done ;;
+    conf) for _conf in ${_confs[@]+"${_confs[@]}"}; do printf '%s\n' "${_conf}"; done ;;
+    instance)
+        for _conf in ${_confs[@]+"${_confs[@]}"}; do
+            for _env in ${_envs[@]+"${_envs[@]}"}; do printf '%s-%s\n' "${_conf}" "${_env}"; done
+        done
+        ;;
+    esac
+}
+
+# Complete value for a known value-taking option. Returns 0 when handled, 1 otherwise.
+_restic_fleet_complete_opt_val() {
+    local _bin="$1" _cmd="$2" _opt="$3" _val="$4" _prefix="$5"
+    shift 5
+    local _item="" _cfg_kind=""
+    local -a _items=()
+
+    case "${_cmd}:${_opt}" in
+    backup:--env-file | check:--env-file | copy:--env-file | copy:--from-env-file | \
+        exec:--env-file | prune:--env-file | stats:--env-file | \
+        backup:--conf-file | doctor:--config | units:--config)
+        _restic_fleet_complete_path file "${_val}" "${_prefix}"
+        return 0
+        ;;
+    backup:--config-dir | exec:--config-dir | stats:--config-dir | \
+        units:--workdir | units:--prefix | units:--destdir | units:--output-dir)
+        _restic_fleet_complete_path dir "${_val}" "${_prefix}"
+        return 0
+        ;;
+    backup:--prune-mode)
+        _restic_fleet_add_matches "${_prefix}" "${_val}" forget forget-prune none
+        return 0
+        ;;
+    check:--output | stats:--output | units:--output)
+        _restic_fleet_add_matches "${_prefix}" "${_val}" human json
+        return 0
+        ;;
+    backup:--restic-verbose | check:--restic-verbose | copy:--restic-verbose | prune:--restic-verbose)
+        _restic_fleet_add_matches "${_prefix}" "${_val}" 1 2
+        return 0
+        ;;
+    backup:--disable-extension | check:--disable-extension | copy:--disable-extension | \
+        prune:--disable-extension | stats:--disable-extension)
+        _items=(all)
+        while IFS= read -r _item; do [[ -n "${_item}" ]] && _items+=("${_item}"); done \
+            < <(_restic_fleet_list_extensions "${_bin}")
+        _restic_fleet_add_matches "${_prefix}" "${_val}" ${_items[@]+"${_items[@]}"}
+        return 0
+        ;;
+    exec:--env) _cfg_kind="env" ;;
+    backup:--backup-conf-name | stats:--backup-conf-name) _cfg_kind="conf" ;;
+    backup:--instance | stats:--instance) _cfg_kind="instance" ;;
+    check:--subset | copy:--tag | copy:--host) return 0 ;;
+    *) return 1 ;;
+    esac
+
+    while IFS= read -r _item; do [[ -n "${_item}" ]] && _items+=("${_item}"); done \
+        < <(_restic_fleet_list_configs "${_cfg_kind}" "$@")
+    _restic_fleet_add_matches "${_prefix}" "${_val}" ${_items[@]+"${_items[@]}"}
+    return 0
+}
+
+# Programmable completion entry point for restic-fleet.
+_restic_fleet() {
+    local cur="" prev=""
+    local -a words=()
+    local cword=0 _split=0
+
+    COMPREPLY=()
+    if declare -F _init_completion >/dev/null 2>&1; then
+        local split=false
+        _init_completion -s || return 0
+        [[ "${split}" == "true" ]] && _split=1
+    else
+        words=("${COMP_WORDS[@]}")
+        cword="${COMP_CWORD}"
+        cur="${words[cword]:-}"
+        ((cword > 0)) && prev="${words[cword - 1]:-}"
+        if [[ "${prev}" == "=" && "${cword}" -ge 2 ]]; then
+            prev="${words[cword - 2]:-}"
+            _split=1
+        fi
+    fi
+
+    local -a _cmds=(backup check copy doctor exec help prune stats units)
+    local -a _global_flags=(-q --quiet -v --verbose -V --version -h --help)
+    local _i=1 _cmd="" _cmd_idx=0 _bin="${words[0]:-restic-fleet}"
+    for ((_i = 1; _i < cword; _i++)); do
+        case "${words[_i]}" in
+        -q | --quiet | -v | --verbose) continue ;;
+        *)
+            _cmd="${words[_i]}"
+            _cmd_idx="${_i}"
+            break
+            ;;
+        esac
+    done
+
+    if [[ -z "${_cmd}" ]]; then
+        if [[ "${cur}" == -* ]]; then
+            _restic_fleet_add_matches "" "${cur}" "${_global_flags[@]}"
+        else
+            _restic_fleet_add_matches "" "${cur}" "${_cmds[@]}"
+        fi
+        return 0
+    fi
+
+    local -a _cmd_args=()
+    if ((cword > _cmd_idx + 1)); then
+        _cmd_args=("${words[@]:$((_cmd_idx + 1)):$((cword - _cmd_idx - 1))}")
+    fi
+
+    if [[ "${_cmd}" == "exec" ]]; then
+        for ((_i = _cmd_idx + 1; _i < cword; _i++)); do
+            if [[ "${words[_i]}" == "--" ]]; then
+                if declare -F _command_offset >/dev/null 2>&1; then
+                    _command_offset "$((_i + 1))"
+                else
+                    compopt -o default 2>/dev/null || true
+                fi
+                return 0
+            fi
+        done
+    fi
+
+    if [[ "${_cmd}" == "help" ]]; then
+        if ((cword == _cmd_idx + 1)); then
+            local _ext=""
+            local -a _topics=(backup check copy doctor exec prune stats units)
+            while IFS= read -r _ext; do [[ -n "${_ext}" ]] && _topics+=("${_ext}"); done \
+                < <(_restic_fleet_list_extensions "${_bin}")
+            _restic_fleet_add_matches "" "${cur}" "${_topics[@]}"
+        fi
+        return 0
+    fi
+
+    if [[ "${_split}" -eq 0 && "${cur}" == --*=* ]]; then
+        local _eq_opt="${cur%%=*}" _eq_val="${cur#*=}"
+        _restic_fleet_complete_opt_val "${_bin}" "${_cmd}" "${_eq_opt}" "${_eq_val}" "${_eq_opt}=" \
+            ${_cmd_args[@]+"${_cmd_args[@]}"} && return 0
+    fi
+    if [[ "${_split}" -eq 1 || "${prev}" == --* ]]; then
+        _restic_fleet_complete_opt_val "${_bin}" "${_cmd}" "${prev}" "${cur}" "" \
+            ${_cmd_args[@]+"${_cmd_args[@]}"} && return 0
+    fi
+
+    case "${_cmd}" in
+    backup)
+        _restic_fleet_add_matches "" "${cur}" \
+            --env-file --conf-file --config-dir --instance --backup-conf-name \
+            --prune-mode --with-stats --disable-extension --restic-verbose \
+            -n --dry-run -q --quiet -v --verbose -h --help
+        ;;
+    check)
+        _restic_fleet_add_matches "" "${cur}" \
+            --env-file --subset --output --disable-extension --restic-verbose \
+            -q --quiet -v --verbose -h --help
+        ;;
+    copy)
+        _restic_fleet_add_matches "" "${cur}" \
+            --env-file --from-env-file --tag --host --with-stats \
+            --disable-extension --restic-verbose -q --quiet -v --verbose -h --help
+        ;;
+    doctor)
+        _restic_fleet_add_matches "" "${cur}" --config -h --help
+        ;;
+    exec)
+        if [[ "${cur}" == -* ]]; then
+            _restic_fleet_add_matches "" "${cur}" \
+                --env-file --env --config-dir -q --quiet -v --verbose -h --help
+        else
+            local _env=""
+            local -a _envs=()
+            while IFS= read -r _env; do [[ -n "${_env}" ]] && _envs+=("${_env}"); done \
+                < <(_restic_fleet_list_configs env ${_cmd_args[@]+"${_cmd_args[@]}"})
+            _restic_fleet_add_matches "" "${cur}" ${_envs[@]+"${_envs[@]}"}
+        fi
+        ;;
+    prune)
+        _restic_fleet_add_matches "" "${cur}" \
+            --env-file --with-stats --disable-extension --restic-verbose \
+            -n --dry-run -q --quiet -v --verbose -h --help
+        ;;
+    stats)
+        _restic_fleet_add_matches "" "${cur}" \
+            --env-file --config-dir --instance --backup-conf-name --output \
+            --disable-extension -q --quiet -v --verbose -h --help
+        ;;
+    units)
+        local _has_sub=0 _arg_i=0 _n_args="${#_cmd_args[@]}"
+        for ((_arg_i = 0; _arg_i < _n_args; _arg_i++)); do
+            case "${_cmd_args[_arg_i]}" in
+            render | install | uninstall | enable | disable | status | check)
+                _has_sub=1
+                break
+                ;;
+            --config | --workdir | --prefix | --destdir | --output-dir | --output)
+                if ((_arg_i + 1 < _n_args)) && [[ "${_cmd_args[_arg_i + 1]}" == "=" ]]; then
+                    _arg_i=$((_arg_i + 2))
+                else
+                    _arg_i=$((_arg_i + 1))
+                fi
+                ;;
+            esac
+        done
+        if [[ "${_has_sub}" -eq 0 && "${cur}" != -* ]]; then
+            _restic_fleet_add_matches "" "${cur}" render install uninstall enable disable status check
+        else
+            _restic_fleet_add_matches "" "${cur}" \
+                --config --workdir --prefix --destdir --output-dir --output \
+                -q --quiet -v --verbose -h --help
+        fi
+        ;;
+    esac
+    return 0
+}
+
+complete -F _restic_fleet restic-fleet

@@ -290,3 +290,200 @@ EOF
     _scan_pii "${_allowed}"
     assert_success
 }
+
+@test "check-pii: Verify packaging/rpm/restic-fleet.spec %changelog header passes email-address check" {
+    local _work="${BATS_TEST_TMPDIR}/spec_changelog_ok"
+    local _email
+    printf -v _email '%s@%s.%s' 'alice.person' 'acme-mail' 'org'
+    mkdir -p "${_work}/packaging/rpm"
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+Name:           restic-fleet
+Version:        0.0.1
+
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial RPM package for restic-fleet 0.0.1
+EOF
+
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_success
+    refute_stderr
+
+    git -C "${_work}" init -q -b main
+    git -C "${_work}" add packaging/rpm/restic-fleet.spec
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --staged --no-default-denylist --no-current-user
+    assert_success
+    refute_stderr
+}
+
+@test "check-pii: Verify RPM %changelog email-address exemption stays scoped to valid spec headers" {
+    local _work="${BATS_TEST_TMPDIR}/spec_changelog_scope"
+    local _email _email2
+    printf -v _email '%s@%s.%s' 'alice.person' 'acme-mail' 'org'
+    printf -v _email2 '%s@%s.%s' 'other.person' 'acme-mail' 'org'
+    mkdir -p "${_work}/packaging/rpm"
+
+    # (b) Non-header body line in %changelog still fails email-address
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+Name:           restic-fleet
+
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Contact: ${_email}
+EOF
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:5: email-address"
+
+    # (c) Header-shaped line before %changelog still fails email-address
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+Name:           restic-fleet
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+
+%changelog
+- Initial package
+EOF
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:2: email-address"
+
+    # (c) Header-shaped line in a %section after %changelog still fails email-address
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+Name:           restic-fleet
+
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial package
+
+%files
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+EOF
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:8: email-address"
+
+    # (d) Valid %changelog header in another file or legacy path still fails email-address
+    cat >"${_work}/other.spec" <<EOF
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial package
+EOF
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user other.spec
+    assert_failure
+    assert_stderr --partial "other.spec:2: email-address"
+
+    cat >"${_work}/packaging/restic-fleet.spec" <<EOF
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial package
+EOF
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/restic-fleet.spec:2: email-address"
+
+    # (e) Scanning another file immediately after packaging/rpm/restic-fleet.spec resets in_changelog
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial package
+EOF
+    printf '* Sat Dec 26 2026 Alice Person <%s> - 0.0.1-1\n' "${_email}" >"${_work}/after.spec"
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec after.spec
+    assert_failure
+    assert_stderr --partial "after.spec:1: email-address"
+    refute_stderr --partial "packaging/rpm/restic-fleet.spec:"
+
+    # (f) Second email appended after version-release or inside maintainer name still fails email-address
+    printf '%%changelog\n* Sat Dec 26 2026 Alice Person <%s> - 0.0.1-1 %s\n' \
+        "${_email}" "${_email2}" >"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:2: email-address"
+
+    printf '%%changelog\n* Sat Dec 26 2026 Alice %s <%s> - 0.0.1-1\n' \
+        "${_email2}" "${_email}" >"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:2: email-address"
+
+    # (g) Other rules on a %changelog header line are not exempted
+    printf '%%changelog\n* Sat Dec 26 2026 Alice /%s/%s <%s> - 0.0.1-1\n' \
+        'home' 'jdoe' "${_email}" >"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "personal-home-path"
+    refute_stderr --partial "email-address"
+
+    printf '%%changelog\n* Sat Dec 26 2026 Alice %s.%s.%s.%s <%s> - 0.0.1-1\n' \
+        192 168 1 50 "${_email}" >"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_work}" \
+        "${SCANNER}" --no-default-denylist --no-current-user packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "private-ip"
+    refute_stderr --partial "email-address"
+
+    printf '%%changelog\n* Sat Dec 26 2026 jdoe_dev <%s> - 0.0.1-1\n' \
+        "${_email}" >"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_work}" env PII_CURRENT_USER="jdoe_dev" \
+        "${SCANNER}" --no-default-denylist packaging/rpm/restic-fleet.spec
+    assert_failure
+    assert_stderr --partial "current-user"
+    refute_stderr --partial "email-address"
+}
+
+@test "check-pii: Verify single-directory scans normalize paths for RPM %changelog and LICENSE exemptions" {
+    local _work="${BATS_TEST_TMPDIR}/single_dir_root"
+    local _parent="${BATS_TEST_TMPDIR}/single_dir_rel"
+    local _email
+    printf -v _email '%s@%s.%s' 'alice.person' 'acme-mail' 'org'
+
+    mkdir -p "${_work}/packaging/rpm"
+    printf 'MIT License\n\nCopyright (c) 2026 testuser\n' >"${_work}/LICENSE"
+    cat >"${_work}/packaging/rpm/restic-fleet.spec" <<EOF
+Name:           restic-fleet
+Version:        0.0.1
+
+%changelog
+* Sat Dec 26 2026 Alice Person <${_email}> - 0.0.1-1
+- Initial RPM package for restic-fleet 0.0.1
+EOF
+
+    # (a) Absolute directory without trailing slash
+    run --separate-stderr env PII_CURRENT_USER="testuser" \
+        "${SCANNER}" --no-default-denylist "${_work}"
+    assert_success
+    refute_stderr
+
+    # (b) Absolute directory with trailing slash
+    run --separate-stderr env PII_CURRENT_USER="testuser" \
+        "${SCANNER}" --no-default-denylist "${_work}/"
+    assert_success
+    refute_stderr
+
+    # (c) Relative subdirectory without leading ./
+    mkdir -p "${_parent}/sub/packaging/rpm"
+    cp "${_work}/packaging/rpm/restic-fleet.spec" "${_parent}/sub/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr _run_in_dir "${_parent}" \
+        "${SCANNER}" --no-default-denylist --no-current-user sub
+    assert_success
+    refute_stderr
+
+    # (d) Non-header body email in absolute directory scan still fails with clean relative path
+    printf -- '- Contact: %s\n' "${_email}" >>"${_work}/packaging/rpm/restic-fleet.spec"
+    run --separate-stderr env PII_CURRENT_USER="testuser" \
+        "${SCANNER}" --no-default-denylist "${_work}"
+    assert_failure
+    assert_stderr --partial "packaging/rpm/restic-fleet.spec:7: email-address"
+    refute_stderr --partial "${_work}"
+}

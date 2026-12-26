@@ -21,13 +21,6 @@
   - **Entry criteria**: Trigger before promoting defaults beyond `v0.0.1` or when gathering feedback from real-host
     deployments.
 
-### CLI & Shell Ergonomics
-
-- [ ] **Add shell completions (`bash` first, optional `zsh`/`fish`)**:
-  - Provide tab-completion scripts (and `Makefile` install support) covering subcommands, flags, installed extensions
-    for `restic-fleet help <extension>`, and discovered config/env names without executing untrusted config files.
-  - **Entry criteria**: Trigger after the `v0.0.1` CLI flags and extension layout stabilize.
-
 ### Runtime Hardening (Deferred Post-`v0.0.1`)
 
 - [ ] **Harden log rotation temp files, signal traps, and symlink handling**:

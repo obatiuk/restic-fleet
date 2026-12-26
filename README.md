@@ -764,6 +764,9 @@ server install, pass `PREFIX=/usr/local` with `sudo` when required. See
   [Built-In Extensions](#built-in-extensions) for what each extension does and how to enable or inspect it.
 - **Step 3:** Optionally add the `units` CLI subcommand under `lib/restic-fleet/commands/units/` to generate and
   manage native background schedules.
+- **Step 4:** Optionally add shell completions under `DATADIR`, which defaults to `PREFIX/share`. Pass a
+  space-separated `COMPLETIONS` list choosing from `bash`, `zsh`, or `fish`; all three install by default with
+  `make install` or `make install-completions`.
 
 ```bash
 # Run from your restic-fleet checkout. Use gmake on macOS, /opt/bin/make on Synology DSM with Entware,
@@ -777,7 +780,23 @@ make install-extensions EXTENSIONS="notify mqtt" PREFIX="$HOME/.local"
 
 # Step 3: Optional - add the units CLI subcommand for scheduler management.
 make install-commands COMMANDS="units" PREFIX="$HOME/.local"
+
+# Step 4: Optional - add selected shell completions: bash, zsh, or fish.
+make install-completions COMPLETIONS="bash" PREFIX="$HOME/.local"
 ```
+
+#### Shell Completions
+
+Completion files install under `DATADIR` at `bash-completion/completions/restic-fleet`,
+`zsh/site-functions/_restic-fleet`, and `fish/vendor_completions.d/restic-fleet.fish`. They complete subcommands,
+flags, installed extensions, and discovered config or environment names while skipping example files and never
+executing configuration files.
+
+- System installs under `/usr/share` auto-load in `bash`, `zsh`, and `fish` on `Fedora` and RPM installs.
+- User installs under `~/.local/share` auto-load in `bash-completion` and `fish`, while `zsh` needs
+  `~/.local/share/zsh/site-functions` added to `fpath` before running `compinit`.
+- `restic-fleet doctor` prints `OK:` or `Info:` for each shell completion and raises zero warnings when completions
+  are omitted.
 
 ## Built-In Extensions
 
@@ -1077,22 +1096,24 @@ on:
 
 Use `make` from your `restic-fleet` checkout to install or remove files:
 
-| `Makefile` Target    | Action                                                                              |
-| :------------------- | :---------------------------------------------------------------------------------- |
-| `install`            | Install core, selected `EXTENSIONS`, and selected `COMMANDS`, all by default        |
-| `install-core`       | Install only the standalone `restic-fleet` binary into `PREFIX/bin`                 |
-| `install-extensions` | Install selected `EXTENSIONS` into `PREFIX/lib/restic-fleet/extensions`             |
-| `install-commands`   | Install selected `COMMANDS` such as `units` into `PREFIX/lib/restic-fleet/commands` |
-| `uninstall`          | Remove installed `restic-fleet` binary, extensions, commands, and empty directories |
-| `help`               | Print a grouped summary of available `Makefile` targets                             |
+| `Makefile` Target     | Action                                                                                          |
+| :-------------------- | :---------------------------------------------------------------------------------------------- |
+| `install`             | Install core, selected `EXTENSIONS`, selected `COMMANDS`, and `COMPLETIONS`, all by default     |
+| `install-core`        | Install only the standalone `restic-fleet` binary into `PREFIX/bin`                             |
+| `install-extensions`  | Install selected `EXTENSIONS` into `PREFIX/lib/restic-fleet/extensions`                         |
+| `install-commands`    | Install selected `COMMANDS` such as `units` into `PREFIX/lib/restic-fleet/commands`             |
+| `install-completions` | Install selected `COMPLETIONS`, default `bash zsh fish`, into `DATADIR`, default `PREFIX/share` |
+| `uninstall`           | Remove installed `restic-fleet` binary, extensions, commands, completions, and empty dirs       |
+| `help`                | Print a grouped summary of available `Makefile` targets                                         |
 
-For development, testing, linting, and PII-check targets, see the [Development Guide](docs/development.md).
+Defaults are `PREFIX ?= /usr/local`, `DATADIR ?= $(PREFIX)/share`, and `COMPLETIONS ?= bash zsh fish`. For
+development, testing, linting, and PII-check targets, see the [Development Guide](docs/development.md).
 
 `Makefile` manages file installation and removal; scheduler lifecycle actions run through `restic-fleet units`.
-`restic-fleet doctor` reports the core runtime as self-contained and lists optional extensions and the `units` command
-as installed or absent without failing when unused; it exits `1` when required tools are missing or `--config`
-encounters binary-file, permission, missing-extension, or extension-inspection failures. When `units` runs, it loads
-`commands/units/manage.sh` in the same process so it can reuse loaded core helpers directly.
+`restic-fleet doctor` reports the core runtime as self-contained and lists optional extensions, the `units` command,
+and shell completions as installed or absent without failing when unused; it exits `1` when required tools are missing
+or `--config` encounters binary-file, permission, missing-extension, or extension-inspection failures. When `units`
+runs, it loads `commands/units/manage.sh` in the same process so it can reuse loaded core helpers directly.
 
 > [!WARNING]
 > When removing an installation that manages live schedules, run `restic-fleet units uninstall` with your manifest

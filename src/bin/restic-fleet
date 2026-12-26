@@ -38,8 +38,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
 fi
 
-# Resolve SCRIPT_DIR, _RF_SELF_BIN, and optional LIB_DIR, EXT_DIR, and CMD_DIR
-# via readlink -f. Leaves them empty when no lib directory is present.
+# Resolve SCRIPT_DIR, _RF_SELF_BIN, SHARE_DIR, and optional LIB_DIR, EXT_DIR, and
+# CMD_DIR via readlink -f. Resolves SHARE_DIR independently of LIB_DIR and leaves
+# unavailable directories empty.
 _cli::resolve_exec_dirs() {
     local _script_path=""
     if ! command -v readlink >/dev/null 2>&1 ||
@@ -50,6 +51,17 @@ _cli::resolve_exec_dirs() {
     fi
     SCRIPT_DIR="$(dirname -- "${_script_path}")"
     _RF_SELF_BIN="${_script_path}"
+    SHARE_DIR="${RESTIC_FLEET_SHARE_DIR:-}"
+    if [[ -z "${SHARE_DIR}" || ! -d "${SHARE_DIR}" ]]; then
+        if [[ -d "${SCRIPT_DIR}/../share" ]]; then
+            SHARE_DIR="${SCRIPT_DIR}/../share"
+        else
+            SHARE_DIR=""
+        fi
+    fi
+    if [[ -n "${SHARE_DIR}" ]]; then
+        SHARE_DIR="$(cd -P "${SHARE_DIR}" 2>/dev/null && pwd -P)" || SHARE_DIR=""
+    fi
     LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
     if [[ -z "${LIB_DIR}" || ! -d "${LIB_DIR}" ]]; then
         if [[ -d "${SCRIPT_DIR}/../lib/restic-fleet" ]]; then
@@ -78,7 +90,7 @@ _cli::resolve_exec_dirs() {
 ###############################################################################
 if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     _RESTIC_FLEET_COMMON_LOADED=1
-    readonly RESTIC_FLEET_VERSION="dev"
+    readonly RESTIC_FLEET_VERSION="v0.0.1"
 
     RESTIC_FLEET_PLATFORM="${RESTIC_FLEET_PLATFORM:-}"
     RESTIC_FLEET_LIB_DIR="${RESTIC_FLEET_LIB_DIR:-}"
@@ -6157,11 +6169,30 @@ _doctor::check_config_extensions() {
     done
 }
 
+# Resolve an installed, readable shell completion file path under SHARE_DIR.
+_doctor::completion_path() {
+    local _shell="$1"
+    local _path=""
+    [[ -n "${SHARE_DIR:-}" ]] || return 1
+    case "${_shell}" in
+        bash) _path="${SHARE_DIR}/bash-completion/completions/restic-fleet" ;;
+        zsh) _path="${SHARE_DIR}/zsh/site-functions/_restic-fleet" ;;
+        fish) _path="${SHARE_DIR}/fish/vendor_completions.d/restic-fleet.fish" ;;
+        *) return 1 ;;
+    esac
+    if [[ -f "${_path}" && -r "${_path}" ]]; then
+        printf '%s\n' "${_path}"
+        return 0
+    fi
+    return 1
+}
+
 # Handle `restic-fleet doctor` (read-only diagnostics; zero network/sudo/secrets).
 _doctor::cmd() {
     local _config_path=""
     local _failures=0 _warnings=0
     local _platform="" _bash_bin="" _tool="" _tool_path="" _ext="" _ext_path=""
+    local _shell="" _comp_path=""
     local _cfg_ok=1 _cfg_dir="" _cfg_rc=0 _manifest_dir="" _env_file=""
     local -a _extensions=() _req_tools=() _opt_tools=()
 
@@ -6223,6 +6254,13 @@ _doctor::cmd() {
     else
         printf 'Info: command not installed: units\n'
     fi
+    for _shell in bash zsh fish; do
+        if _comp_path="$(_doctor::completion_path "${_shell}")"; then
+            printf 'OK: completion installed: %s (%s)\n' "${_shell}" "${_comp_path}"
+        else
+            printf 'Info: completion not installed: %s\n' "${_shell}"
+        fi
+    done
 
     _req_tools=(restic jq flock awk date)
     for _tool in "${_req_tools[@]}"; do

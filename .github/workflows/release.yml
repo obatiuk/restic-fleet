@@ -158,17 +158,20 @@ jobs:
 
           check_doctor() {
             local fleet_bin="$1"
-            local expected_ok="$2"
+            shift
             local doctor_out=""
             local doctor_rc=0
+            local expected_ok=""
             local error_lines=""
             local err_line=""
 
             doctor_out="$("${fleet_bin}" doctor 2>&1)" || doctor_rc=$?
-            if ! grep -Fq -- "${expected_ok}" <<<"${doctor_out}"; then
-              printf '%s\n' "${doctor_out}" >&2
-              exit 1
-            fi
+            for expected_ok in "$@"; do
+              if ! grep -Fq -- "${expected_ok}" <<<"${doctor_out}"; then
+                printf '%s\n' "${doctor_out}" >&2
+                exit 1
+              fi
+            done
             if [[ "${doctor_rc}" -ne 0 ]]; then
               if command -v restic >/dev/null 2>&1; then
                 printf '%s\n' "${doctor_out}" >&2
@@ -188,10 +191,11 @@ jobs:
             fi
           }
 
-          # Verify standalone core-only install (no lib/restic-fleet directory)
+          # Verify standalone core-only install (no lib/restic-fleet or share/ directory)
           make -C "${extract_dir}" install-core DESTDIR="${core_stage}" PREFIX="/usr/local"
           test -x "${core_stage}/usr/local/bin/restic-fleet"
           test ! -e "${core_stage}/usr/local/lib/restic-fleet"
+          test ! -e "${core_stage}/usr/local/share"
           "${core_stage}/usr/local/bin/restic-fleet" --help >/dev/null
           check_doctor "${core_stage}/usr/local/bin/restic-fleet" "OK: core runtime (self-contained)"
 
@@ -217,7 +221,16 @@ jobs:
           test ! -e "${cmd_stage}/usr/local/lib/restic-fleet/extensions"
           "${cmd_stage}/usr/local/bin/restic-fleet" units --help >/dev/null
 
-          # Verify full install (core + all optional extensions + optional commands)
+          # Verify selective completion install (bash only, no zsh, no fish, no lib/)
+          comp_stage="${smoke_dir}/comp-stage"
+          make -C "${extract_dir}" install-completions \
+            COMPLETIONS="bash" DESTDIR="${comp_stage}" PREFIX="/usr/local"
+          test -r "${comp_stage}/usr/local/share/bash-completion/completions/restic-fleet"
+          test ! -e "${comp_stage}/usr/local/share/zsh/site-functions/_restic-fleet"
+          test ! -e "${comp_stage}/usr/local/share/fish/vendor_completions.d/restic-fleet.fish"
+          test ! -e "${comp_stage}/usr/local/lib/restic-fleet"
+
+          # Verify full install (core + all optional extensions + optional commands + completions)
           make -C "${extract_dir}" install DESTDIR="${stage_dir}" PREFIX="/usr/local"
           test -x "${stage_dir}/usr/local/bin/restic-fleet"
           for ext_name in hooks.sh mqtt.sh nm-online.sh notify.sh scheduler.sh; do
@@ -243,6 +256,12 @@ jobs:
             launchd/job.plist.tmpl; do
             test -r "${stage_dir}/usr/local/lib/restic-fleet/commands/units/templates/${tmpl_name}"
           done
+          for comp_file in \
+            bash-completion/completions/restic-fleet \
+            zsh/site-functions/_restic-fleet \
+            fish/vendor_completions.d/restic-fleet.fish; do
+            test -r "${stage_dir}/usr/local/share/${comp_file}"
+          done
           "${stage_dir}/usr/local/bin/restic-fleet" --help >/dev/null
           actual_version="$("${stage_dir}/usr/local/bin/restic-fleet" --version)"
           if [[ "${actual_version}" != "restic-fleet ${RELEASE_TAG}" ]]; then
@@ -250,7 +269,11 @@ jobs:
               "${actual_version}" "${RELEASE_TAG}" >&2
             exit 1
           fi
-          check_doctor "${stage_dir}/usr/local/bin/restic-fleet" "OK: restic-fleet ${RELEASE_TAG} ("
+          check_doctor "${stage_dir}/usr/local/bin/restic-fleet" \
+            "OK: restic-fleet ${RELEASE_TAG} (" \
+            "OK: completion installed: bash (" \
+            "OK: completion installed: zsh (" \
+            "OK: completion installed: fish ("
           "${stage_dir}/usr/local/bin/restic-fleet" units --help >/dev/null
           "${extract_dir}/build/check-pii.sh" "${extract_dir}"
 

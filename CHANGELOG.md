@@ -2,8 +2,13 @@
 
 Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
-## dev
+## v0.0.1
 
+- Add Bash, Zsh, and Fish shell completions with safe extension and configuration discovery that skips example files
+  and never executes configuration files
+- Report installed or absent shell completions in read-only doctor output without warnings when omitted
+- Add Make targets and configuration variables for optional shell completion installation and removal
+- Add an RPM packaging spec and release workflow smoke checks covering selective and full shell completion installs
 - Add synthetic JSON output example files for discovery payloads, lifecycle events, telemetry, and unit commands,
   linked from the schema reference with aligned escaped-pipe tables
 - Add a development guide covering verification targets, pinned local tooling, AST workflows, standalone config

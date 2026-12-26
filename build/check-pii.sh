@@ -218,6 +218,17 @@ _collect_candidates() {
             git show ":${rel}" >"${dest}"
             CANDIDATE_FILES+=("${dest}")
         done < <(git diff --cached --name-only --diff-filter=ACM -z)
+    elif [[ $# -eq 1 && -d "$1" ]]; then
+        local target="$1"
+        while [[ "${target}" != "/" && "${target}" == */ ]]; do
+            target="${target%/}"
+        done
+        if [[ "${target}" == "/" ]]; then
+            DISPLAY_PREFIX="/"
+        else
+            DISPLAY_PREFIX="${target}/"
+        fi
+        _collect_dir_files "${target}"
     elif [[ $# -gt 0 ]]; then
         local target
         for target in "$@"; do
@@ -256,6 +267,9 @@ _is_binary_file() {
 
 _display_path() {
     local path="$1"
+    if [[ -n "${DISPLAY_PREFIX}" && "${DISPLAY_PREFIX}" != ./* && "${path}" == ./* ]]; then
+        path="${path#./}"
+    fi
     if [[ -n "${DISPLAY_PREFIX}" && "${path}" == "${DISPLAY_PREFIX}"* ]]; then
         printf '%s' "${path#"${DISPLAY_PREFIX}"}"
     else
@@ -292,11 +306,17 @@ BEGIN {
     shields_gh_prefix = "https://img.shields.io/github/v/tag/"
     shields_gh_len = length(shields_gh_prefix)
     found = 0
+    in_changelog = 0
 }
 
 function fmt_path(p) {
-    if (display_prefix != "" && index(p, display_prefix) == 1) {
-        return substr(p, length(display_prefix) + 1)
+    if (display_prefix != "") {
+        if (substr(display_prefix, 1, 2) != "./" && substr(p, 1, 2) == "./") {
+            p = substr(p, 3)
+        }
+        if (index(p, display_prefix) == 1) {
+            return substr(p, length(display_prefix) + 1)
+        }
     }
     if (substr(p, 1, 2) == "./") {
         return substr(p, 3)
@@ -336,6 +356,13 @@ function is_license_copyright(path, low, user) {
     return (substr(low, RLENGTH + 1) == user)
 }
 
+function is_rpm_changelog_header(path, line, in_changelog) {
+    if (path != "packaging/rpm/restic-fleet.spec" || !in_changelog) {
+        return 0
+    }
+    return (line ~ /^\* (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ 0-9][0-9] [0-9][0-9][0-9][0-9] [^<>@]+ <[^<>[:space:]@]+@[^<>[:space:]@]+> - [0-9][A-Za-z0-9._~^+:-]*[[:space:]]*$/)
+}
+
 function is_exempt_gh_url(low, abs_pos, cu_len, next_ch, prefix, prefix_len,    before_p, repo_ch) {
     if (abs_pos <= prefix_len || next_ch != "/") {
         return 0
@@ -364,6 +391,14 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
 {
     line = $0
     low = tolower(line)
+    if (FNR == 1) {
+        in_changelog = 0
+    }
+    if (line ~ /^%changelog[[:space:]]*$/) {
+        in_changelog = 1
+    } else if (in_changelog && line ~ /^%[a-zA-Z]/) {
+        in_changelog = 0
+    }
 
     # 1. Personal Linux, Fedora Silverblue, macOS, and Windows home paths
     rest = line
@@ -434,15 +469,17 @@ function scan_token(text, re, min_len, max_len, prev_bad, label,    rest, prev_c
         rest = substr(rest, RSTART + RLENGTH)
     }
 
-    # 5. Non-RFC-2606 email addresses
-    rest = line
-    while (match(rest, /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+/)) {
-        em = substr(rest, RSTART, RLENGTH)
-        dom = tolower(substr(em, index(em, "@") + 1))
-        if (dom ~ /\.[a-z][a-z]+$/ && !is_allowed_email_domain(dom)) {
-            report("email-address", dom)
+    # 5. Non-RFC-2606 email addresses (exempt maintainer header lines in packaging/rpm/restic-fleet.spec %changelog)
+    if (!is_rpm_changelog_header(fmt_path(FILENAME), line, in_changelog)) {
+        rest = line
+        while (match(rest, /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+/)) {
+            em = substr(rest, RSTART, RLENGTH)
+            dom = tolower(substr(em, index(em, "@") + 1))
+            if (dom ~ /\.[a-z][a-z]+$/ && !is_allowed_email_domain(dom)) {
+                report("email-address", dom)
+            }
+            rest = substr(rest, RSTART + RLENGTH)
         }
-        rest = substr(rest, RSTART + RLENGTH)
     }
 
     # 6. Private keys and secret tokens (bracketed prefixes avoid self-matching)

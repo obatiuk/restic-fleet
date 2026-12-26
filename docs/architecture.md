@@ -10,13 +10,17 @@ locking or exit-code state transitions.
 `config`, and `lock` APIs folded directly inside guarded blocks (`_RESTIC_FLEET_{COMMON,BACKUP,CONFIG,LOCK}_LOADED`).
 Core commands (`backup`, `check`, `copy`, `prune`, `stats`, `doctor`, `exec`) run with zero `lib/` directory on disk and
 require only `Bash 4.1+`, `restic`, `flock`, `jq`, `readlink -f`, and POSIX core utilities (plus `gzip` when
-`RESTIC_FLEET_LOG_DIR` is set). Optional runtime extensions live under
-`src/lib/extensions/` (installed to `<prefix>/lib/restic-fleet/extensions/`), and optional CLI subcommands live under
-`src/lib/commands/` (installed to `<prefix>/lib/restic-fleet/commands/`):
+`RESTIC_FLEET_LOG_DIR` is set). Optional runtime extensions live under `src/lib/extensions/` (installed to
+`<prefix>/lib/restic-fleet/extensions/`), optional CLI subcommands live under `src/lib/commands/` (installed to
+`<prefix>/lib/restic-fleet/commands/`), and optional shell completions live under `src/share/` (installed to
+`<datadir>/`, default `<prefix>/share/`):
 
-- `_cli::resolve_exec_dirs` resolves `LIB_DIR` non-fatally across `RESTIC_FLEET_LIB_DIR` (if non-empty and a directory),
-  `${SCRIPT_DIR}/../lib` (in-tree), and `${SCRIPT_DIR}/../lib/restic-fleet` (installed), deriving
-  `EXT_DIR="${LIB_DIR}/extensions"` and `CMD_DIR="${LIB_DIR}/commands"` (leaving all three `""` when absent).
+- `_cli::resolve_exec_dirs` resolves `SHARE_DIR` independently of `LIB_DIR` across `RESTIC_FLEET_SHARE_DIR` (if
+  non-empty and a directory) and `${SCRIPT_DIR}/../share` (leaving `SHARE_DIR` `""` when absent). It resolves
+  `LIB_DIR` non-fatally across `RESTIC_FLEET_LIB_DIR` (if non-empty and a directory),
+  `${SCRIPT_DIR}/../lib/restic-fleet` (installed), and `${SCRIPT_DIR}/../lib` (in-tree, when `extensions/` or
+  `commands/` exists), deriving `EXT_DIR="${LIB_DIR}/extensions"` and `CMD_DIR="${LIB_DIR}/commands"` (leaving all
+  three `""` when absent).
 - `_common::load_optional_libs` receives `EXT_DIR`, loads `REPO_EXTENSIONS` when explicitly set (otherwise auto-selects
   enabled extensions in canonical `nm-online`, `mqtt`, `hooks`, `notify` order), skips any CLI-only
   `--disable-extension <name|all>` filters before disk checks, validates each name against `^[a-z0-9][a-z0-9_-]*$`
@@ -30,7 +34,9 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, `readlink -f`, and POSIX core
   `on::alert`. `--dry-run` skips every slot except `phase::prereq`; `gate::*` redirects callback `stdout` to `stderr`
   (or `/dev/null` under `RESTIC_FLEET_QUIET=1`); `on::alert` isolates failures and returns `0`.
 - Read-only `restic-fleet::<ext>::inspect` callbacks are invoked solely by `restic-fleet doctor` to inspect config
-  files without sourcing or executing them; backup agents never invoke `inspect`.
+  files without sourcing or executing them; backup agents never invoke `inspect`. `_doctor::completion_path` also checks
+  readable `bash`, `zsh`, and `fish` completion files under `SHARE_DIR` (independent of `LIB_DIR`), printing `OK:` or
+  `Info:` without warnings when omitted.
 - Optional `restic-fleet::<ext>::help` callbacks are invoked inside an isolated subshell solely by
   `restic-fleet help <ext>`. Top-level `restic-fleet help` lists installed extensions by reading optional `# Summary:`
   header comments without sourcing any extension file.
@@ -64,18 +70,22 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, `readlink -f`, and POSIX core
                                         (commands/)
 ```
 
-| Module                                       | Role & Lazy-Load Trigger                                                                                                                      |
-| :------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/bin/restic-fleet`                       | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                 |
-| `src/lib/extensions/nm-online.sh`            | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm-online::{help,inspect}`)                                               |
-| `src/lib/extensions/mqtt.sh`                 | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::{help,inspect}`) |
-| `src/lib/extensions/hooks.sh`                | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::{help,inspect}`)                             |
-| `src/lib/extensions/notify.sh`               | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::{help,inspect}`; ignores `mqtt`)                                          |
-| `src/lib/extensions/scheduler.sh`            | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection, `scheduler::help`)                                  |
-| `src/lib/commands/units/manage.sh`           | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                               |
-| `src/lib/commands/units/systemd.sh`          | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                                    |
-| `src/lib/commands/units/launchd.sh`          | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                            |
-| `src/lib/commands/units/render-template.awk` | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                                  |
+| Module                                                  | Role & Lazy-Load Trigger                                                                                                                      |
+| :------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/bin/restic-fleet`                                  | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                 |
+| `src/lib/extensions/nm-online.sh`                       | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm-online::{help,inspect}`)                                               |
+| `src/lib/extensions/mqtt.sh`                            | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::{help,inspect}`) |
+| `src/lib/extensions/hooks.sh`                           | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::{help,inspect}`)                             |
+| `src/lib/extensions/notify.sh`                          | `notify-send`, `synology`, and `exec` alerts (`on::alert`, `notify::{help,inspect}`; ignores `mqtt`)                                          |
+| `src/lib/extensions/scheduler.sh`                       | Optional `stats` helper when `RESTIC_FLEET_CONF_NAME` is set (`next_start` introspection, `scheduler::help`)                                  |
+| `src/lib/commands/units/manage.sh`                      | Merged manifest DSL + unit manager (`restic-fleet::units::main`), sourced in-process by `units`                                               |
+| `src/lib/commands/units/systemd.sh`                     | `systemd-system`, `systemd-user`, and `systemd-219` validation, rendering, and `systemctl`                                                    |
+| `src/lib/commands/units/launchd.sh`                     | `launchd-daemon` and `launchd-agent` plist generation, validation, and `launchctl`                                                            |
+| `src/lib/commands/units/render-template.awk`            | `POSIX` `awk` `__TOKEN__` template engine (`prefix` and `omit_empty_lines`; zero `envsubst`)                                                  |
+| `src/share/bash-completion/completions/restic-fleet`    | Optional `Bash 4.1+` completion script (`COMPLETIONS` includes `bash`; never executes configs)                                                |
+| `src/share/zsh/site-functions/_restic-fleet`            | Optional `Zsh` completion script (`COMPLETIONS` includes `zsh`; never executes configs)                                                       |
+| `src/share/fish/vendor_completions.d/restic-fleet.fish` | Optional `Fish` completion script (`COMPLETIONS` includes `fish`; never executes configs)                                                     |
+| `packaging/rpm/restic-fleet.spec`                       | `noarch` `RPM` spec installing core, libs, and completions via `PREFIX=%{_prefix} DATADIR=%{_datadir}`                                        |
 
 Repository verification and local AST analysis/refactoring helpers live outside installed runtime paths; see
 [Repository Tooling & AST Workflow](development.md#repository-tooling--ast-workflow) in

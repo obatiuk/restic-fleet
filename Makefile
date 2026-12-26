@@ -23,12 +23,19 @@ BINDIR := $(PREFIX)/bin
 LIBDIR := $(PREFIX)/lib/restic-fleet
 EXTDIR := $(LIBDIR)/extensions
 CMDDIR := $(LIBDIR)/commands
+DATADIR ?= $(PREFIX)/share
+BASHCOMPDIR := $(DATADIR)/bash-completion/completions
+ZSHCOMPDIR := $(DATADIR)/zsh/site-functions
+FISHCOMPDIR := $(DATADIR)/fish/vendor_completions.d
 
 ALL_EXTENSIONS := hooks mqtt nm-online notify scheduler
 EXTENSIONS ?= $(ALL_EXTENSIONS)
 
 ALL_COMMANDS := units
 COMMANDS ?= $(ALL_COMMANDS)
+
+ALL_COMPLETIONS := bash zsh fish
+COMPLETIONS ?= $(ALL_COMPLETIONS)
 
 TOOLS_DIR ?= $(CURDIR)/.tools
 TEST_FILTER ?=
@@ -47,6 +54,7 @@ EXAMPLE_CONFIGS := $(sort $(wildcard \
 TEST_BATS := $(sort $(wildcard tests/test_*.bats))
 
 SHELL_FILES := $(sort src/bin/restic-fleet $(EXTENSION_FILES) \
+	src/share/bash-completion/completions/restic-fleet \
 	$(wildcard build/*.sh src/lib/commands/units/*.sh) $(TEST_HELPERS) $(EXAMPLE_CONFIGS))
 
 # Lazily evaluated test runner knobs so non-test targets pay zero subshell cost
@@ -126,6 +134,28 @@ $(addprefix install-cmd-,$(ALL_COMMANDS)): install-cmd-%: src/lib/commands/%
 			|| { install -d "$${_dst%/*}" && install -m "$${_mode}" "$${_f}" "$${_dst}"; }
 	done < <(find "$<" -type f | sort)
 
+.PHONY: install-completions
+install-completions: $(addprefix install-comp-,$(COMPLETIONS)) ## Install selected optional shell completions
+
+.PHONY: $(addprefix install-comp-,$(ALL_COMPLETIONS))
+install-comp-bash: src/share/bash-completion/completions/restic-fleet
+	@_dst="$(DESTDIR)$(BASHCOMPDIR)/restic-fleet"
+	cmp -s "$<" "$${_dst}" 2>/dev/null \
+		|| { install -d "$(DESTDIR)$(BASHCOMPDIR)" && install -m 0644 "$<" "$${_dst}"; }
+	$(call restorecon-dir,$(DESTDIR)$(BASHCOMPDIR))
+
+install-comp-zsh: src/share/zsh/site-functions/_restic-fleet
+	@_dst="$(DESTDIR)$(ZSHCOMPDIR)/_restic-fleet"
+	cmp -s "$<" "$${_dst}" 2>/dev/null \
+		|| { install -d "$(DESTDIR)$(ZSHCOMPDIR)" && install -m 0644 "$<" "$${_dst}"; }
+	$(call restorecon-dir,$(DESTDIR)$(ZSHCOMPDIR))
+
+install-comp-fish: src/share/fish/vendor_completions.d/restic-fleet.fish
+	@_dst="$(DESTDIR)$(FISHCOMPDIR)/restic-fleet.fish"
+	cmp -s "$<" "$${_dst}" 2>/dev/null \
+		|| { install -d "$(DESTDIR)$(FISHCOMPDIR)" && install -m 0644 "$<" "$${_dst}"; }
+	$(call restorecon-dir,$(DESTDIR)$(FISHCOMPDIR))
+
 ########################################################################################################################
 #
 # Verification
@@ -164,9 +194,9 @@ test: $(TEST_BATS) ## Run isolated unit test suite
 #
 ##@ Bootstrap & General
 
-install: install-core install-extensions install-commands ## Install core, extensions, and optional commands
+install: install-core install-extensions install-commands install-completions ## Install binary, libs, and completions
 
-uninstall: ## Remove installed restic-fleet binary, extensions, and commands
+uninstall: ## Remove installed restic-fleet binary, extensions, commands, and completions
 	@rm -f -- "$(DESTDIR)$(BINDIR)/restic-fleet"
 	for _f in $(EXTENSION_FILES); do
 		rm -f -- "$(DESTDIR)$(EXTDIR)/$${_f#src/lib/extensions/}"
@@ -174,10 +204,17 @@ uninstall: ## Remove installed restic-fleet binary, extensions, and commands
 	while IFS= read -r _f; do
 		rm -f -- "$(DESTDIR)$(CMDDIR)/$${_f#src/lib/commands/}"
 	done < <(find src/lib/commands -type f | sort)
+	rm -f -- "$(DESTDIR)$(BASHCOMPDIR)/restic-fleet" \
+		"$(DESTDIR)$(ZSHCOMPDIR)/_restic-fleet" \
+		"$(DESTDIR)$(FISHCOMPDIR)/restic-fleet.fish"
 	if [ -d "$(DESTDIR)$(CMDDIR)" ]; then
 		find "$(DESTDIR)$(CMDDIR)" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
 	fi
 	rmdir -- "$(DESTDIR)$(EXTDIR)" "$(DESTDIR)$(LIBDIR)" 2>/dev/null || true
+	rmdir -- "$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(DATADIR)/bash-completion" \
+		"$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(DATADIR)/zsh" \
+		"$(DESTDIR)$(FISHCOMPDIR)" "$(DESTDIR)$(DATADIR)/fish" \
+		"$(DESTDIR)$(DATADIR)" 2>/dev/null || true
 
 check: lint fmt-check check-pii test ## Run all non-mutating lint, formatting, PII, and test checks
 
@@ -199,8 +236,13 @@ print-vars: ## Print effective Makefile configuration variables
 	printf 'LIBDIR=%s\n' "$(LIBDIR)"
 	printf 'EXTDIR=%s\n' "$(EXTDIR)"
 	printf 'CMDDIR=%s\n' "$(CMDDIR)"
+	printf 'DATADIR=%s\n' "$(DATADIR)"
+	printf 'BASHCOMPDIR=%s\n' "$(BASHCOMPDIR)"
+	printf 'ZSHCOMPDIR=%s\n' "$(ZSHCOMPDIR)"
+	printf 'FISHCOMPDIR=%s\n' "$(FISHCOMPDIR)"
 	printf 'EXTENSIONS=%s\n' "$(EXTENSIONS)"
 	printf 'COMMANDS=%s\n' "$(COMMANDS)"
+	printf 'COMPLETIONS=%s\n' "$(COMPLETIONS)"
 	printf 'TOOLS_DIR=%s\n' "$(TOOLS_DIR)"
 	printf 'TEST_FILTER=%s\n' "$(TEST_FILTER)"
 	printf 'BATS_JOBS=%s\n' "$(BATS_JOBS)"

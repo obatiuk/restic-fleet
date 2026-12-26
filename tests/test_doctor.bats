@@ -540,7 +540,7 @@ EOF
         RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         "${_prefix}/bin/restic-fleet" doctor
     assert_success
-    assert_output --partial "OK: restic-fleet dev (${_prefix}/bin/restic-fleet)"
+    assert_output --partial "OK: restic-fleet v0.0.1 (${_prefix}/bin/restic-fleet)"
 }
 
 @test "doctor: Verify doctor runs read-only inspect callbacks without executing env files" {
@@ -614,4 +614,102 @@ EOF
     assert_failure 1
     assert_stderr --partial "enables missing extension 'notify'"
     refute_stderr --partial "enables missing extension 'mqtt'"
+}
+
+@test "doctor: Verify installed and missing shell completions report OK or Info without warnings or errors" {
+    local _prefix="${CASE_DIR}/prefix-comp"
+    local _solo="${CASE_DIR}/solo-comp"
+    local _custom_share="${CASE_DIR}/custom-share"
+    _stage_full_prefix "${_prefix}"
+
+    # 1. Full prefix without share/: all three report Info with zero errors or completion warnings
+    run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u RESTIC_FLEET_SHARE_DIR -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "Info: completion not installed: bash"
+    assert_output --partial "Info: completion not installed: zsh"
+    assert_output --partial "Info: completion not installed: fish"
+    assert_output --partial "Doctor summary: 0 error(s), 6 warning(s)."
+    refute_stderr --partial "completion"
+    refute_stderr --partial "ERROR:"
+
+    # 2. Core-only prefix (no lib/) with bash and fish completions installed under ../share
+    mkdir -p \
+        "${_solo}/bin" \
+        "${_solo}/share/bash-completion/completions" \
+        "${_solo}/share/fish/vendor_completions.d"
+    cp "${FLEET_BIN}" "${_solo}/bin/restic-fleet"
+    chmod 0755 "${_solo}/bin/restic-fleet"
+    printf '# bash completion stub\n' >"${_solo}/share/bash-completion/completions/restic-fleet"
+    printf '# fish completion stub\n' >"${_solo}/share/fish/vendor_completions.d/restic-fleet.fish"
+    chmod 0644 \
+        "${_solo}/share/bash-completion/completions/restic-fleet" \
+        "${_solo}/share/fish/vendor_completions.d/restic-fleet.fish"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_SHARE_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_solo}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: completion installed: bash (${_solo}/share/bash-completion/completions/restic-fleet)"
+    assert_output --partial "Info: completion not installed: zsh"
+    assert_output --partial \
+        "OK: completion installed: fish (${_solo}/share/fish/vendor_completions.d/restic-fleet.fish)"
+    assert_output --partial "Info: extension not installed: hooks"
+    assert_output --partial "Info: command not installed: units"
+    assert_output --partial "Doctor summary: 0 error(s), 6 warning(s)."
+    refute_stderr --partial "ERROR:"
+
+    # 3. RESTIC_FLEET_SHARE_DIR overrides ../share when set to an existing directory
+    mkdir -p \
+        "${_custom_share}/bash-completion/completions" \
+        "${_custom_share}/zsh/site-functions" \
+        "${_custom_share}/fish/vendor_completions.d"
+    printf '# bash\n' >"${_custom_share}/bash-completion/completions/restic-fleet"
+    printf '# zsh\n' >"${_custom_share}/zsh/site-functions/_restic-fleet"
+    printf '# fish\n' >"${_custom_share}/fish/vendor_completions.d/restic-fleet.fish"
+    chmod 0644 \
+        "${_custom_share}/bash-completion/completions/restic-fleet" \
+        "${_custom_share}/zsh/site-functions/_restic-fleet" \
+        "${_custom_share}/fish/vendor_completions.d/restic-fleet.fish"
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        RESTIC_FLEET_SHARE_DIR="${_custom_share}" \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_solo}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial \
+        "OK: completion installed: bash (${_custom_share}/bash-completion/completions/restic-fleet)"
+    assert_output --partial \
+        "OK: completion installed: zsh (${_custom_share}/zsh/site-functions/_restic-fleet)"
+    assert_output --partial \
+        "OK: completion installed: fish (${_custom_share}/fish/vendor_completions.d/restic-fleet.fish)"
+    assert_output --partial "Doctor summary: 0 error(s), 6 warning(s)."
+
+    # 4. Nonexistent RESTIC_FLEET_SHARE_DIR falls back to ../share when present
+    run --separate-stderr env \
+        -u RESTIC_FLEET_LIB_DIR -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        RESTIC_FLEET_SHARE_DIR="${CASE_DIR}/does-not-exist" \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
+        "${_solo}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: completion installed: bash (${_solo}/share/bash-completion/completions/restic-fleet)"
+    assert_output --partial "Info: completion not installed: zsh"
+    assert_output --partial \
+        "OK: completion installed: fish (${_solo}/share/fish/vendor_completions.d/restic-fleet.fish)"
 }
