@@ -30,10 +30,18 @@ EOF
     mock_write_stub --bin "${_bin_dir}" --name restic --log "${_log_file}" --tag RESTIC \
         --exit-var MOCK_RESTIC_EXIT --extra-stdin <<'EOF'
 if [[ -n "${MOCK_UNLOCK_STARTED_FIFO:-}" ]]; then
-    printf 'UNLOCK_STARTED\n' >"${MOCK_UNLOCK_STARTED_FIFO}"
+    exec 8<>"${MOCK_UNLOCK_STARTED_FIFO}"
+    printf 'UNLOCK_STARTED\n' >&8
 fi
 if [[ -n "${MOCK_UNLOCK_RELEASE_FIFO:-}" ]]; then
-    read -r _ <"${MOCK_UNLOCK_RELEASE_FIFO}" || true
+    exec 7<>"${MOCK_UNLOCK_RELEASE_FIFO}"
+    if ! read -r -t 10 _ <&7; then
+        printf 'TIMEOUT waiting on %s\n' "${MOCK_UNLOCK_RELEASE_FIFO}" >&2
+    fi
+    exec 7>&-
+fi
+if [[ -n "${MOCK_UNLOCK_STARTED_FIFO:-}" ]]; then
+    exec 8>&-
 fi
 if [[ -n "${MOCK_CHECK_LOCK_FILE:-}" ]]; then
     if flock -n "${MOCK_CHECK_LOCK_FILE}" true 2>/dev/null; then
@@ -446,6 +454,9 @@ EOF
     local _holder_release="${BATS_TEST_TMPDIR}/holder.release"
     local _waiter_done="${BATS_TEST_TMPDIR}/waiter.done"
     mkfifo "${_holder_ready}" "${_holder_release}" "${_waiter_done}"
+    exec 6<>"${_holder_ready}"
+    exec 7<>"${_holder_release}"
+    exec 8<>"${_waiter_done}"
 
     bash -euo pipefail -c '
         source "$1"
@@ -456,8 +467,16 @@ EOF
             printf "BAD_FD=%s\n" "${_fd}" >&2
             exit 1
         fi
-        printf "LOCKED:%s\n" "${_fd}" >"$3"
-        read -r _ <"$4"
+        exec 6<>"$3"
+        printf "LOCKED:%s\n" "${_fd}" >&6
+        exec 6>&-
+        exec 7<>"$4"
+        if ! read -r -t 10 _ <&7; then
+            printf "TIMEOUT waiting on %s\n" "$4" >&2
+            exec 7>&-
+            exit 1
+        fi
+        exec 7>&-
         _lock::release
         _lock::release
         if [[ -n "${RESTIC_LOCK_FD}" ]]; then
@@ -470,20 +489,26 @@ EOF
         fi
         printf "STDERR_ALIVE_AFTER_RELEASE\n" >&2
     ' _ "${LOCK_LIB}" "${_lock_file}" "${_holder_ready}" "${_holder_release}" \
-        >"${BATS_TEST_TMPDIR}/holder.out" 2>"${BATS_TEST_TMPDIR}/holder.err" 3>&- &
+        >"${BATS_TEST_TMPDIR}/holder.out" 2>"${BATS_TEST_TMPDIR}/holder.err" 3>&- 6>&- 7>&- 8>&- &
     local _holder_pid=$!
 
     local _holder_msg=""
-    read -r _holder_msg <"${_holder_ready}"
+    if ! read -r -t 10 _holder_msg <&6; then
+        printf 'TIMEOUT waiting on %s\n' "${_holder_ready}" >&2
+        kill "${_holder_pid}" 2>/dev/null || true
+        wait "${_holder_pid}" || true
+        exec 6>&- 7>&- 8>&-
+        return 1
+    fi
     assert_regex "${_holder_msg}" '^LOCKED:[0-9]+$'
 
     run --separate-stderr env REPO_LOCK_NONBLOCK="true" REPO_LOCK_FILE="${_lock_file}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}" 6>&- 7>&- 8>&-
     assert_failure
     assert_stderr --partial "ERROR:"
 
     run --separate-stderr env REPO_LOCK_NONBLOCK="1" REPO_LOCK_FILE="${_lock_file}" \
-        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}"
+        "${BASH}" -euo pipefail -c 'source "$1"; _lock::acquire' _ "${LOCK_LIB}" 6>&- 7>&- 8>&-
     assert_failure
     assert_stderr --partial "ERROR:"
 
@@ -494,19 +519,29 @@ EOF
         _lock::acquire
         printf "ACQUIRED\n" >"$3"
         _lock::release
-        printf "DONE\n" >"$4"
-    ' _ "${LOCK_LIB}" "${_lock_file}" "${_waiter_flag}" "${_waiter_done}" 3>&- &
+        exec 8<>"$4"
+        printf "DONE\n" >&8
+        exec 8>&-
+    ' _ "${LOCK_LIB}" "${_lock_file}" "${_waiter_flag}" "${_waiter_done}" 3>&- 6>&- 7>&- 8>&- &
     local _waiter_pid=$!
 
     assert [ ! -f "${_waiter_flag}" ]
 
-    printf 'GO\n' >"${_holder_release}"
+    printf 'GO\n' >&7
     local _waiter_msg=""
-    read -r _waiter_msg <"${_waiter_done}"
+    if ! read -r -t 10 _waiter_msg <&8; then
+        printf 'TIMEOUT waiting on %s\n' "${_waiter_done}" >&2
+        kill "${_holder_pid}" "${_waiter_pid}" 2>/dev/null || true
+        wait "${_holder_pid}" || true
+        wait "${_waiter_pid}" || true
+        exec 6>&- 7>&- 8>&-
+        return 1
+    fi
 
     local _holder_rc=0 _waiter_rc=0
     wait "${_holder_pid}" || _holder_rc=$?
     wait "${_waiter_pid}" || _waiter_rc=$?
+    exec 6>&- 7>&- 8>&-
     assert_equal "${_holder_rc}" "0"
     run cat "${BATS_TEST_TMPDIR}/holder.err"
     assert_output --partial "STDERR_ALIVE_AFTER_RELEASE"
@@ -785,9 +820,13 @@ EOF
         : >"${_cb_log}"
         printf 'temp\n' >"${_tmp_file}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
+        exec 6<>"${_ready_fifo}"
 
         (
-            read -r _target_pid <"${_ready_fifo}"
+            if ! read -r -t 10 _target_pid <&6; then
+                printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                exit 1
+            fi
             kill "-${_sig}" "${_target_pid}"
         ) 3>&- &
         local _signaller_pid=$!
@@ -807,13 +846,17 @@ EOF
                 RESTIC_EXIT_CALLBACK="_on_sig_exit"
                 _lock::install_exit_trap
                 restic-fleet::config::register-temp-file "$3"
-                cat <"$6" >/dev/null 3>&- &
+                exec 9<>"$6"
+                cat <&9 9>&- >/dev/null 3>&- &
                 _wait_pid=$!
+                exec 9>&-
                 printf "%s\n" "${BASHPID}" >"$5"
                 wait "${_wait_pid}" || true
-            ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}"
+            ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&-
 
+        kill "${_signaller_pid}" 2>/dev/null || true
         wait "${_signaller_pid}" || true
+        exec 6>&-
 
         local _unlock_count _cb_count
         _unlock_count="$(grep -c '^RESTIC:\[unlock\]$' "${_log}" || true)"
@@ -864,27 +907,45 @@ EOF
     local _cont_ready="${BATS_TEST_TMPDIR}/cont.ready"
     local _cont_release="${BATS_TEST_TMPDIR}/cont.release"
     mkfifo "${_cont_ready}" "${_cont_release}"
+    exec 6<>"${_cont_ready}"
+    exec 7<>"${_cont_release}"
 
     bash -euo pipefail -c '
         source "$1"
         REPO_LOCK_FILE="$2"
         _lock::acquire
-        printf "HELD\n" >"$3"
-        read -r _ <"$4"
+        exec 6<>"$3"
+        printf "HELD\n" >&6
+        exec 6>&-
+        exec 7<>"$4"
+        if ! read -r -t 10 _ <&7; then
+            printf "TIMEOUT waiting on %s\n" "$4" >&2
+            exec 7>&-
+            exit 1
+        fi
+        exec 7>&-
         _lock::release
-    ' _ "${LOCK_LIB}" "${_cont_lock}" "${_cont_ready}" "${_cont_release}" 3>&- &
+    ' _ "${LOCK_LIB}" "${_cont_lock}" "${_cont_ready}" "${_cont_release}" 3>&- 6>&- 7>&- &
     local _cont_holder=$!
-    read -r _ <"${_cont_ready}"
+    if ! read -r -t 10 _ <&6; then
+        printf 'TIMEOUT waiting on %s\n' "${_cont_ready}" >&2
+        printf 'DONE\n' >&7
+        kill "${_cont_holder}" 2>/dev/null || true
+        wait "${_cont_holder}" || true
+        exec 6>&- 7>&-
+        return 1
+    fi
 
     : >"${_log}"
     run --separate-stderr env PATH="${_mock_bin}:${PATH}" \
         REPO_LOCK_FILE="${_cont_lock}" REPO_LOCK_NONBLOCK="true" \
         "${BASH}" -euo pipefail -c \
         'source "$1"; _work() { printf "SHOULD_NOT_RUN\n"; }; _lock::run_with_lock _work' \
-        _ "${LOCK_LIB}"
+        _ "${LOCK_LIB}" 6>&- 7>&-
 
-    printf 'DONE\n' >"${_cont_release}"
+    printf 'DONE\n' >&7
     wait "${_cont_holder}" || true
+    exec 6>&- 7>&-
 
     assert_failure
     assert_output ""
@@ -899,20 +960,38 @@ EOF
     local _parent_state="${BATS_TEST_TMPDIR}/defer-parent.state"
     local _alive_check="${BATS_TEST_TMPDIR}/defer-alive.out"
     mkfifo "${_pids_fifo}" "${_block_fifo}" "${_unlock_started}" "${_unlock_release}"
+    exec 6<>"${_pids_fifo}"
+    exec 7<>"${_unlock_started}"
+    exec 8<>"${_unlock_release}"
+    exec 9<>"${_block_fifo}"
 
     (
-        read -r _pids_line <"${_pids_fifo}"
+        if ! read -r -t 10 _pids_line <&6; then
+            printf 'TIMEOUT waiting on %s\n' "${_pids_fifo}" >&2
+            exit 1
+        fi
         _parent_pid="${_pids_line%%:*}"
-        _sub_pid="${_pids_line#*:}"
+        _rest="${_pids_line#*:}"
+        _sub_pid="${_rest%%:*}"
+        _cat_pid="${_rest#*:}"
         kill -TERM "${_parent_pid}" "${_sub_pid}"
-        read -r _ <"${_unlock_started}"
+        if ! read -r -t 10 _ <&7; then
+            printf 'TIMEOUT waiting on %s\n' "${_unlock_started}" >&2
+            if [[ -n "${_cat_pid}" ]]; then
+                kill "${_cat_pid}" 2>/dev/null || true
+            fi
+            exit 1
+        fi
         if kill -0 "${_parent_pid}" 2>/dev/null; then
             printf 'PARENT_ALIVE_DURING_UNLOCK=yes\n' >"${_alive_check}"
         else
             printf 'PARENT_ALIVE_DURING_UNLOCK=no\n' >"${_alive_check}"
         fi
-        printf 'FINISH_UNLOCK\n' >"${_unlock_release}"
-        printf 'UNBLOCK\n' >"${_block_fifo}" 2>/dev/null || true
+        printf 'FINISH_UNLOCK\n' >&8
+        printf 'UNBLOCK\n' >&9
+        if [[ -n "${_cat_pid}" ]]; then
+            kill "${_cat_pid}" 2>/dev/null || true
+        fi
     ) 3>&- &
     local _defer_sig_pid=$!
 
@@ -928,9 +1007,11 @@ EOF
             _block_in="$3"
             trap "printf CUSTOM_INT" INT
             _sub_work() {
-                cat <"${_block_in}" >/dev/null 3>&- &
+                exec 9<>"${_block_in}"
+                head -n 1 <&9 9>&- >/dev/null 3>&- &
                 _w=$!
-                printf "%s:%s\n" "${_parent_pid}" "${BASHPID}" >"${_pids_out}"
+                exec 9>&-
+                printf "%s:%s:%s\n" "${_parent_pid}" "${BASHPID}" "${_w}" >"${_pids_out}"
                 wait "${_w}" || true
             }
             _sub_rc=0
@@ -942,9 +1023,12 @@ EOF
             _restored_term="$(trap -p TERM)"
             printf "SUB_RC=%s|INT=%s|TERM=%s\n" "${_sub_rc}" "${_restored_int}" "${_restored_term}" >"$4"
             exit "${_sub_rc}"
-        ' _ "${LOCK_LIB}" "${_pids_fifo}" "${_block_fifo}" "${_parent_state}"
+        ' _ "${LOCK_LIB}" "${_pids_fifo}" "${_block_fifo}" "${_parent_state}" 6>&- 7>&- 8>&- 9>&-
 
+    kill "${_defer_sig_pid}" 2>/dev/null || true
     wait "${_defer_sig_pid}" || true
+    printf 'UNBLOCK\n' >&9
+    exec 6>&- 7>&- 8>&- 9>&-
 
     assert_failure 143
     assert_equal "$(cat "${_alive_check}")" "PARENT_ALIVE_DURING_UNLOCK=yes"
@@ -1018,9 +1102,13 @@ EOF
         : >"${_log}"
         : >"${_cb_log}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
+        exec 6<>"${_ready_fifo}"
 
         (
-            read -r _target_pid <"${_ready_fifo}"
+            if ! read -r -t 10 _target_pid <&6; then
+                printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                exit 1
+            fi
             kill "-${_sig}" "${_target_pid}"
         ) 3>&- &
         local _signaller_pid=$!
@@ -1043,13 +1131,17 @@ EOF
                 }
                 RESTIC_EXIT_CALLBACK="_on_sig_meta"
                 _lock::install_exit_trap
-                cat <"$4" >/dev/null 3>&- &
+                exec 9<>"$4"
+                cat <&9 9>&- >/dev/null 3>&- &
                 _wait_pid=$!
+                exec 9>&-
                 printf "%s\n" "${BASHPID}" >"$3"
                 wait "${_wait_pid}" || true
-            ' _ "${LOCK_LIB}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}"
+            ' _ "${LOCK_LIB}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&-
 
+        kill "${_signaller_pid}" 2>/dev/null || true
         wait "${_signaller_pid}" || true
+        exec 6>&-
 
         assert_failure "${_expected_rc}"
         assert_equal "$(cat "${_cb_log}")" \

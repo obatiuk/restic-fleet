@@ -1263,6 +1263,7 @@ EOF
         local _block_fifo="${CASE_DIR}/block-${_sig}.fifo"
         rm -f "${_ready_fifo}" "${_block_fifo}" "${_stats_pid_file}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
+        exec 6<>"${_ready_fifo}"
 
         write_exec "${_sig_bin}/restic" <<EOF
 #!${BASH}
@@ -1270,12 +1271,17 @@ set -uo pipefail
 printf 'RESTIC_SIG(%s):%s\n' "${_sig}" "\$*" >>"${MOCK_LOG}"
 _main_pid="\$(cat "${_stats_pid_file}" 2>/dev/null || true)"
 exec 9<>"${_block_fifo}"
-printf '%s:%s:%s\n' "\${_main_pid}" "\${PPID}" "\${BASHPID}" >"${_ready_fifo}"
-exec cat <&9 >/dev/null
+exec 8<>"${_ready_fifo}"
+printf '%s:%s:%s\n' "\${_main_pid}" "\${PPID}" "\${BASHPID}" >&8
+exec 8>&-
+exec cat <&9 9>&- >/dev/null
 EOF
 
         (
-            read -r _pids_line <"${_ready_fifo}"
+            if ! read -r -t 10 _pids_line <&6; then
+                printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                exit 1
+            fi
             _stats_pid="${_pids_line%%:*}"
             _rest="${_pids_line#*:}"
             _ppid="${_rest%%:*}"
@@ -1298,9 +1304,11 @@ EOF
             REPO_MQTT_ENABLED="true" \
             REPO_NOTIFY_BACKENDS="exec" \
             REPO_NOTIFY_CMD="${_notify_hook}" \
-            "${FLEET_BIN}" stats --env-file "${CASE_CFG}/.env.restic.primary-infra"
+            "${FLEET_BIN}" stats --env-file "${CASE_CFG}/.env.restic.primary-infra" 6>&-
 
+        kill "${_signaller_pid}" 2>/dev/null || true
         wait "${_signaller_pid}" || true
+        exec 6>&-
 
         assert_failure "${_expected_rc}"
         refute_output
