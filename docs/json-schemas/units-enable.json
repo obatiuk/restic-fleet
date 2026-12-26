@@ -1,0 +1,8 @@
+{
+  "command": "enable",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/home/alice/.config/systemd/user",
+  "skipped": false,
+  "jobs": 1
+}

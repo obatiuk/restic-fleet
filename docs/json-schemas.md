@@ -4,6 +4,8 @@ Read when: consuming or editing `Home Assistant` `MQTT` discovery/telemetry payl
 `synonotify` payloads, `--output json` stdout contracts, or the `restic backup --json` stream filter.
 
 All schemas match current runtime behavior verbatim. Payloads are compact single-line JSON unless noted otherwise.
+Synthetic, pretty-printed example outputs live under [`docs/json-schemas/`](json-schemas/) for readability (runtime
+discovery `config` payloads match the 2-space `jq -n` formatting verbatim; all other runtime payloads are compact).
 
 ## Inventory
 
@@ -33,17 +35,17 @@ All `MQTT` `homeassistant/device/...` topics below are abbreviated to `restic-{r
 JSON object as `$1` to every registered `on::event` callback. Returns `0` with no emission when `_RF_DRY_RUN=1`, no
 `on::event` handler is registered, or `jq` is missing.
 
-| Key         | Type | Value / Source                                                   |
-| :---------- | :--- | :--------------------------------------------------------------- |
-| `type`      | str  | `"state"|"backup_stats"|"repo_stats"|"check_summary"|"next_run"` |
-| `command`   | str  | `"backup"|"check"|"prune"|"stats"` (`copy` emits none)           |
-| `host`      | str  | `restic-fleet::common::host-name`                                |
-| `env`       | str  | `RESTIC_FLEET_ENV_NAME` (or `""`)                                |
-| `conf`      | str  | `RESTIC_FLEET_CONF_NAME` (or `""` on repo-only commands)         |
-| `job_label` | str  | `_RF_JOB_LABEL` (or `""`)                                        |
-| `exit_code` | int  | Default `0`, or exit code (`3`, `11`, `143`, gate exit, etc.)    |
-| `timestamp` | str  | UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (`date -u`)                  |
-| `data`      | obj  | Event-specific object below                                      |
+| Key         | Type | Value / Source                                                        |
+| :---------- | :--- | :-------------------------------------------------------------------- |
+| `type`      | str  | `"state"\|"backup_stats"\|"repo_stats"\|"check_summary"\|"next_run"`  |
+| `command`   | str  | `"backup"\|"check"\|"prune"\|"stats"` (`copy` emits none)             |
+| `host`      | str  | `restic-fleet::common::host-name`                                     |
+| `env`       | str  | `RESTIC_FLEET_ENV_NAME` (or `""`)                                     |
+| `conf`      | str  | `RESTIC_FLEET_CONF_NAME` (or `""` on repo-only commands)              |
+| `job_label` | str  | `_RF_JOB_LABEL` (or `""`)                                             |
+| `exit_code` | int  | Default `0`, or exit code (`3`, `11`, `143`, gate exit, etc.)         |
+| `timestamp` | str  | UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (`date -u`)                       |
+| `data`      | obj  | Event-specific object below                                           |
 
 `data` schemas by `type`:
 - `state`: `{"state":"<enum>","phase":"job|preflight|exit","scope":"backup|repo_check|repo_stats|repo_prune"}`
@@ -52,9 +54,12 @@ JSON object as `$1` to every registered `on::event` callback. Returns `0` with n
 - `check_summary`: enriched `restic check` `summary` object with `last_checked` (Section 4.5)
 - `next_run`: `{"next_run":"YYYY-MM-DDTHH:MM:SSZ"}` or `{"next_run":null}`
 
+Example: [on-event.json](json-schemas/on-event.json) (`state` event).
+
 ## 2. Home Assistant Repo Discovery `config`
 
-Retained on `homeassistant/device/restic-repo-<id>/config` (`src/lib/extensions/mqtt.sh`, `jq -n` pretty JSON).
+Retained on `homeassistant/device/restic-repo-<id>/config` (`src/lib/extensions/mqtt.sh`, `jq -n` pretty JSON;
+full example: [ha-repo-discovery.json](json-schemas/ha-repo-discovery.json)).
 `<id>` is `RESTIC_FLEET_ENV_NAME` with `_` -> `-`; `<prefix>` is `restic_repo_<RESTIC_FLEET_ENV_NAME>` with `-` -> `_`.
 Top-level keys (no `via_device`):
 
@@ -91,7 +96,8 @@ defined else none }}` (single line). `p=2` means `suggested_display_precision: 2
 
 ## 3. Home Assistant Backup Discovery `config`
 
-Retained on `homeassistant/device/restic-backup-<id>/config` (`src/lib/extensions/mqtt.sh`, `jq -n` pretty JSON).
+Retained on `homeassistant/device/restic-backup-<id>/config` (`src/lib/extensions/mqtt.sh`, `jq -n` pretty JSON;
+full example: [ha-backup-discovery.json](json-schemas/ha-backup-discovery.json)).
 `<id>` is `<host>_<conf>_<env>` with `_` -> `-`; `<prefix>` is `restic_backup_<host>_<conf>_<env>` with `-` -> `_`.
 Top-level keys:
 
@@ -136,7 +142,8 @@ Top-level keys:
 
 ### 4.2 Backup `stats`
 
-Retained on `homeassistant/device/restic-backup-<id>/stats` (`_backup::run` -> `_mqtt::on_event`):
+Retained on `homeassistant/device/restic-backup-<id>/stats` (`_backup::run` -> `_mqtt::on_event`;
+example: [backup-stats.json](json-schemas/backup-stats.json)):
 
 ```jq
 (.[0] + .[1]) | .backup_start //= $start | .backup_end //= $end
@@ -156,7 +163,7 @@ Retained on `homeassistant/device/restic-backup-<id>/stats` (`_backup::run` -> `
 ### 4.3 Repo `stats` and `restic-fleet stats --output json`
 
 Retained on `homeassistant/device/restic-repo-<id>/stats` and printed as one compact line on `stdout` with
-`--output json` / `--output=json`. Validated via:
+`--output json` / `--output=json` (example: [repo-stats.json](json-schemas/repo-stats.json)). Validated via:
 
 ```jq
 if length == 1 and (.[0] | type == "object") then .[0] else empty end
@@ -178,7 +185,8 @@ quoted `"null"`).
 ### 4.5 Repo `state` (Check Summary) and `restic-fleet check --output json`
 
 Retained on `homeassistant/device/restic-repo-<id>/state` and printed as one compact line on `stdout` with
-`--output json` / `--output=json`. `_check::run_stream` keeps the last JSON object line with
+`--output json` / `--output=json` (example: [check-summary.json](json-schemas/check-summary.json)).
+`_check::run_stream` keeps the last JSON object line with
 `.message_type == "summary"` (`S:`); non-`summary` non-empty lines (`L:`) stream live to `stderr` only when
 `--restic-verbose <1|2>` is set and `-q` is off (dropped otherwise, leaving `stdout` and `MQTT` unchanged).
 `_check::run` enriches the summary via `. + {last_checked: $ts}` (UTC `YYYY-MM-DDTHH:MM:SSZ` from `date -u`).
@@ -221,23 +229,25 @@ One compact line on `stdout` (`src/lib/commands/units/manage.sh`), encoded via `
 escapes `\`, `"`, and control bytes `0x01..0x1f`; `_units::json_array` formats string arrays). When `--destdir` is set,
 `unit_dir` is prefixed with `destdir`:
 
-- `render`: `command:"render"`, `ok:true`, `backend:str`, `unit_dir:str`, `output_dir:str`, `rendered:int`,
-  `files:str[]`.
-- `install`: `command:"install"`, `ok:true`, `backend:str`, `unit_dir:str`, `manifest:str`, `destdir:str`,
-  `changed:bool`, `installed:int`, `removed:int`, `unchanged:int`, `manifest_updated:bool`, `reloaded:bool`,
-  `installed_files:str[]`, `removed_files:str[]`.
-- `enable` / `disable` (live): `command`, `ok:true`, `backend:str`, `unit_dir:str`, `skipped:false`, `jobs:int`
-  (`destdir`, `reason` omitted).
-- `enable` / `disable` (`--destdir`): `command`, `ok:true`, `backend:str`, `unit_dir:str`, `destdir:str`,
-  `skipped:true`, `reason:"destdir"`, `jobs:int`.
-- `status` (live): `command:"status"`, `ok:bool`, `backend:str`, `unit_dir:str`, `skipped:false`, `jobs:int`,
-  `exit_code:int`, `output:str` (`destdir`, `reason` omitted).
-- `status` (`--destdir`): `command:"status"`, `ok:true`, `backend:str`, `unit_dir:str`, `destdir:str`, `skipped:true`,
-  `reason:"destdir"`, `jobs:int`, `output:""` (`exit_code` omitted).
-- `uninstall`: `command:"uninstall"`, `ok:true`, `backend:str`, `unit_dir:str`, `manifest:str`, `destdir:str`,
-  `removed:int`, `manifest_removed:bool`, `reloaded:bool`, `removed_files:str[]`.
-- `check`: `command:"check"`, `ok:bool`, `backend:str`, `unit_dir:str`, `manifest:str`, `unit_count:int`,
-  `errors:str[]`.
+- `render` ([units-render.json](json-schemas/units-render.json)): `command:"render"`, `ok:true`, `backend:str`,
+  `unit_dir:str`, `output_dir:str`, `rendered:int`, `files:str[]`.
+- `install` ([units-install.json](json-schemas/units-install.json)): `command:"install"`, `ok:true`, `backend:str`,
+  `unit_dir:str`, `manifest:str`, `destdir:str`, `changed:bool`, `installed:int`, `removed:int`, `unchanged:int`,
+  `manifest_updated:bool`, `reloaded:bool`, `installed_files:str[]`, `removed_files:str[]`.
+- `enable` / `disable` (live, [units-enable.json](json-schemas/units-enable.json)): `command`, `ok:true`,
+  `backend:str`, `unit_dir:str`, `skipped:false`, `jobs:int` (`destdir`, `reason` omitted).
+- `enable` / `disable` (`--destdir`, [units-enable-destdir.json](json-schemas/units-enable-destdir.json)): `command`,
+  `ok:true`, `backend:str`, `unit_dir:str`, `destdir:str`, `skipped:true`, `reason:"destdir"`, `jobs:int`.
+- `status` (live, [units-status.json](json-schemas/units-status.json)): `command:"status"`, `ok:bool`, `backend:str`,
+  `unit_dir:str`, `skipped:false`, `jobs:int`, `exit_code:int`, `output:str` (`destdir`, `reason` omitted).
+- `status` (`--destdir`, [units-status-destdir.json](json-schemas/units-status-destdir.json)): `command:"status"`,
+  `ok:true`, `backend:str`, `unit_dir:str`, `destdir:str`, `skipped:true`, `reason:"destdir"`, `jobs:int`, `output:""`
+  (`exit_code` omitted).
+- `uninstall` ([units-uninstall.json](json-schemas/units-uninstall.json)): `command:"uninstall"`, `ok:true`,
+  `backend:str`, `unit_dir:str`, `manifest:str`, `destdir:str`, `removed:int`, `manifest_removed:bool`, `reloaded:bool`,
+  `removed_files:str[]`.
+- `check` ([units-check.json](json-schemas/units-check.json)): `command:"check"`, `ok:bool`, `backend:str`,
+  `unit_dir:str`, `manifest:str`, `unit_count:int`, `errors:str[]`.
 
 ## 8. Consumed Upstream JSON Inputs
 

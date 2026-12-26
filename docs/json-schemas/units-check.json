@@ -1,0 +1,9 @@
+{
+  "command": "check",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/home/alice/.config/systemd/user",
+  "manifest": "/home/alice/.config/systemd/user/.restic-fleet.manifest",
+  "unit_count": 3,
+  "errors": []
+}

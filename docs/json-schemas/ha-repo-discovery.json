@@ -1,0 +1,164 @@
+{
+  "device": {
+    "ids": "restic-repo-primary",
+    "name": "Restic Repository: primary"
+  },
+  "origin": {
+    "name": "systemd"
+  },
+  "state_topic": "homeassistant/device/restic-repo-primary/stats",
+  "components": {
+    "restic_repo_primary_total_size": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_total_size",
+      "name": "Total Size",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "GiB",
+      "device_class": "data_size",
+      "suggested_display_precision": 2,
+      "value_template": "{{ (value_json.total_size / 1073741824) | round(3) if value_json is defined and value_json.total_size is defined else none }}"
+    },
+    "restic_repo_primary_total_uncompressed_size": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_total_uncompressed_size",
+      "name": "Total Uncompressed Size",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "GiB",
+      "device_class": "data_size",
+      "suggested_display_precision": 2,
+      "icon": "mdi:database-sync",
+      "value_template": "{{ (value_json.total_uncompressed_size / 1073741824) | round(3) if value_json is defined and value_json.total_uncompressed_size is defined else none }}"
+    },
+    "restic_repo_primary_compression_ratio": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_compression_ratio",
+      "name": "Compression Ratio",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_ratio if value_json is defined and value_json.compression_ratio is defined else none }}"
+    },
+    "restic_repo_primary_compression_progress": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_compression_progress",
+      "name": "Compression Progress",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "%",
+      "icon": "mdi:progress-upload",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_progress if value_json is defined and value_json.compression_progress is defined else none }}"
+    },
+    "restic_repo_primary_compression_space_saving": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_compression_space_saving",
+      "name": "Compression Space Savings",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "%",
+      "icon": "mdi:percent-circle",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_space_saving if value_json is defined and value_json.compression_space_saving is defined else none }}"
+    },
+    "restic_repo_primary_total_blob_count": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_total_blob_count",
+      "name": "Total Blob Count",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:database-settings",
+      "value_template": "{{ value_json.total_blob_count if value_json is defined and value_json.total_blob_count is defined else none }}"
+    },
+    "restic_repo_primary_snapshots_count": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_snapshots_count",
+      "name": "Snapshots Count",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:history",
+      "value_template": "{{ value_json.snapshots_count if value_json is defined and value_json.snapshots_count is defined else none }}"
+    },
+    "restic_repo_primary_num_errors": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_num_errors",
+      "name": "Number Of Errors",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:alert-circle",
+      "state_topic": "homeassistant/device/restic-repo-primary/state",
+      "value_template": "{{ value_json.num_errors if value_json is defined and value_json.num_errors is defined else none }}"
+    },
+    "restic_repo_primary_suggest_repair_index": {
+      "platform": "binary_sensor",
+      "unique_id": "restic_repo_primary_suggest_repair_index",
+      "name": "Index Repair Suggested",
+      "device_class": "problem",
+      "payload_on": true,
+      "payload_off": false,
+      "state_topic": "homeassistant/device/restic-repo-primary/state",
+      "value_template": "{{ value_json.suggest_repair_index if value_json is defined and value_json.suggest_repair_index is defined else none }}"
+    },
+    "restic_repo_primary_suggest_prune": {
+      "platform": "binary_sensor",
+      "unique_id": "restic_repo_primary_suggest_prune",
+      "name": "Pruning Suggested",
+      "device_class": "problem",
+      "payload_on": true,
+      "payload_off": false,
+      "state_topic": "homeassistant/device/restic-repo-primary/state",
+      "value_template": "{{ value_json.suggest_prune if value_json is defined and value_json.suggest_prune is defined else none }}"
+    },
+    "restic_repo_primary_last_checked": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_last_checked",
+      "name": "Last Checked",
+      "device_class": "timestamp",
+      "state_topic": "homeassistant/device/restic-repo-primary/state",
+      "value_template": "{{ value_json.last_checked if value_json is defined and value_json.last_checked is defined else none }}"
+    },
+    "restic_repo_primary_check_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_check_state",
+      "name": "Check State",
+      "device_class": "enum",
+      "options": [
+        "Running",
+        "Idle",
+        "Failure",
+        "Skipped"
+      ],
+      "state_topic": "homeassistant/device/restic-repo-primary/check_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    },
+    "restic_repo_primary_stats_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_stats_state",
+      "name": "Stats State",
+      "device_class": "enum",
+      "options": [
+        "Running",
+        "Idle",
+        "Failure",
+        "Skipped"
+      ],
+      "state_topic": "homeassistant/device/restic-repo-primary/stats_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    },
+    "restic_repo_primary_prune_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_primary_prune_state",
+      "name": "Prune State",
+      "device_class": "enum",
+      "options": [
+        "Running",
+        "Idle",
+        "Failure",
+        "Skipped"
+      ],
+      "state_topic": "homeassistant/device/restic-repo-primary/prune_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    }
+  }
+}

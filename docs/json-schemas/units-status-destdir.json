@@ -1,0 +1,11 @@
+{
+  "command": "status",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/tmp/restic-stage/home/alice/.config/systemd/user",
+  "destdir": "/tmp/restic-stage",
+  "skipped": true,
+  "reason": "destdir",
+  "jobs": 1,
+  "output": ""
+}

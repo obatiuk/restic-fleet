@@ -4,6 +4,11 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Add synthetic JSON output example files for discovery payloads, lifecycle events, telemetry, and unit commands,
+  linked from the schema reference with aligned escaped-pipe tables
+- Add a development guide covering verification targets, pinned local tooling, AST workflows, standalone config
+  linting, and CI checks, while keeping the README focused on usage, single-run debugging flags, streaming check
+  behavior, generalized secrets storage, and unlinked runtime tools
 - Install GNU parallel on macOS CI runners, pre-create its citation notice file, and log its detected version during
   toolchain verification
 - Add a CLI-only disable-extension flag to skip named or all optional extensions for a single run without modifying

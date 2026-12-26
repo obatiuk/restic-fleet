@@ -1,0 +1,16 @@
+{
+  "message_type": "summary",
+  "files_new": 2,
+  "files_changed": 0,
+  "files_unmodified": 120,
+  "dirs_new": 1,
+  "dirs_changed": 0,
+  "dirs_unmodified": 15,
+  "total_files_processed": 122,
+  "data_added": 512,
+  "snapshot_id": "deadbeef",
+  "backup_start": "2026-12-26T08:00:00Z",
+  "backup_end": "2026-12-26T08:00:05Z",
+  "total_size": 10737418240,
+  "total_file_count": 122
+}

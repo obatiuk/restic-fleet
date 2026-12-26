@@ -1,0 +1,13 @@
+{
+  "command": "render",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/home/alice/.config/systemd/user",
+  "output_dir": "/tmp/restic-preview",
+  "rendered": 3,
+  "files": [
+    "restic-backup-daily@.timer",
+    "restic-backup@.service",
+    "restic-stats@.service"
+  ]
+}

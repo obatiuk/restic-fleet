@@ -57,7 +57,9 @@ restic-fleet::job::backup \
     --instance home-primary \
     --calendar daily
 
-# Daily backup of `.conf.backup.home` to off-site `.env.restic.cloud`.
+# Optional daily backup of `.conf.backup.home` to off-site `.env.restic.cloud`.
+# This starter folder ships only `.env.restic.primary`; supply your own `.env.restic.cloud`
+# before enabling this job, or remove the `cloud` job blocks below for a single-repo setup.
 restic-fleet::job::backup \
     --schedule daily \
     --instance home-cloud \
@@ -70,6 +72,7 @@ restic-fleet::job::check \
     --calendar monthly \
     --randomized-delay 1h
 
+# Optional: requires a user-supplied `.env.restic.cloud` (remove for a single-repo setup).
 restic-fleet::job::check \
     --schedule monthly \
     --env cloud \

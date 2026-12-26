@@ -1,0 +1,16 @@
+{
+  "command": "uninstall",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/home/alice/.config/systemd/user",
+  "manifest": "/home/alice/.config/systemd/user/.restic-fleet.manifest",
+  "destdir": "",
+  "removed": 3,
+  "manifest_removed": true,
+  "reloaded": true,
+  "removed_files": [
+    "restic-backup-daily@.timer",
+    "restic-backup@.service",
+    "restic-stats@.service"
+  ]
+}

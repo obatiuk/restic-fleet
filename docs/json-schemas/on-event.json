@@ -1,0 +1,15 @@
+{
+  "type": "state",
+  "command": "backup",
+  "host": "myhost",
+  "env": "primary",
+  "conf": "home",
+  "job_label": "Restic Backup: home/primary@myhost",
+  "exit_code": 0,
+  "timestamp": "2026-12-26T08:00:00Z",
+  "data": {
+    "state": "Running",
+    "phase": "job",
+    "scope": "backup"
+  }
+}

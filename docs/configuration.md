@@ -224,10 +224,8 @@ immediately with an array-syntax example):
 ### Built-In Backup Helpers
 
 `restic-fleet::backup::*` functions are built directly into `src/bin/restic-fleet`, so `.conf.backup.<conf>` files call
-them without any `source` line. When linting `.conf.backup.*` standalone with `shellcheck`, add
-`# shellcheck shell=bash disable=SC2034,SC2168` at the top of the file when using top-level `local` variables (no
-`# shellcheck source=` directive is needed; configs are sourced inside a function scope, so top-level `local` variables
-stay private and are freed automatically).
+them without any `source` line. For standalone `ShellCheck` linting of `.conf.backup.*` files, see
+[Standalone Config Linting](development.md#standalone-config-linting).
 
 1. **`restic-fleet::backup::detect-os-tags`**:
    Detects the host OS without sourcing host files and exports `BACKUP_TAG_OS_NAME` and `BACKUP_TAG_OS_VERSION`.
@@ -281,17 +279,15 @@ Example `.conf.backup.srv` using built-in `restic-fleet::backup::*` helpers:
 # shellcheck shell=bash disable=SC2034,SC2168
 # Automatic retention defaults to "none"; set "forget" or "forget-prune" to opt in.
 BACKUP_PRUNE_MODE="none"
-_exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
+local _exclude_file="${RESTIC_FLEET_CONFIG_DIR}/lst.exclude.srv"
 
-restic-fleet::backup::detect-os-tags
-restic-fleet::backup::preview /srv "${_exclude_file}"
+restic-fleet::backup::detect-os-tags || return 1
+restic-fleet::backup::preview /srv "${_exclude_file}" || return 1
 restic-fleet::backup::build-standard-args \
     --conf-name srv \
     --exclude-file "${_exclude_file}" \
-    /srv
+    /srv || return 1
 BACKUP_ARGS_BACKUP+=(--one-file-system)
-
-unset _exclude_file || return 1
 ```
 
 Example hand-written `.conf.backup.home` without helper calls (preserving paths containing spaces):
@@ -316,52 +312,9 @@ BACKUP_ARGS_STATS=("${BACKUP_ARGS_COMPARE[@]}")
 `.conf.restic-fleet` configures `restic-fleet units` (`src/lib/commands/units/manage.sh`) using `14` cross-platform
 `SCHED_*` directives, `19` `SYSTEMD_*` directives, and `8` `LAUNCHD_*` directives (`41` total), followed by
 `restic-fleet::job::*` declarations.
-See [docs/schedulers.md](schedulers.md) for the full `restic-fleet::job::*` DSL, cache isolation rules, hardening
-presets, and scheduler lifecycle commands:
-
-| Variable                           | Default                                                             | Dialects                         | Description                                                                                     |
-| :--------------------------------- | :------------------------------------------------------------------ | :------------------------------- | :---------------------------------------------------------------------------------------------- |
-| `SCHED_BACKEND`                    | required                                                            | All                              | `systemd-219`, `systemd-system`, `systemd-user`, `launchd-daemon`, `launchd-agent`              |
-| `SCHED_CONFIG_DIR`                 | required                                                            | All                              | Directory holding `.env.restic.*` and `.conf.backup.*` files                                    |
-| `SCHED_UNIT_DIR`                   | dialect default                                                     | All                              | Override destination unit or plist directory                                                    |
-| `SCHED_MANIFEST_FILE`              | `<SCHED_UNIT_DIR>/.restic-fleet.manifest`                           | All                              | Override managed-unit tracking manifest path                                                    |
-| `SCHED_WORKING_DIR`                | empty                                                               | All                              | `WorkingDirectory=` (`systemd`) or `<key>WorkingDirectory</key>` (`launchd`)                    |
-| `SCHED_ENVIRONMENT`                | empty                                                               | All                              | Newline-separated `KEY=VALUE` entries for unit environment (such as `RESTIC_FLEET_BIN_PATH`)    |
-| `SCHED_FLOCK_BIN`                  | `/usr/bin/flock` (`systemd`), `/opt/homebrew/bin/flock` (`launchd`) | All                              | `flock` binary used when `SCHED_FLOCK_FILE` is set                                              |
-| `SCHED_FLOCK_FILE`                 | empty                                                               | All                              | Shared host-wide lock file wrapping job execution (disable per job via `--no-flock`)            |
-| `SCHED_EXEC_WRAPPER`               | empty                                                               | All                              | Command prepended before `flock` and binary (for example `gnome-session-inhibit`)               |
-| `SCHED_STATS_ENABLED`              | `true`                                                              | All                              | `systemd`: renders/enables `restic-stats@.service`; `launchd`: adds `--with-stats`              |
-| `SCHED_CACHE_DIR`                  | empty                                                               | All                              | Opt-in base directory for isolated `RESTIC_CACHE_DIR` (resolved against `--workdir`)            |
-| `SCHED_CACHE_ISOLATION`            | `user-env` (when `SCHED_CACHE_DIR` is set)                          | All                              | Sub-path isolation under `SCHED_CACHE_DIR`: `user-env`, `env`, `user`, or `none`                |
-| `SCHED_CACHE_USER`                 | derived per backend                                                 | All                              | Override user segment for `user` / `user-env` cache isolation (username or UID token)           |
-| `SCHED_XDG_CACHE_HOME`             | empty                                                               | All                              | Opt-in `XDG_CACHE_HOME` injected into rendered service environments (resolved via `--workdir`)  |
-| `SYSTEMD_UNIT_AFTER`               | `network-online.target` (system), empty (`user`)                    | `systemd-*`                      | `[Unit]` `After=` targets (set `SYSTEMD_UNIT_AFTER=""` to omit)                                 |
-| `SYSTEMD_UNIT_EXTRA`               | empty                                                               | `systemd-*`                      | Extra `[Unit]` lines appended to service units                                                  |
-| `SYSTEMD_TIMEOUT`                  | empty                                                               | `systemd-*`                      | Service timeout (`TimeoutSec=` on `systemd-219`, `TimeoutStartSec=` on `245+`)                  |
-| `SYSTEMD_SERVICE_EXTRA`            | empty                                                               | `systemd-*`                      | Extra `[Service]` lines (for example `IOSchedulingClass=idle`)                                  |
-| `SYSTEMD_SERVICE_INSTALL`          | empty                                                               | `systemd-*`                      | Optional `[Install]` block appended to service templates                                        |
-| `SYSTEMD_START_LIMIT_BURST`        | empty                                                               | `systemd-*`                      | Opt-in `StartLimitBurst=` integer (`[Unit]` on `245+`, `[Service]` on `systemd-219`)            |
-| `SYSTEMD_START_LIMIT_INTERVAL_SEC` | empty                                                               | `systemd-*`                      | Opt-in `StartLimitIntervalSec=` (`[Unit]`, `245+`) / `StartLimitInterval=` (`[Service]`, `219`) |
-| `SYSTEMD_TIMER_UNIT_EXTRA`         | empty                                                               | `systemd-*`                      | Extra `[Unit]` lines appended to timer units                                                    |
-| `SYSTEMD_TIMER_PERSISTENT`         | empty                                                               | `systemd-*`                      | Default `Persistent=true\|false` for timers                                                     |
-| `SYSTEMD_TIMER_ON_BOOT_SEC`        | empty                                                               | `systemd-*`                      | Default `OnBootSec=` for timers                                                                 |
-| `SYSTEMD_TIMER_ACCURACY_SEC`       | empty                                                               | `systemd-*`                      | Default `AccuracySec=` for timers                                                               |
-| `SYSTEMD_TIMER_WANTED_BY`          | `timers.target`                                                     | `systemd-*`                      | `[Install]` `WantedBy=` target for timers                                                       |
-| `SYSTEMD_STATS_WANTED_BY`          | `restic-backup@%i.service`                                          | `systemd-*`                      | `[Install]` `WantedBy=` target for `restic-stats@.service`                                      |
-| `SYSTEMD_RANDOMIZED_DELAY`         | empty                                                               | `systemd-system`, `systemd-user` | Default `RandomizedDelaySec=` for timers (forbidden on `systemd-219`)                           |
-| `SYSTEMD_RESTART`                  | empty                                                               | `systemd-system`, `systemd-user` | Opt-in `[Service]` `Restart=` (`no`, `on-failure`, `on-abnormal`, `on-abort`, `on-watchdog`)    |
-| `SYSTEMD_RESTART_SEC`              | empty                                                               | `systemd-system`, `systemd-user` | Opt-in `[Service]` `RestartSec=` finite duration (requires active `SYSTEMD_RESTART`)            |
-| `SYSTEMD_USER_CONDITION_USER`      | `true`                                                              | `systemd-user`                   | Emits `ConditionUser=!root` unless `ConditionUser=` is already set                              |
-| `SYSTEMD_219_JITTER_MIN`           | empty                                                               | `systemd-219`                    | Minimum integer seconds for `ExecStartPre` `shuf` sleep jitter (requires `JITTER_MAX`)          |
-| `SYSTEMD_219_JITTER_MAX`           | empty                                                               | `systemd-219`                    | Maximum integer seconds for `ExecStartPre` `shuf` sleep jitter (`>= SYSTEMD_219_JITTER_MIN`)    |
-| `LAUNCHD_LABEL_PREFIX`             | `local.restic`                                                      | `launchd-*`                      | Prefix for generated plist labels (`<prefix>-<type>-<schedule>.<id>`)                           |
-| `LAUNCHD_DAEMON_USER`              | empty                                                               | `launchd-daemon`                 | `<key>UserName</key>` account for system `LaunchDaemons` (and default daemon cache user)        |
-| `LAUNCHD_AGENT_UID`                | `id -u`                                                             | `launchd-agent`                  | Optional GUI domain UID override (`gui/<uid>`) for live `launchctl` operations                  |
-| `LAUNCHD_LOG_DIR`                  | empty                                                               | `launchd-*`                      | Sets `StandardOutPath`/`StandardErrorPath` (`<dir>/<label>.log`) and `RESTIC_FLEET_LOG_DIR`     |
-| `LAUNCHD_LOG_MAX_BYTES`            | empty (agent default `10485760`)                                    | `launchd-*`                      | Non-negative integer injected as `RESTIC_FLEET_LOG_MAX_BYTES` in plist `EnvironmentVariables`   |
-| `LAUNCHD_LOG_MAX_GENERATIONS`      | empty (agent default `5`)                                           | `launchd-*`                      | Non-negative integer injected as `RESTIC_FLEET_LOG_MAX_GENERATIONS` in `EnvironmentVariables`   |
-| `LAUNCHD_PATH`                     | empty                                                               | `launchd-*`                      | Sets `PATH` in `EnvironmentVariables` unless defined in `SCHED_ENVIRONMENT`                     |
-| `LAUNCHD_EXTRA_XML`                | empty                                                               | `launchd-*`                      | Additional plist XML key/value elements inserted into the root `<dict>`                         |
+See [Global Manifest Variables (`41` Directives)](schedulers.md#global-manifest-variables-41-directives) in
+[docs/schedulers.md](schedulers.md) for the canonical table of defaults, dialect support, and descriptions, along with
+the `restic-fleet::job::*` DSL, cache isolation rules, hardening presets, and scheduler lifecycle commands.
 
 ## 5. Read-Only Runtime Context & Unit-Injected Environment (`RESTIC_FLEET_*`)
 
@@ -432,7 +385,7 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
 - **External lock contention (`exit 11`)**: Every locking command passes `--retry-lock "${REPO_RETRY_LOCK:-30m}"` and
   never runs `restic unlock` on `exit 11`. When `restic` itself exits `11`, `backup` and `copy` report `Failure` with an
   `err` notification, whereas `check` and `prune` report `Skipped` with a `warn` notification (leaving
-  `HASS_REPO_STATE_TOPIC` untouched). If a follow-up step (`REPO_POST_VERIFY_CMD` or `--with-stats`) fails with exit
+  `.../state` untouched). If a follow-up step (`REPO_POST_VERIFY_CMD` or `--with-stats`) fails with exit
   `11` after `prune` or `copy` succeeded, it reports `Failure` and `err` with that follow-up failure reason.
 - **Graceful `SIGTERM` stops (`exit 143`)**: Stopping a running unit via `SIGTERM` (`systemctl stop`) runs bounded
   `restic unlock` if a mutating `restic` step was armed, cleans `BACKUP_TEMP_FILES`, releases the local `flock`,
@@ -471,7 +424,7 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
     (suppressed under `-q`; `JSON` and `MQTT` payloads stay unchanged). `--dry-run` forwards `--verbose=<1|2>` to
     `backup --dry-run` and opted-in `forget --dry-run` / `forget --prune --dry-run`.
   - `check` forwards `--verbose=<1|2>` to `restic check --json` and streams non-`summary` lines to `stderr` only when
-    set and not `-q` (`restic 0.19.1` `check --json` emits no extra lines on healthy repos; `JSON` and `MQTT` stay
+    set and not `-q` (`restic check --json` may emit no extra lines on healthy repositories; `JSON` and `MQTT` stay
     unchanged). `prune` and `copy` forward `--verbose=<1|2>` directly (output suppressed under `-q`).
   - Persistent config alternative: upstream `restic backup` accepts `-v`, `-vv`, or `--verbose=2` in
     `BACKUP_ARGS_BACKUP` (for example `BACKUP_ARGS_BACKUP+=(-vv)` after `restic-fleet::backup::build-standard-args`),

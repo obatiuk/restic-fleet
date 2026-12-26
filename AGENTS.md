@@ -54,7 +54,9 @@ Before finishing any change or committing, run these read-only checks from the r
 | [README.md](README.md)                         | Reviewing public overview, Quick Start, platform matrix, CLI summary, or `Makefile` targets.                               |
 | [docs/architecture.md](docs/architecture.md)   | Understanding module boundaries, config prefix namespaces, locking/exit state machine, secret isolation, or unit pipeline. |
 | [docs/configuration.md](docs/configuration.md) | Editing `.env.restic.<env>`, `.env.mqtt`, or `.conf.backup.<conf>` layering, built-in helpers, hooks, or `MQTT`.           |
+| [docs/json-schemas.md](docs/json-schemas.md)   | Reviewing `MQTT` discovery/telemetry, event, alert, stream-filter, or `--output json` payload contracts.                   |
 | [docs/schedulers.md](docs/schedulers.md)       | Editing `.conf.restic-fleet` manifests, `restic-fleet::job::*` DSL, templates, or scheduler dialects.                      |
+| [docs/development.md](docs/development.md)     | Running verification targets, bootstrapping pinned dev tools, AST workflows, standalone config linting, or CI checks.      |
 | [docs/examples/](docs/examples/)               | Updating runnable Zero-PII starter configs and recipes for `fedora-server`, `fedora-desktop`, `synology-dsm`, or `macos`.  |
 | [Makefile](Makefile)                           | Modifying install, scheduler-unit, or verification targets (`# makefile-profile: app`, `GNU Make 4+`).                     |
 | [CHANGELOG.md](CHANGELOG.md)                   | Recording completed user-visible changes under `## dev` before a commit checkpoint.                                        |

@@ -1,0 +1,20 @@
+{
+  "command": "install",
+  "ok": true,
+  "backend": "systemd-user",
+  "unit_dir": "/home/alice/.config/systemd/user",
+  "manifest": "/home/alice/.config/systemd/user/.restic-fleet.manifest",
+  "destdir": "",
+  "changed": true,
+  "installed": 3,
+  "removed": 0,
+  "unchanged": 0,
+  "manifest_updated": true,
+  "reloaded": true,
+  "installed_files": [
+    "restic-backup-daily@.timer",
+    "restic-backup@.service",
+    "restic-stats@.service"
+  ],
+  "removed_files": []
+}
