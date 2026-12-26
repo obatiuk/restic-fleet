@@ -1348,3 +1348,56 @@ EOF
     assert_output "OK: notify: glob.env (backends=*)"
     refute_stderr
 }
+
+@test "notify-mqtt: Verify exact literal JSON schemas for MQTT alert, synonotify, and on_event filtering" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/schema-bin"
+    local _log="${BATS_TEST_TMPDIR}/schema.log"
+    local _stdin="${BATS_TEST_TMPDIR}/schema.stdin"
+    _make_mqtt_mocks "${_mock_bin}" "${_log}" "${_stdin}"
+    _make_notify_mocks "${_mock_bin}" "${_log}"
+
+    # 1. MQTT alert payload has exact keys {"title","message"} (no severity key)
+    : >"${_log}"
+    : >"${_stdin}"
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u REPO_NOTIFY_MQTT_SEVERITIES -u MQTT_ENABLED \
+        PATH="${_mock_bin}:${PATH}" REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
+        REPO_NOTIFY_BACKENDS="mqtt" REPO_NOTIFY_MQTT_TOPIC="alerts/restic" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::hook::run on::alert err "Alert \"1\"" "Line 1\nLine 2"' _ "${MQTT_LIB}"
+    assert_success
+    refute_stderr
+    assert_equal "$(cat "${_stdin}")" '{"title":"Alert \"1\"","message":"Line 1\\nLine 2"}'
+
+    # 2. Synology synonotify payload has exact keys {"%SUBJECT%","%CONTENT%"}
+    : >"${_log}"
+    run --separate-stderr env -u NOTIFY_BACKENDS \
+        PATH="${_mock_bin}:${PATH}" REPO_NOTIFY_BACKENDS="synology" \
+        "${BASH}" -euo pipefail -c \
+        'source "$1"; restic-fleet::notify::send err "Backup \"1\"" "Path C:\\data"' _ "${NOTIFY_LIB}"
+    assert_success
+    refute_stderr
+    local _syno_line
+    _syno_line="$(grep '^SYNONOTIFY:' "${_log}")"
+    assert_equal "${_syno_line}" \
+        'SYNONOTIFY:[DSMSupportFormCustomFailure][{"%SUBJECT%":"Backup \"1\"","%CONTENT%":"Path C:\\data"}]'
+
+    # 3. _mqtt::on_event ignores invalid states and unknown scopes, and emits unquoted next_start null
+    : >"${_log}"
+    : >"${_stdin}"
+    run --separate-stderr env "${UNSET_MQTT[@]}" -u MQTT_ENABLED \
+        PATH="${_mock_bin}:${PATH}" REPO_MQTT_ENABLED=true MQTT_HOST="broker.example.com" \
+        HASS_BACKUP_STATE_TOPIC="homeassistant/device/restic-backup-myhost-srv-primary/state" \
+        HASS_BACKUP_NEXT_START_TOPIC="homeassistant/device/restic-backup-myhost-srv-primary/next_start" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            _mqtt::on_event "{\"type\":\"state\",\"data\":{\"scope\":\"backup\",\"phase\":\"job\",\"state\":\"Bogus\"}}"
+            _mqtt::on_event "{\"type\":\"state\",\"data\":{\"scope\":\"unknown\",\"phase\":\"job\",\"state\":\"Idle\"}}"
+            _mqtt::on_event "{\"type\":\"next_run\",\"data\":{\"next_run\":null}}"
+        ' _ "${MQTT_LIB}"
+    assert_success
+    refute_stderr
+    assert_equal "$(wc -l <"${_log}" | tr -d ' ')" "1"
+    assert_equal "$(cat "${_log}")" \
+        "MOSQUITTO_PUB:[-h][broker.example.com][-r][-t][homeassistant/device/restic-backup-myhost-srv-primary/next_start][-s]"
+    assert_equal "$(cat "${_stdin}")" "null"
+}

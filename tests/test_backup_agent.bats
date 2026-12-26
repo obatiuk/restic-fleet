@@ -592,7 +592,7 @@ EOF
     assert_output --partial "NOTIFY_SEND:[-u][critical]"
 }
 
-@test "backup-agent: Verify buffered snapshot stats merge populates all 11 fields and enforces MQTT publish ordering" {
+@test "backup-agent: Verify buffered snapshot stats merge populates all 11 HA sensor fields and enforces MQTT publish ordering" {
     run --separate-stderr _run_backup \
         REPO_MQTT_ENABLED="true" \
         MQTT_HOST="mqtt.example.com" \
@@ -2252,4 +2252,272 @@ EOF
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Idle"}'
     run cat "${MOCK_LOG}"
     assert_output --partial "RESTIC(unlock|"
+}
+
+@test "backup-agent: Verify verbose_status and error lines are dropped and stats merge preserves exact JSON contract" {
+    local _stream="${CASE_DIR}/verbose-status.jsonl"
+    cat >"${_stream}" <<'EOF'
+{"message_type":"verbose_status","action":"new","item":"/srv/secret/file","duration":0.01,"data_size":100,"metadata_size":0,"total_files":1}
+{"message_type":"error","error":{"message":"ignored error record"},"during":"archival","item":"/srv/unreadable"}
+{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1}
+{"message_type":"summary","files_new":2,"files_changed":0,"files_unmodified":0,"dirs_new":1,"dirs_changed":0,"dirs_unmodified":0,"total_files_processed":2,"data_added":512,"snapshot_id":"deadbeef"}
+EOF
+
+    local _stats_override='{"total_size":2048,"total_file_count":9,"files_new":7}'
+    local _exp_merged='{"backup_end":"2026-12-25T10:00:00Z","backup_start":"2026-12-25T10:00:00Z",'
+    _exp_merged+='"data_added":512,"dirs_changed":0,"dirs_new":1,"dirs_unmodified":0,"files_changed":0,'
+    _exp_merged+='"files_new":7,"files_unmodified":0,"message_type":"summary","snapshot_id":"deadbeef",'
+    _exp_merged+='"total_file_count":9,"total_files_processed":2,"total_size":2048}'
+
+    # 1. Without RESTIC_PROGRESS_FPS: drops verbose_status/error/status, fills null/missing timestamps, stats overrides summary
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        MOCK_DATE_UTC="2026-12-25T10:00:00Z" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    refute_stderr
+    refute_output --partial "verbose_status"
+    refute_output --partial "/srv/secret/file"
+    refute_output --partial "ignored error record"
+    assert_equal "$(jq -cS . <<<"$(mock_mqtt_payload 3)")" "${_exp_merged}"
+
+    # 2. With RESTIC_PROGRESS_FPS: drops verbose_status/error, formats status only, emits identical merged payload
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_DATE_UTC="2026-12-25T10:00:00Z" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra"
+    assert_success
+    assert_stderr --partial "Progress: 50% | 1/2 files"
+    refute_stderr --partial "verbose_status"
+    refute_stderr --partial "/srv/secret/file"
+    refute_stderr --partial "ignored error record"
+    refute_output --partial "verbose_status"
+    assert_equal "$(jq -cS . <<<"$(mock_mqtt_payload 3)")" "${_exp_merged}"
+}
+
+@test "backup-agent: Verify --restic-verbose forwards to backup --json only, streams verbose_status to stderr, and keeps MQTT unchanged" {
+    cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
+BACKUP_ARGS_BACKUP=(--host myhost --tag srv,linux /srv/app)
+BACKUP_ARGS_COMPARE=(--host myhost --tag srv,linux)
+BACKUP_ARGS_FORGET=(--keep-last 10 --group-by host,tags --host myhost --tag srv,linux)
+BACKUP_ARGS_STATS=(--host myhost --tag srv,linux)
+EOF
+
+    local _stream="${CASE_DIR}/restic-verbose-backup.jsonl"
+    cat >"${_stream}" <<'EOF'
+{"message_type":"verbose_status","action":"scan_finished","item":"","duration":0.005,"data_size":3,"data_size_in_repo":0,"metadata_size":0,"metadata_size_in_repo":0,"total_files":1}
+{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1,"total_bytes":4096,"bytes_done":2048}
+{"message_type":"verbose_status","action":"new","item":"/srv/app/file.txt","duration":0.004,"data_size":3,"data_size_in_repo":85,"metadata_size":0,"metadata_size_in_repo":0,"total_files":0}
+{"message_type":"verbose_status"}
+{"message_type":"error","error":{"message":"ignored error record"},"item":"/srv/app/skip"}
+{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":1,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":1,"total_files_processed":2,"backup_start":"2026-12-26T00:00:00Z","backup_end":"2026-12-26T00:00:05Z"}
+EOF
+    local _stats_override='{"total_size":2048,"total_file_count":2}'
+    local _exp_merged
+    _exp_merged="$(jq -cS . <<<'{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":1,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":1,"total_files_processed":2,"backup_start":"2026-12-26T00:00:00Z","backup_end":"2026-12-26T00:00:05Z","total_size":2048,"total_file_count":2}')"
+
+    # 1. Without RESTIC_PROGRESS_FPS (0): streams verbose_status only, omits Progress:, forwards --verbose=1 only to backup
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget \
+        --restic-verbose 1
+    assert_success
+    assert_stderr --partial "verbose: scan_finished (1 files, 3 B)"
+    assert_stderr --partial "verbose: new /srv/app/file.txt"
+    assert_stderr --partial "verbose: event"
+    refute_stderr --partial "Progress:"
+    refute_stderr --partial "ignored error record"
+    refute_output --partial "verbose_status"
+    refute_output --partial "verbose:"
+    assert_equal "$(jq -cS . <<<"$(mock_mqtt_payload 3)")" "${_exp_merged}"
+    run grep '^RESTIC(' "${MOCK_LOG}"
+    assert_output --partial 'RESTIC(backup|'
+    assert_output --partial '[--verbose=1]'
+    refute_line --regexp '^RESTIC\((snapshots|diff|forget|stats)\|.*\[--verbose='
+
+    # 2. Repeated flags (last wins) + positive RESTIC_PROGRESS_FPS: emits both Progress: and verbose: lines
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --restic-verbose 1 \
+        --restic-verbose=2
+    assert_success
+    assert_stderr --partial "Progress: 50% | 1/2 files"
+    assert_stderr --partial "verbose: scan_finished (1 files, 3 B)"
+    assert_stderr --partial "verbose: new /srv/app/file.txt"
+    refute_output --partial "verbose_status"
+    assert_equal "$(jq -cS . <<<"$(mock_mqtt_payload 3)")" "${_exp_merged}"
+    run grep '^RESTIC(backup|' "${MOCK_LOG}"
+    assert_output --partial '[--verbose=2]'
+
+    # 3. Quiet mode suppresses stderr streaming while still forwarding --verbose=2 to backup --json
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        RESTIC_PROGRESS_FPS="0.016666" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --restic-verbose=2 \
+        -q
+    assert_success
+    refute_stderr
+    run grep '^RESTIC(backup|' "${MOCK_LOG}"
+    assert_output --partial '[--verbose=2]'
+
+    # 4. Exit 3 and non-zero exit 2 survive streaming identically
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        MOCK_RESTIC_EXIT_BACKUP=3 \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --restic-verbose 1
+    assert_failure 3
+    assert_stderr --partial "verbose: new /srv/app/file.txt"
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_EXIT_BACKUP=2 \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --restic-verbose 2
+    assert_failure 2
+    assert_stderr --partial "verbose: new /srv/app/file.txt"
+}
+
+@test "backup-agent: Verify backup --dry-run forwards --restic-verbose to backup and opted-in forget steps" {
+    cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
+BACKUP_ARGS_BACKUP=(--host myhost --tag srv,linux /srv/app)
+BACKUP_ARGS_COMPARE=(--host myhost --tag srv,linux)
+BACKUP_ARGS_FORGET=(--keep-last 10 --group-by host,tags --host myhost --tag srv,linux)
+BACKUP_ARGS_STATS=(--host myhost --tag srv,linux)
+EOF
+
+    # 1. --dry-run with --prune-mode forget forwards --verbose=2 to backup and forget
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget \
+        --dry-run \
+        --restic-verbose 2
+    assert_success
+    run grep '^RESTIC(' "${MOCK_LOG}"
+    assert_line --regexp '^RESTIC\(backup\|.*\[--no-lock\]\[backup\]\[--dry-run\]\[--verbose=2\]'
+    assert_line --regexp '^RESTIC\(forget\|.*\[--no-lock\]\[forget\]\[--dry-run\]\[--verbose=2\]'
+
+    # 2. --dry-run with --prune-mode forget-prune forwards --verbose=1 to forget --prune
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget-prune \
+        --dry-run \
+        --restic-verbose=1
+    assert_success
+    run grep '^RESTIC(' "${MOCK_LOG}"
+    assert_line --regexp '^RESTIC\(backup\|.*\[--no-lock\]\[backup\]\[--dry-run\]\[--verbose=1\]'
+    assert_line --regexp '^RESTIC\(forget\|.*\[--no-lock\]\[forget\]\[--prune\]\[--dry-run\]\[--verbose=1\]'
+
+    # 3. Unset --restic-verbose adds zero --verbose flags
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --prune-mode forget \
+        --dry-run
+    assert_success
+    run grep -- '--verbose' "${MOCK_LOG}"
+    assert_failure 1
+}
+
+@test "backup-agent: Regression: fmt_verbose escapes CR and LF in verbose_status items and actions without forging S:/P: lines" {
+    cat >"${CASE_CFG}/.conf.backup.srv" <<'EOF'
+BACKUP_ARGS_BACKUP=(--host myhost --tag srv,linux /srv/app)
+BACKUP_ARGS_COMPARE=(--host myhost --tag srv,linux)
+BACKUP_ARGS_FORGET=(--keep-last 10 --group-by host,tags --host myhost --tag srv,linux)
+BACKUP_ARGS_STATS=(--host myhost --tag srv,linux)
+EOF
+
+    local _stream="${CASE_DIR}/restic-verbose-multiline.jsonl"
+    cat >"${_stream}" <<'EOF'
+{"message_type":"verbose_status","action":"new","item":"/srv/app/line1\nS:{\"message_type\":\"summary\",\"files_new\":999}\nP:Progress: 99%\ncontinued\rtrailing"}
+{"message_type":"verbose_status","action":"new\r\nS:forged","item":"/srv/app/a.txt"}
+{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":1,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":1,"total_files_processed":2,"backup_start":"2026-12-26T00:00:00Z","backup_end":"2026-12-26T00:00:05Z"}
+EOF
+    local _stats_override='{"total_size":2048,"total_file_count":2}'
+    local _exp_merged
+    _exp_merged="$(jq -cS . <<<'{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":1,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":1,"total_files_processed":2,"backup_start":"2026-12-26T00:00:00Z","backup_end":"2026-12-26T00:00:05Z","total_size":2048,"total_file_count":2}')"
+
+    mock_reset_logs
+    run --separate-stderr _run_backup \
+        REPO_MQTT_ENABLED="true" \
+        RESTIC_PROGRESS_FPS="0" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_STDOUT_STATS="${_stats_override}" \
+        --config-dir "${CASE_CFG}" \
+        --instance "srv-primary-infra" \
+        --restic-verbose 1
+    assert_success
+    assert_stderr --partial 'verbose: new /srv/app/line1\nS:{"message_type":"summary","files_new":999}\nP:Progress: 99%\ncontinued\rtrailing'
+    assert_stderr --partial 'verbose: new\r\nS:forged /srv/app/a.txt'
+    refute_stderr --partial $'\r'
+    assert_equal "$(printf '%s\n' "${stderr}" | grep -c '^verbose: ')" "2"
+    refute_output --partial "999"
+    assert_equal "$(jq -cS . <<<"$(mock_mqtt_payload 3)")" "${_exp_merged}"
+}
+
+@test "backup-agent: Regression: _backup::run non-progress pipeline preserves exit status when pipefail is off" {
+    local _stream="${CASE_DIR}/non-progress-fail.jsonl"
+    cat >"${_stream}" <<'EOF'
+{"message_type":"summary","files_new":1,"files_changed":0,"files_unmodified":0,"dirs_new":0,"dirs_changed":0,"dirs_unmodified":0,"total_files_processed":1,"backup_start":"2026-12-26T00:00:00Z","backup_end":"2026-12-26T00:00:05Z"}
+EOF
+
+    run --separate-stderr env \
+        PATH="${MOCK_BIN}:${PATH}" \
+        MOCK_LOG="${MOCK_LOG}" \
+        MOCK_RESTIC_STDOUT_BACKUP_FILE="${_stream}" \
+        MOCK_RESTIC_EXIT_BACKUP=2 \
+        "${BASH}" -eu -c '
+            set +o pipefail
+            source "$1"
+            RESTIC_CMD=("restic")
+            RESTIC_PROGRESS_FPS="0"
+            RESTIC_FLEET_QUIET=0
+            RESTIC_FLEET_ENV_NAME="primary-infra"
+            RESTIC_FLEET_CONF_NAME="srv"
+            BACKUP_PRUNE_MODE="none"
+            _RF_DRY_RUN=0
+            _RF_WITH_STATS=0
+            _RF_RESTIC_VERBOSE=""
+            _RF_JOB_LABEL="Restic Backup: srv/primary-infra@myhost"
+            _RF_BACKUP_ARGS=(/srv/app)
+            _RF_COMPARE_ARGS=()
+            _RF_FORGET_ARGS=()
+            _RF_STATS_ARGS=()
+            _backup::run
+        ' _ "${FLEET_BIN}"
+    assert_failure 2
 }

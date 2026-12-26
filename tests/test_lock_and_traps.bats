@@ -1210,3 +1210,116 @@ RESTIC_FD=CLOSED
 PARENT_LOCK=HELD
 EOF
 }
+
+@test "lock-traps: Regression: close_lock_fd_in_child preserves child stderr while closing RESTIC_LOCK_FD" {
+    local _lock_path="${BATS_TEST_TMPDIR}/fd-stderr.lock"
+
+    run --separate-stderr env "${BASH}" -euo pipefail -c '
+        source "$1"
+        exec 10>>"$2"
+        RESTIC_LOCK_FD=10
+
+        _common::run_restic "${BASH}" -c '\''
+            if ( exec 3>&10 ) 2>/dev/null; then
+                printf "RESTIC_FD=OPEN\n"
+            else
+                printf "RESTIC_FD=CLOSED\n"
+            fi
+            printf "RESTIC_CHILD_STDERR\n" >&2
+        '\''
+        if ( exec 3>&10 ) 2>/dev/null; then
+            printf "PARENT_FD_AFTER_RESTIC=OPEN\n"
+        else
+            printf "PARENT_FD_AFTER_RESTIC=CLOSED\n"
+        fi
+
+        MQTT_PASSWORD="synthetic-mqtt-secret" \
+            RESTIC_FROM_PASSWORD="synthetic-from-pass" \
+            RESTIC_FROM_PASSWORD_FILE="/tmp/synthetic-pass-file" \
+            RESTIC_FROM_PASSWORD_COMMAND="echo synthetic" \
+            RESTIC_FROM_KEY_HINT="synthetic-key" \
+            restic-fleet::common::run-with-scrubbed-env "${BASH}" -c '\''
+                if ( exec 3>&10 ) 2>/dev/null; then
+                    printf "SCRUBBED_FD=OPEN\n"
+                else
+                    printf "SCRUBBED_FD=CLOSED\n"
+                fi
+                printf "SCRUBBED=%s|%s|%s|%s|%s\n" \
+                    "${MQTT_PASSWORD:-<unset>}" \
+                    "${RESTIC_FROM_PASSWORD:-<unset>}" \
+                    "${RESTIC_FROM_PASSWORD_FILE:-<unset>}" \
+                    "${RESTIC_FROM_PASSWORD_COMMAND:-<unset>}" \
+                    "${RESTIC_FROM_KEY_HINT:-<unset>}"
+                printf "SCRUBBED_CHILD_STDERR\n" >&2
+            '\''
+        if ( exec 3>&10 ) 2>/dev/null; then
+            printf "PARENT_FD_AFTER_SCRUBBED=OPEN\n"
+        else
+            printf "PARENT_FD_AFTER_SCRUBBED=CLOSED\n"
+        fi
+        exec 10>&-
+    ' _ "${LOCK_LIB}" "${_lock_path}"
+    assert_success
+    assert_output - <<'EOF'
+RESTIC_FD=CLOSED
+PARENT_FD_AFTER_RESTIC=OPEN
+SCRUBBED_FD=CLOSED
+SCRUBBED=<unset>|<unset>|<unset>|<unset>|<unset>
+PARENT_FD_AFTER_SCRUBBED=OPEN
+EOF
+    assert_stderr - <<'EOF'
+RESTIC_CHILD_STDERR
+SCRUBBED_CHILD_STDERR
+EOF
+}
+
+@test "lock-traps: Regression: run_internal_stats preserves child stderr while closing RESTIC_LOCK_FD" {
+    local _lock_path="${BATS_TEST_TMPDIR}/stats-fd-stderr.lock"
+    local _self_bin="${BATS_TEST_TMPDIR}/mock-self-bin"
+
+    write_exec "${_self_bin}" <<EOF
+#!${BASH}
+if ( exec 3>&10 ) 2>/dev/null; then
+    printf 'STATS_FD=OPEN\n'
+else
+    printf 'STATS_FD=CLOSED\n'
+fi
+printf 'LOCK_VAR=%s\n' "\${RESTIC_LOCK_FD:-<unset>}"
+printf 'FROM_PASS=%s\n' "\${RESTIC_FROM_PASSWORD:-<unset>}"
+printf 'STATS_ARGS=%s\n' "\$*"
+printf 'STATS_CHILD_STDERR\n' >&2
+EOF
+
+    run --separate-stderr env "${BASH}" -euo pipefail -c '
+        source "$1"
+        exec 10>>"$2"
+        flock -n 10
+        RESTIC_LOCK_FD=10
+        _RF_SELF_BIN="$3"
+        RESTIC_FROM_PASSWORD="synthetic-from-pass" \
+            _runner::run_internal_stats --clear-from-env --env-file /tmp/synthetic.env
+        if ( exec 3>&10 ) 2>/dev/null; then
+            printf "PARENT_FD_AFTER_STATS=OPEN\n"
+        else
+            printf "PARENT_FD_AFTER_STATS=CLOSED\n"
+        fi
+        if flock -n "$2" true; then
+            printf "PARENT_LOCK=LOST\n"
+        else
+            printf "PARENT_LOCK=HELD\n"
+        fi
+        exec 10>&-
+    ' _ "${LOCK_LIB}" "${_lock_path}" "${_self_bin}"
+    assert_success
+    assert_output - <<'EOF'
+STATS_FD=CLOSED
+LOCK_VAR=<unset>
+FROM_PASS=<unset>
+STATS_ARGS=stats --env-file /tmp/synthetic.env
+PARENT_FD_AFTER_STATS=OPEN
+PARENT_LOCK=HELD
+EOF
+    assert_stderr - <<'EOF'
+STATS_CHILD_STDERR
+EOF
+}

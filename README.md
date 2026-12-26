@@ -1000,17 +1000,17 @@ scheduler:
 You can call any subcommand directly from your terminal for ad-hoc backups, diagnostics, scheduler management, or
 Synology DSM 6 Task Scheduler entries:
 
-| Command               | What It Does                                                       | Primary Flags                                                                                                 |
-| :-------------------- | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ |
-| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check     | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats`, `-n`/`--dry-run`   |
-| `restic-fleet stats`  | Collects repository size stats and discovers the next timer run    | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`, `--output <human\|json>`                    |
-| `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`                                               |
-| `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`, `-n`/`--dry-run`                                                                |
-| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`                                            |
-| `restic-fleet exec`   | Sources an env file with helpers loaded and runs a command         | `--env-file`, `--env <name\|path>`, `--config-dir`, `-- <cmd> [args...]`                                      |
-| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                                             |
-| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`                          |
-| `restic-fleet help`   | Lists commands and installed extensions, or prints extension vars  | `<command>`, `<extension>`                                                                                    |
+| Command               | What It Does                                                       | Primary Flags                                                                                                                                          |
+| :-------------------- | :----------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `restic-fleet backup` | Runs backup, snapshot diff, retention, and optional post-check     | `--env-file`, `--conf-file`, `--config-dir`, `--instance`, `--prune-mode`, `--with-stats`, `-n`/`--dry-run`, `--disable-extension`, `--restic-verbose` |
+| `restic-fleet stats`  | Collects repository size stats and discovers the next timer run    | `--env-file`, `--backup-conf-name`, `--config-dir`, `--instance`, `--output <human\|json>`, `--disable-extension`                                      |
+| `restic-fleet check`  | Verifies repository integrity and samples stored data              | `--env-file`, `--subset <size\|none>`, `--output <human\|json>`, `--disable-extension`, `--restic-verbose`                                             |
+| `restic-fleet prune`  | Reclaims space from forgotten snapshots                            | `--env-file`, `--with-stats`, `-n`/`--dry-run`, `--disable-extension`, `--restic-verbose`                                                              |
+| `restic-fleet copy`   | Copies snapshots from a source repo env file to a target repo      | `--env-file`, `--from-env-file`, `--tag`, `--host`, `--with-stats`, `--disable-extension`, `--restic-verbose`                                          |
+| `restic-fleet exec`   | Sources an env file with helpers loaded and runs a command         | `--env-file`, `--env <name\|path>`, `--config-dir`, `-- <cmd> [args...]`                                                                               |
+| `restic-fleet doctor` | Checks self-contained core, extensions, `units`, tools, and config | `--config <path>`                                                                                                                                      |
+| `restic-fleet units`  | Renders, validates, installs, and manages scheduler units          | `render`, `install`, `uninstall`, `enable`, `disable`, `status`, `check`, `--config`                                                                   |
+| `restic-fleet help`   | Lists commands and installed extensions, or prints extension vars  | `<command>`, `<extension>`                                                                                                                             |
 
 To browse snapshots or restore files interactively, run commands through `restic-fleet exec` with an env name or file
 path instead of running `source` directly in your shell, and follow Restic's
@@ -1174,6 +1174,8 @@ When you are ready to dig deeper into internals or look up every variable, these
 - [Configuration Reference](docs/configuration.md) - full variable tables for `.env.restic.<env>`, `.env.mqtt.<env>`,
   `.conf.backup.<conf>`, `.conf.restic-fleet`, and `RESTIC_FLEET_*` runtime context, plus built-in backup
   helpers, permission checks, hooks, notifications, and the `Home Assistant` `MQTT` discovery contract.
+- [JSON Output Schemas](docs/json-schemas.md) - exact payload schemas for `Home Assistant` `MQTT` discovery and
+  telemetry, internal lifecycle events, `synonotify` alerts, `--output json` output, and live backup stream filtering.
 - [Scheduler & Manifest Guide](docs/schedulers.md) - `.conf.restic-fleet` directives, `restic-fleet::job::*` flags,
   cache isolation, hardening and priority presets, dialect notes, `DESTDIR` staging, and staggered multi-host layouts.
 - [Official Restic Documentation](https://restic.readthedocs.io/en/stable/) - upstream guides for repository backends,

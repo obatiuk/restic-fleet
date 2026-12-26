@@ -61,7 +61,7 @@ require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Opt
 
 | Module                                        | Role & Lazy-Load Trigger                                                                                                                        |
 | :-------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/bin/restic-fleet` (`6322` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                   |
+| `src/bin/restic-fleet` (`6606` lines)         | Standalone CLI + core APIs + 8-slot lifecycle-hook registry + `help <ext>` dispatch (`restic-fleet::hook::*`)                                   |
 | `src/lib/extensions/nm-online.sh` (`179`)     | `REPO_PREFLIGHT_NM_ONLINE{,_ARGS}` (`phase::prereq`, `gate::host`, `nm-online::{help,inspect}`)                                                 |
 | `src/lib/extensions/mqtt.sh` (`1363` lines)   | Telemetry, `REPO_PREFLIGHT_MQTT`, `REPO_NOTIFY_MQTT_*` (`phase::{prereq,setup}`, `gate::online`, `on::{event,alert}`, `mqtt::{help,inspect}`)   |
 | `src/lib/extensions/hooks.sh` (`192` lines)   | Strictly `REPO_PREFLIGHT_CMD` / `REPO_POST_VERIFY_CMD` (`gate::custom`, `phase::verify`, `hooks::{help,inspect}`)                               |
@@ -227,7 +227,7 @@ single-message device discovery payloads under `homeassistant/device/`:
   Restic Backup: <conf>/<env>@<host>  (device id: restic-backup-<host>-<conf>-<env>, via_device ──► restic-repo-<env>)
     ├── .../config                            retained discovery payload (host-scoped to prevent fleet collisions)
     ├── .../state                             Running | Idle | Failure | Partial
-    ├── .../stats                             11-field merged backup summary + latest snapshot stats JSON
+    ├── .../stats                             merged backup summary + latest snapshot stats JSON (all upstream keys)
     └── .../next_start                        UTC ISO-8601 timestamp from `scheduler::next-run`, or literal `null`
 ```
 
@@ -235,8 +235,10 @@ single-message device discovery payloads under `homeassistant/device/`:
   line-oriented `jq` filter so multi-hour verbose progress streams consume constant memory while preserving `restic`'s
   pipeline exit status, then merges the final `summary` record with `restic --no-lock stats latest --json`.
   `_common::emit_event` feeds event `data` payloads over `stdin` (`< <(printf '%s' ...)`) so payloads larger than
-  `ARG_MAX` never fail `execve`. `restic-fleet stats` and `restic-fleet check` buffer and validate single-object JSON
-  in memory before opening a `mosquitto_pub` connection so slow remote scans never time out mid-publish.
+  `ARG_MAX` never fail `execve`. `restic-fleet stats` buffers and validates single-object JSON in memory before opening
+  a `mosquitto_pub` connection so slow remote scans never time out mid-publish, while `restic-fleet check` streams
+  `restic check --json` line-by-line via `_check::run_stream` (retaining only the last `summary` object and forwarding
+  non-`summary` lines to `stderr` only under `--restic-verbose`).
 - **Cross-manager `next_start` discovery**: `scheduler::next-run` queries both system and `--user` `systemd` managers
   for `restic-backup-*@<conf>-<env>.timer` (using `--output=json` on modern `Linux` with text fallback, and text
   `list-timers` on `Synology DSM`), returning the earliest upcoming UTC timestamp or empty output (published as JSON

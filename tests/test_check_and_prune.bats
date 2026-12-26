@@ -2547,3 +2547,178 @@ EOF
     refute_output --partial "NM_ONLINE:"
     refute_output --partial "NOTIFY_SEND:"
 }
+
+@test "check-prune: Verify exact literal compact JSON contract for check --output json and MQTT state" {
+    local _clean_exp='{"message_type":"summary","num_errors":0,"broken_packs":null,'
+    _clean_exp+='"suggest_repair_index":false,"suggest_prune":false,"last_checked":"2026-12-25T11:00:00Z"}'
+
+    # 1. Clean check with -v keeps stdout strictly compact literal JSON matching MQTT /state
+    run --separate-stderr _run_check \
+        REPO_MQTT_ENABLED="true" \
+        MOCK_DATE_UTC="2026-12-25T11:00:00Z" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json \
+        -v
+    assert_success
+    assert_stderr --partial "[restic] Running restic check"
+    assert_equal "${output}" "${_clean_exp}"
+    assert_equal "$(mock_mqtt_payload 3)" "${_clean_exp}"
+
+    # 2. Error summary preserves broken_packs array, booleans, integer num_errors, and adds last_checked
+    mock_reset_logs
+    local _err_in='{"message_type":"summary","num_errors":2,"broken_packs":["pack123","pack456"],'
+    _err_in+='"suggest_repair_index":true,"suggest_prune":true}'
+    local _err_exp='{"message_type":"summary","num_errors":2,"broken_packs":["pack123","pack456"],'
+    _err_exp+='"suggest_repair_index":true,"suggest_prune":true,"last_checked":"2026-12-25T11:05:00Z"}'
+    run --separate-stderr _run_check \
+        REPO_MQTT_ENABLED="true" \
+        MOCK_DATE_UTC="2026-12-25T11:05:00Z" \
+        MOCK_RESTIC_EXIT_CHECK=1 \
+        MOCK_RESTIC_STDOUT_CHECK="${_err_in}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output json \
+        -q
+    assert_failure 1
+    assert_equal "${output}" "${_err_exp}"
+    assert_equal "$(mock_mqtt_payload 3)" "${_err_exp}"
+
+    # 3. Missing summary object emits empty stdout under --output=json
+    mock_reset_logs
+    run --separate-stderr _run_check \
+        MOCK_RESTIC_EXIT_CHECK=0 \
+        MOCK_RESTIC_STDOUT_CHECK="no errors were found" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    assert_stderr --partial "Warning:"
+    refute_output
+}
+
+@test "check-prune: Verify check --restic-verbose streams non-summary lines to stderr and preserves JSON contract" {
+    local _check_stream="${CASE_DIR}/check-stream.txt"
+    local _summary='{"message_type":"summary","num_errors":0,"broken_packs":null,"suggest_repair_index":false,"suggest_prune":false}'
+    local _exp='{"message_type":"summary","num_errors":0,"broken_packs":null,"suggest_repair_index":false,"suggest_prune":false,"last_checked":"2026-12-26T01:00:00Z"}'
+    printf 'create exclusive lock for repository\n%s\n{"message_type":"status","info":"detail"}\nfinal-no-newline' \
+        "${_summary}" >"${_check_stream}"
+
+    # 1. --restic-verbose 2 streams non-summary lines (including final line without newline) to stderr only
+    run --separate-stderr _run_check \
+        REPO_MQTT_ENABLED="true" \
+        MOCK_DATE_UTC="2026-12-26T01:00:00Z" \
+        MOCK_RESTIC_STDOUT_CHECK_FILE="${_check_stream}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json \
+        --restic-verbose 2
+    assert_success
+    assert_equal "${output}" "${_exp}"
+    assert_equal "$(mock_mqtt_payload 3)" "${_exp}"
+    assert_stderr --partial "create exclusive lock for repository"
+    assert_stderr --partial '{"message_type":"status","info":"detail"}'
+    assert_stderr --partial "final-no-newline"
+    run grep '^RESTIC(check|' "${MOCK_LOG}"
+    assert_output --partial '[--json][--verbose=2]'
+
+    # 2. Repeated flags (last wins) + -q suppresses stderr streaming while still forwarding --verbose=1
+    mock_reset_logs
+    run --separate-stderr _run_check \
+        MOCK_DATE_UTC="2026-12-26T01:00:00Z" \
+        MOCK_RESTIC_STDOUT_CHECK_FILE="${_check_stream}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output json \
+        --restic-verbose 2 \
+        --restic-verbose=1 \
+        -q
+    assert_success
+    assert_equal "${output}" "${_exp}"
+    refute_stderr
+    run grep '^RESTIC(check|' "${MOCK_LOG}"
+    assert_output --partial '[--json][--verbose=1]'
+
+    # 3. Unset --restic-verbose drops non-summary lines and omits --verbose
+    mock_reset_logs
+    run --separate-stderr _run_check \
+        MOCK_DATE_UTC="2026-12-26T01:00:00Z" \
+        MOCK_RESTIC_STDOUT_CHECK_FILE="${_check_stream}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output=json
+    assert_success
+    assert_equal "${output}" "${_exp}"
+    refute_stderr
+    run grep -- '--verbose' "${MOCK_LOG}"
+    assert_failure 1
+
+    # 4. Exit 11 and non-zero exit 2 survive streaming identically
+    mock_reset_logs
+    run --separate-stderr _run_check \
+        MOCK_RESTIC_EXIT_CHECK=11 \
+        MOCK_RESTIC_STDOUT_CHECK_FILE="${_check_stream}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --restic-verbose 1
+    assert_failure 11
+    assert_stderr --partial "create exclusive lock for repository"
+    assert_stderr --partial "exit 11"
+
+    mock_reset_logs
+    run --separate-stderr _run_check \
+        MOCK_RESTIC_EXIT_CHECK=2 \
+        MOCK_RESTIC_STDOUT_CHECK_FILE="${_check_stream}" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --restic-verbose 2
+    assert_failure 2
+    assert_stderr --partial "final-no-newline"
+}
+
+@test "check-prune: Verify prune and copy forward --restic-verbose when set and omit when unset" {
+    cat >"${CASE_CFG}/.env.restic.source" <<'EOF'
+RESTIC_REPOSITORY="sftp:alice@backup.example.com:/srv/restic/source"
+RESTIC_PASSWORD="synthetic-source-password"
+EOF
+    chmod 0600 "${CASE_CFG}/.env.restic.source"
+
+    # prune live: --restic-verbose 2
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --restic-verbose 2
+    assert_success
+    run grep '^RESTIC(prune|' "${MOCK_LOG}"
+    assert_output --partial '[prune][--verbose=2]'
+
+    # prune --dry-run: --restic-verbose=1
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --dry-run \
+        --restic-verbose=1
+    assert_success
+    run grep '^RESTIC(prune|' "${MOCK_LOG}"
+    assert_output --partial '[--no-lock][prune][--dry-run][--verbose=1]'
+
+    # prune unset: no --verbose
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra"
+    assert_success
+    run grep -- '--verbose' "${MOCK_LOG}"
+    assert_failure 1
+
+    # copy live: --restic-verbose 1, then repeated =2 (last wins)
+    mock_reset_logs
+    run --separate-stderr _run_copy \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --from-env-file "${CASE_CFG}/.env.restic.source" \
+        --restic-verbose 1 \
+        --restic-verbose=2
+    assert_success
+    run grep '^RESTIC(copy|' "${MOCK_LOG}"
+    assert_output --partial '[copy][--verbose=2]'
+
+    # copy unset: no --verbose
+    mock_reset_logs
+    run --separate-stderr _run_copy \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --from-env-file "${CASE_CFG}/.env.restic.source"
+    assert_success
+    run grep -- '--verbose' "${MOCK_LOG}"
+    assert_failure 1
+}

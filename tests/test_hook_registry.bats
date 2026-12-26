@@ -276,3 +276,40 @@ EOF
         assert_stderr --partial "Invalid extension name in REPO_EXTENSIONS:"
     done
 }
+
+@test "hook-registry: Verify exact literal JSON envelope emitted by _common::emit_event" {
+    local _mock_bin="${BATS_TEST_TMPDIR}/event-bin"
+    mkdir -p "${_mock_bin}"
+    mock_install_hostname "${_mock_bin}"
+    write_exec "${_mock_bin}/date" <<'EOF'
+#!/usr/bin/env bash
+printf '2026-12-25T12:00:00Z\n'
+EOF
+
+    run --separate-stderr env \
+        PATH="${_mock_bin}:${PATH}" \
+        MOCK_HOSTNAME="myhost.example.com" \
+        RESTIC_FLEET_ENV_NAME="primary-infra" \
+        RESTIC_FLEET_CONF_NAME="srv" \
+        "${BASH}" -euo pipefail -c '
+            source "$1"
+            unset REPO_HOST_NAME
+            _RF_JOB_LABEL="Restic Backup: srv/primary-infra@myhost"
+            _capture() { printf "%s\n" "$1"; }
+            restic-fleet::hook::register on::event _capture
+            _common::emit_event state backup "{\"state\":\"Partial\",\"phase\":\"job\",\"scope\":\"backup\"}" 3
+            _common::emit_event next_run stats "{\"next_run\":null}"
+            _RF_DRY_RUN=1
+            _common::emit_event state backup "{\"state\":\"Running\",\"phase\":\"job\",\"scope\":\"backup\"}"
+        ' _ "${FLEET_BIN}"
+    assert_success
+    refute_stderr
+
+    local _exp1='{"type":"state","command":"backup","host":"myhost","env":"primary-infra","conf":"srv",'
+    _exp1+='"job_label":"Restic Backup: srv/primary-infra@myhost","exit_code":3,"timestamp":"2026-12-25T12:00:00Z",'
+    _exp1+='"data":{"state":"Partial","phase":"job","scope":"backup"}}'
+    local _exp2='{"type":"next_run","command":"stats","host":"myhost","env":"primary-infra","conf":"srv",'
+    _exp2+='"job_label":"Restic Backup: srv/primary-infra@myhost","exit_code":0,"timestamp":"2026-12-25T12:00:00Z",'
+    _exp2+='"data":{"next_run":null}}'
+    assert_output "$(printf '%s\n%s' "${_exp1}" "${_exp2}")"
+}

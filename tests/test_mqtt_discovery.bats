@@ -445,3 +445,318 @@ EOF
     _expected+="'configuration': 'home{\\x25y', 'environment': 'pri{\\x23z' } | tojson }}"
     assert_output "${_expected}"
 }
+
+@test "mqtt-discovery: Verify exact literal JSON schemas for repo and backup discovery configs" {
+    local _repo_out="${BATS_TEST_TMPDIR}/repo-exact.json"
+    local _bkp_out="${BATS_TEST_TMPDIR}/bkp-exact.json"
+
+    run --separate-stderr env \
+        PATH="${DISC_MOCK_BIN}:${PATH}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${BATS_TEST_TMPDIR}/no-dsm" \
+        MOCK_HOSTNAME="myhost.example.com" \
+        RESTIC_FLEET_CONF_NAME="srv" \
+        RESTIC_FLEET_ENV_NAME="cloud-infra" \
+        bash -euo pipefail -c '
+            unset REPO_HOST_NAME MQTT_ORIGIN_NAME
+            source "$1"
+            restic-fleet::mqtt::build-repo-discovery
+            restic-fleet::mqtt::build-backup-discovery
+            jq -cS . <<<"${HASS_RESTIC_REPOSITORY_DISCOVERY_PAYLOAD}" >"$2"
+            jq -cS . <<<"${HASS_RESTIC_BACKUP_DISCOVERY_PAYLOAD}" >"$3"
+        ' _ "${MQTT_LIB}" "${_repo_out}" "${_bkp_out}"
+    assert_success
+    refute_stderr
+
+    local _exp_repo _exp_bkp
+    _exp_repo="$(
+        jq -cS . <<'EOF'
+{
+  "device": {
+    "ids": "restic-repo-cloud-infra",
+    "name": "Restic Repository: cloud-infra"
+  },
+  "origin": {
+    "name": "systemd"
+  },
+  "state_topic": "homeassistant/device/restic-repo-cloud-infra/stats",
+  "components": {
+    "restic_repo_cloud_infra_total_size": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_total_size",
+      "name": "Total Size",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "GiB",
+      "device_class": "data_size",
+      "suggested_display_precision": 2,
+      "value_template": "{{ (value_json.total_size / 1073741824) | round(3) if value_json is defined and value_json.total_size is defined else none }}"
+    },
+    "restic_repo_cloud_infra_total_uncompressed_size": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_total_uncompressed_size",
+      "name": "Total Uncompressed Size",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "GiB",
+      "device_class": "data_size",
+      "suggested_display_precision": 2,
+      "icon": "mdi:database-sync",
+      "value_template": "{{ (value_json.total_uncompressed_size / 1073741824) | round(3) if value_json is defined and value_json.total_uncompressed_size is defined else none }}"
+    },
+    "restic_repo_cloud_infra_compression_ratio": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_compression_ratio",
+      "name": "Compression Ratio",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_ratio if value_json is defined and value_json.compression_ratio is defined else none }}"
+    },
+    "restic_repo_cloud_infra_compression_progress": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_compression_progress",
+      "name": "Compression Progress",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "%",
+      "icon": "mdi:progress-upload",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_progress if value_json is defined and value_json.compression_progress is defined else none }}"
+    },
+    "restic_repo_cloud_infra_compression_space_saving": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_compression_space_saving",
+      "name": "Compression Space Savings",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "%",
+      "icon": "mdi:percent-circle",
+      "suggested_display_precision": 2,
+      "value_template": "{{ value_json.compression_space_saving if value_json is defined and value_json.compression_space_saving is defined else none }}"
+    },
+    "restic_repo_cloud_infra_total_blob_count": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_total_blob_count",
+      "name": "Total Blob Count",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:database-settings",
+      "value_template": "{{ value_json.total_blob_count if value_json is defined and value_json.total_blob_count is defined else none }}"
+    },
+    "restic_repo_cloud_infra_snapshots_count": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_snapshots_count",
+      "name": "Snapshots Count",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:history",
+      "value_template": "{{ value_json.snapshots_count if value_json is defined and value_json.snapshots_count is defined else none }}"
+    },
+    "restic_repo_cloud_infra_num_errors": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_num_errors",
+      "name": "Number Of Errors",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:alert-circle",
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/state",
+      "value_template": "{{ value_json.num_errors if value_json is defined and value_json.num_errors is defined else none }}"
+    },
+    "restic_repo_cloud_infra_suggest_repair_index": {
+      "platform": "binary_sensor",
+      "unique_id": "restic_repo_cloud_infra_suggest_repair_index",
+      "name": "Index Repair Suggested",
+      "device_class": "problem",
+      "payload_on": true,
+      "payload_off": false,
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/state",
+      "value_template": "{{ value_json.suggest_repair_index if value_json is defined and value_json.suggest_repair_index is defined else none }}"
+    },
+    "restic_repo_cloud_infra_suggest_prune": {
+      "platform": "binary_sensor",
+      "unique_id": "restic_repo_cloud_infra_suggest_prune",
+      "name": "Pruning Suggested",
+      "device_class": "problem",
+      "payload_on": true,
+      "payload_off": false,
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/state",
+      "value_template": "{{ value_json.suggest_prune if value_json is defined and value_json.suggest_prune is defined else none }}"
+    },
+    "restic_repo_cloud_infra_last_checked": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_last_checked",
+      "name": "Last Checked",
+      "device_class": "timestamp",
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/state",
+      "value_template": "{{ value_json.last_checked if value_json is defined and value_json.last_checked is defined else none }}"
+    },
+    "restic_repo_cloud_infra_check_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_check_state",
+      "name": "Check State",
+      "device_class": "enum",
+      "options": ["Running", "Idle", "Failure", "Skipped"],
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/check_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    },
+    "restic_repo_cloud_infra_stats_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_stats_state",
+      "name": "Stats State",
+      "device_class": "enum",
+      "options": ["Running", "Idle", "Failure", "Skipped"],
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/stats_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    },
+    "restic_repo_cloud_infra_prune_state": {
+      "platform": "sensor",
+      "unique_id": "restic_repo_cloud_infra_prune_state",
+      "name": "Prune State",
+      "device_class": "enum",
+      "options": ["Running", "Idle", "Failure", "Skipped"],
+      "state_topic": "homeassistant/device/restic-repo-cloud-infra/prune_state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}"
+    }
+  }
+}
+EOF
+    )"
+    assert_equal "$(cat "${_repo_out}")" "${_exp_repo}"
+
+    _exp_bkp="$(
+        jq -cS . <<'EOF'
+{
+  "device": {
+    "ids": "restic-backup-myhost-srv-cloud-infra",
+    "name": "Restic Backup: srv/cloud-infra@myhost",
+    "via_device": "restic-repo-cloud-infra"
+  },
+  "origin": {
+    "name": "systemd"
+  },
+  "state_topic": "homeassistant/device/restic-backup-myhost-srv-cloud-infra/stats",
+  "components": {
+    "restic_backup_myhost_srv_cloud_infra_last_backup_start": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_last_backup_start",
+      "name": "Last Backup Start",
+      "device_class": "timestamp",
+      "value_template": "{{ value_json.backup_start if value_json is defined and value_json.backup_start is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_last_backup_end": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_last_backup_end",
+      "name": "Last Backup End",
+      "device_class": "timestamp",
+      "value_template": "{{ value_json.backup_end if value_json is defined and value_json.backup_end is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_files_new": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_files_new",
+      "name": "New Files",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:file-upload",
+      "value_template": "{{ value_json.files_new if value_json is defined and value_json.files_new is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_files_changed": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_files_changed",
+      "name": "Changed Files",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:file-edit",
+      "value_template": "{{ value_json.files_changed if value_json is defined and value_json.files_changed is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_files_unmodified": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_files_unmodified",
+      "name": "Unmodified Files",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:file-check",
+      "value_template": "{{ value_json.files_unmodified if value_json is defined and value_json.files_unmodified is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_total_files_processed": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_total_files_processed",
+      "name": "Total Files Processed",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:file-find",
+      "value_template": "{{ value_json.total_files_processed if value_json is defined and value_json.total_files_processed is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_total_file_count": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_total_file_count",
+      "name": "Total File Count",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:file-multiple",
+      "value_template": "{{ value_json.total_file_count if value_json is defined and value_json.total_file_count is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_dirs_new": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_dirs_new",
+      "name": "New Directories",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:folder-upload",
+      "value_template": "{{ value_json.dirs_new if value_json is defined and value_json.dirs_new is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_dirs_changed": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_dirs_changed",
+      "name": "Changed Directories",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:folder-edit",
+      "value_template": "{{ value_json.dirs_changed if value_json is defined and value_json.dirs_changed is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_dirs_unmodified": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_dirs_unmodified",
+      "name": "Unmodified Directories",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "icon": "mdi:folder-check",
+      "value_template": "{{ value_json.dirs_unmodified if value_json is defined and value_json.dirs_unmodified is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_total_size": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_total_size",
+      "name": "Total Size",
+      "entity_category": "diagnostic",
+      "state_class": "measurement",
+      "unit_of_measurement": "GiB",
+      "device_class": "data_size",
+      "suggested_display_precision": 2,
+      "value_template": "{{ (value_json.total_size / 1073741824) | round(3) if value_json is defined and value_json.total_size is defined else none }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_backup_state": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_backup_state",
+      "name": "Backup State",
+      "device_class": "enum",
+      "options": ["Running", "Idle", "Failure", "Partial"],
+      "state_topic": "homeassistant/device/restic-backup-myhost-srv-cloud-infra/state",
+      "value_template": "{{ value_json.state if value_json is defined and value_json.state is defined else none }}",
+      "json_attributes_topic": "homeassistant/device/restic-backup-myhost-srv-cloud-infra/state",
+      "json_attributes_template": "{{ { 'hostname': 'myhost', 'configuration': 'srv', 'environment': 'cloud-infra' } | tojson }}"
+    },
+    "restic_backup_myhost_srv_cloud_infra_next_backup_start": {
+      "platform": "sensor",
+      "unique_id": "restic_backup_myhost_srv_cloud_infra_next_backup_start",
+      "name": "Next Backup Start",
+      "device_class": "timestamp",
+      "icon": "mdi:calendar-clock",
+      "state_topic": "homeassistant/device/restic-backup-myhost-srv-cloud-infra/next_start",
+      "value_template": "{{ value if value is defined and value != 'null' else none }}"
+    }
+  }
+}
+EOF
+    )"
+    assert_equal "$(cat "${_bkp_out}")" "${_exp_bkp}"
+}

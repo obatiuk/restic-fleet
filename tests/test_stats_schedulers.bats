@@ -1507,3 +1507,19 @@ EOF
     assert_stderr --partial "[core] Finished stats"
     assert_equal "$(jq -er '.total_size' <<<"${output}")" "10737418240"
 }
+
+@test "stats-schedulers: Verify exact literal compact JSON contract for 7-field stats stdout and MQTT payload" {
+    _setup_stats_case
+    local _exp='{"total_size":10737418240,"total_uncompressed_size":15032385536,'
+    _exp+='"compression_ratio":1.4,"compression_progress":100,"compression_space_saving":28.57,'
+    _exp+='"total_blob_count":4567,"snapshots_count":12}'
+
+    run --separate-stderr _run_stats \
+        REPO_MQTT_ENABLED="true" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --output json
+    assert_success
+    refute_stderr
+    assert_equal "${output}" "${_exp}"
+    assert_equal "$(mock_mqtt_payload 3)" "${_exp}"
+}

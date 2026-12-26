@@ -4255,6 +4255,76 @@ EOF
     ' <<<"${output}" >/dev/null
 }
 
+@test "manage-units: Verify exact literal JSON schemas and key sets for all 7 subcommands" {
+    local _unit_dir="${CASE_DIR}/exact-units"
+    local _out="${CASE_DIR}/exact-out"
+    local _stage="${CASE_DIR}/exact-stage"
+    local _prefix="${CASE_DIR}/exact-prefix"
+    local _manifest="${_unit_dir}/.restic-fleet.manifest"
+    mkdir -p "${_prefix}/bin"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${_prefix}/bin/restic-fleet"
+    chmod 0755 "${_prefix}/bin/restic-fleet"
+
+    cat >"${CASE_DIR}/exact.conf" <<EOF
+SCHED_BACKEND="systemd-user"
+SCHED_CONFIG_DIR="/home/alice/.config/restic"
+SCHED_UNIT_DIR="${_unit_dir}"
+restic-fleet::job::backup --schedule daily --instance home-primary --calendar daily
+EOF
+
+    local _files='["restic-backup-daily@.timer","restic-backup@.service","restic-stats@.service"]'
+
+    run --separate-stderr _run_manage render --output json --config "${CASE_DIR}/exact.conf" --output-dir "${_out}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"render\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"output_dir\":\"${_out}\",\"rendered\":3,\"files\":${_files}}"
+
+    run --separate-stderr _run_manage install --output json --config "${CASE_DIR}/exact.conf" --prefix "${_prefix}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"install\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"manifest\":\"${_manifest}\",\"destdir\":\"\",\"changed\":true,\"installed\":3,\"removed\":0,\"unchanged\":0,\"manifest_updated\":true,\"reloaded\":true,\"installed_files\":${_files},\"removed_files\":[]}"
+
+    run --separate-stderr _run_manage enable --output json --config "${CASE_DIR}/exact.conf"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"enable\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"skipped\":false,\"jobs\":1}"
+
+    run --separate-stderr _run_manage enable --output json --config "${CASE_DIR}/exact.conf" --destdir "${_stage}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"enable\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_stage}${_unit_dir}\",\"destdir\":\"${_stage}\",\"skipped\":true,\"reason\":\"destdir\",\"jobs\":1}"
+
+    run --separate-stderr _run_manage disable --output json --config "${CASE_DIR}/exact.conf" --destdir "${_stage}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"disable\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_stage}${_unit_dir}\",\"destdir\":\"${_stage}\",\"skipped\":true,\"reason\":\"destdir\",\"jobs\":1}"
+
+    run --separate-stderr _run_manage disable --output json --config "${CASE_DIR}/exact.conf"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"disable\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"skipped\":false,\"jobs\":1}"
+
+    run --separate-stderr _run_manage MOCK_SYSTEMCTL_STDOUT="active" status --output json --config "${CASE_DIR}/exact.conf"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"status\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"skipped\":false,\"jobs\":1,\"exit_code\":0,\"output\":\"active\"}"
+
+    run --separate-stderr _run_manage status --output json --config "${CASE_DIR}/exact.conf" --destdir "${_stage}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"status\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_stage}${_unit_dir}\",\"destdir\":\"${_stage}\",\"skipped\":true,\"reason\":\"destdir\",\"jobs\":1,\"output\":\"\"}"
+
+    run --separate-stderr _run_manage check --output json --config "${CASE_DIR}/exact.conf" --prefix "${_prefix}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"check\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"manifest\":\"${_manifest}\",\"unit_count\":3,\"errors\":[]}"
+
+    run --separate-stderr _run_manage uninstall --output json --config "${CASE_DIR}/exact.conf" --prefix "${_prefix}"
+    assert_success
+    assert_equal "${output}" \
+        "{\"command\":\"uninstall\",\"ok\":true,\"backend\":\"systemd-user\",\"unit_dir\":\"${_unit_dir}\",\"manifest\":\"${_manifest}\",\"destdir\":\"\",\"removed\":3,\"manifest_removed\":true,\"reloaded\":true,\"removed_files\":${_files}}"
+}
+
 @test "manage-units: Verify DSL options and SCHED_ENVIRONMENT reject CR and LF characters" {
     # 1. Single-line DSL option containing newline or carriage return is rejected
     cat >"${CASE_DIR}/dsl-nl.conf" <<'EOF'

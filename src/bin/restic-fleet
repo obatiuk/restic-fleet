@@ -86,6 +86,10 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         RESTIC_CMD=()
     fi
     _RESTIC_CMD_SOURCE=""
+    unset _RF_DISABLED_EXTS _RF_DISABLE_ALL_EXTS _RF_RESTIC_VERBOSE
+    _RF_DISABLED_EXTS=()
+    _RF_DISABLE_ALL_EXTS=0
+    _RF_RESTIC_VERBOSE=""
 
     # Write an error line prefixed with "ERROR: " to stderr.
     # Forces IFS=' ' so "$*" joins arguments with single spaces regardless of the
@@ -1015,6 +1019,78 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
         readlink -f -- "${target}"
     }
 
+    # Return 0 when $1 matches any subsequent argument verbatim.
+    _common::array_contains() {
+        local _needle="${1:-}"
+        local _item=""
+        shift || return 1
+        for _item in "$@"; do
+            if [[ "${_item}" == "${_needle}" ]]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    # Validate and record a CLI-only --disable-extension value (deduplicated).
+    # Arguments:
+    #   $1  Remaining argument count ($#) including the flag itself.
+    #   $2  Candidate extension name or "all".
+    _common::parse_disable_extension() {
+        local LC_ALL=C
+        local _argc="$1"
+        local _name="${2:-}"
+
+        restic-fleet::common::require-opt-value "--disable-extension" "${_argc}" "${_name}" \
+            "an extension name or 'all'" || return 1
+
+        if [[ "${_name}" == "all" ]]; then
+            _RF_DISABLE_ALL_EXTS=1
+            return 0
+        fi
+        if [[ ! "${_name}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+            restic-fleet::common::err \
+                "Invalid extension name for --disable-extension: ${_name}" \
+                "(expected 'all' or ^[a-z0-9][a-z0-9_-]*$)."
+            return 1
+        fi
+        if _common::array_contains "${_name}" ${_RF_DISABLED_EXTS[@]+"${_RF_DISABLED_EXTS[@]}"}; then
+            return 0
+        fi
+        _RF_DISABLED_EXTS+=("${_name}")
+    }
+
+    # Validate and record a CLI-only --restic-verbose level (1 or 2).
+    # Arguments:
+    #   $1  Remaining argument count ($#) including the flag itself.
+    #   $2  Candidate verbosity level (must be literally "1" or "2").
+    _common::parse_restic_verbose() {
+        local _argc="$1"
+        local _level="${2:-}"
+
+        restic-fleet::common::require-opt-value "--restic-verbose" "${_argc}" "${_level}" \
+            "a level (1 or 2)" || return 1
+
+        case "${_level}" in
+            1 | 2)
+                _RF_RESTIC_VERBOSE="${_level}"
+                ;;
+            *)
+                restic-fleet::common::err \
+                    "Invalid --restic-verbose level: ${_level} (expected 1 or 2)."
+                return 1
+                ;;
+        esac
+    }
+
+    # Return 0 when extension $1 is disabled via CLI --disable-extension.
+    _common::is_ext_disabled() {
+        if [[ "${_RF_DISABLE_ALL_EXTS:-0}" -eq 1 ]]; then
+            return 0
+        fi
+        _common::array_contains "${1:-}" ${_RF_DISABLED_EXTS[@]+"${_RF_DISABLED_EXTS[@]}"}
+    }
+
     # Load enabled optional extensions in order and fail closed if missing.
     # When REPO_EXTENSIONS is set, sources those named extensions in order.
     # Otherwise selects extensions from existing opt-in config variables in
@@ -1022,18 +1098,34 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     # Globals:
     #   REPO_EXTENSIONS, REPO_PREFLIGHT_NM_ONLINE, REPO_PREFLIGHT_CMD,
     #   REPO_POST_VERIFY_CMD, REPO_PREFLIGHT_MQTT, REPO_MQTT_ENABLED,
-    #   REPO_NOTIFY_BACKENDS.
+    #   REPO_NOTIFY_BACKENDS, _RF_DISABLED_EXTS, _RF_DISABLE_ALL_EXTS.
     # Arguments:
     #   $1  Directory containing optional extension libraries (*.sh).
-    #   $2  Optional "--with-post-verify" flag for commands invoking phase::verify.
+    #   $@  Optional "--with-post-verify" (commands invoking phase::verify) and
+    #       "--with-scheduler" (linked stats runs handling scheduler.sh).
     _common::load_optional_libs() {
+        local LC_ALL=C
         local lib_dir="$1"
+        shift
         local with_post_verify=0
+        local with_scheduler=0
         local -a _wanted_exts=()
         local -a _loaded_exts=()
+        local -a _skipped_exts=()
 
-        if [[ "${2:-}" == "--with-post-verify" ]]; then
-            with_post_verify=1
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --with-post-verify) with_post_verify=1 ;;
+                --with-scheduler) with_scheduler=1 ;;
+            esac
+            shift
+        done
+
+        if [[ "${_RF_DISABLE_ALL_EXTS:-0}" -eq 1 ]]; then
+            restic-fleet::common::warn \
+                "All extensions are disabled for this run (--disable-extension all)."
+            restic-fleet::common::log-verbose "extensions loaded: none (disabled: all)"
+            return 0
         fi
 
         if [[ -n "${REPO_EXTENSIONS:-}" ]]; then
@@ -1069,11 +1161,17 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             fi
         fi
 
-        local _ext="" _loaded_list=""
+        local _ext="" _loaded_list="" _disabled_list="" _skipped_list=""
         for _ext in ${_wanted_exts[@]+"${_wanted_exts[@]}"}; do
             if [[ ! "${_ext}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
                 restic-fleet::common::err "Invalid extension name in REPO_EXTENSIONS: ${_ext}"
                 return 1
+            fi
+            if _common::is_ext_disabled "${_ext}"; then
+                if ! _common::array_contains "${_ext}" ${_skipped_exts[@]+"${_skipped_exts[@]}"}; then
+                    _skipped_exts+=("${_ext}")
+                fi
+                continue
             fi
             if [[ -z "${lib_dir}" || ! -f "${lib_dir}/${_ext}.sh" ]]; then
                 restic-fleet::common::err \
@@ -1085,10 +1183,37 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
             _loaded_exts+=("${_ext}")
         done
 
+        if [[ "${#_skipped_exts[@]}" -eq 1 ]]; then
+            restic-fleet::common::warn "Extension '${_skipped_exts[0]}' is disabled for this run."
+        elif [[ "${#_skipped_exts[@]}" -gt 1 ]]; then
+            for _ext in "${_skipped_exts[@]}"; do
+                _skipped_list="${_skipped_list:+${_skipped_list}, }${_ext}"
+            done
+            restic-fleet::common::warn "Extensions disabled for this run: ${_skipped_list}."
+        fi
+
+        for _ext in ${_RF_DISABLED_EXTS[@]+"${_RF_DISABLED_EXTS[@]}"}; do
+            if [[ "${_ext}" == "scheduler" && "${with_scheduler}" -eq 1 ]]; then
+                continue
+            fi
+            if ! _common::array_contains "${_ext}" ${_skipped_exts[@]+"${_skipped_exts[@]}"}; then
+                restic-fleet::common::log-verbose \
+                    "disabled extension '${_ext}' was not enabled for this run"
+            fi
+        done
+
         for _ext in ${_loaded_exts[@]+"${_loaded_exts[@]}"}; do
             _loaded_list="${_loaded_list:+${_loaded_list}, }${_ext}"
         done
-        restic-fleet::common::log-verbose "extensions loaded: ${_loaded_list:-none}"
+        for _ext in ${_RF_DISABLED_EXTS[@]+"${_RF_DISABLED_EXTS[@]}"}; do
+            _disabled_list="${_disabled_list:+${_disabled_list}, }${_ext}"
+        done
+        if [[ -n "${_disabled_list}" ]]; then
+            restic-fleet::common::log-verbose \
+                "extensions loaded: ${_loaded_list:-none} (disabled: ${_disabled_list})"
+        else
+            restic-fleet::common::log-verbose "extensions loaded: ${_loaded_list:-none}"
+        fi
     }
 
     # Build and dispatch a compact structured JSON event to on::event callbacks.
@@ -1245,7 +1370,7 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     _common::close_lock_fd_in_child() {
         if [[ -n "${RESTIC_LOCK_FD:-}" && "${RESTIC_LOCK_FD}" =~ ^[0-9]+$ ]]; then
             local _rf_parent_fd="${RESTIC_LOCK_FD}"
-            exec {_rf_parent_fd}>&- 2>/dev/null || true
+            { exec {_rf_parent_fd}>&-; } 2>/dev/null || true
         fi
         unset -v RESTIC_LOCK_FD _RESTIC_LOCK_OWNER_PID _RESTIC_UNLOCK_ARMED
     }
@@ -3602,6 +3727,10 @@ _runner::reset_state() {
     _RF_COPY_TAGS=()
     _RF_COPY_HOSTS=()
     _RF_COPY_EXTRA_ARGS=()
+    unset _RF_DISABLED_EXTS _RF_DISABLE_ALL_EXTS _RF_RESTIC_VERBOSE
+    _RF_DISABLED_EXTS=()
+    _RF_DISABLE_ALL_EXTS=0
+    _RF_RESTIC_VERBOSE=""
 }
 
 # Validate --output mode ('human' or 'json') and assign _RF_OUTPUT_MODE.
@@ -3724,12 +3853,22 @@ _runner::run_internal_stats() {
     fi
 
     local _stats_exit=0
+    local -a _disable_args=()
+    if [[ "${_RF_DISABLE_ALL_EXTS:-0}" -eq 1 ]]; then
+        _disable_args=(--disable-extension all)
+    else
+        local _dext=""
+        for _dext in ${_RF_DISABLED_EXTS[@]+"${_RF_DISABLED_EXTS[@]}"}; do
+            _disable_args+=(--disable-extension "${_dext}")
+        done
+    fi
     (
         trap - EXIT INT TERM HUP
         if [[ -n "${RESTIC_LOCK_FD:-}" && "${RESTIC_LOCK_FD}" =~ ^[0-9]+$ ]]; then
             local _parent_fd="${RESTIC_LOCK_FD}"
             # Close inherited FD copy without flock -u so the parent lock stays held.
-            exec {_parent_fd}>&- 2>/dev/null || true
+            # Brace-wrap 2>/dev/null so bare exec does not silence child stderr.
+            { exec {_parent_fd}>&-; } 2>/dev/null || true
         fi
         if [[ "${_clear_from_env}" -eq 1 ]]; then
             unset RESTIC_FROM_REPOSITORY RESTIC_FROM_PASSWORD RESTIC_FROM_PASSWORD_FILE \
@@ -3737,8 +3876,9 @@ _runner::run_internal_stats() {
         fi
         unset RESTIC_LOCK_FD _RESTIC_LOCK_OWNER_PID _RESTIC_UNLOCK_ARMED \
             _RESTIC_FLEET_HOOKS_LOADED _RESTIC_FLEET_MQTT_LOADED \
-            _RESTIC_FLEET_NOTIFY_LOADED _RESTIC_FLEET_SCHEDULER_LOADED
-        exec "${BASH:-bash}" "${_self_bin}" stats "$@"
+            _RESTIC_FLEET_NOTIFY_LOADED _RESTIC_FLEET_SCHEDULER_LOADED \
+            _RF_DISABLED_EXTS _RF_DISABLE_ALL_EXTS _RF_RESTIC_VERBOSE
+        exec "${BASH:-bash}" "${_self_bin}" stats "$@" ${_disable_args[@]+"${_disable_args[@]}"}
     ) || _stats_exit=$?
 
     if [[ "${_stats_exit}" -ne 0 ]]; then
@@ -3899,6 +4039,8 @@ Options:
   --prune-mode <mode>         Retention action after backup: forget, forget-prune, or none
                               (overrides BACKUP_PRUNE_MODE; default: none)
   --with-stats                Run repository stats refresh after backup, retention, and verification succeed
+  --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic backup and stream verbose_status to stderr
   -n, --dry-run               Preview backup and retention without writing, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
@@ -3974,11 +4116,18 @@ _backup::progress_enabled() {
         }'
 }
 
-# Stream restic backup --json, writing formatted status lines to stderr live
-# while passing only summary JSON objects to stdout for constant-memory capture.
+# Stream restic backup --json, writing formatted status and verbose_status lines
+# to stderr live while passing only summary JSON objects to stdout.
 _backup::run_with_progress() {
     local _retry_lock="$1"
+    local _want_progress="${2:-1}"
+    local _want_verbose="${3:-0}"
     local _rf_line=""
+    local -a _backup_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json)
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+        _backup_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+    fi
+    _backup_cmd+=("${_RF_BACKUP_ARGS[@]}")
     # shellcheck disable=SC2016
     local _jq_filter='
         def fmt_bytes_short:
@@ -4041,21 +4190,49 @@ _backup::run_with_progress() {
                     "ETA " + (.seconds_remaining | fmt_dur)
                  else empty end)
             ] | join(" | ");
+        def fmt_verbose:
+            (if (.action | type) == "string" and .action != "" then .action else "event" end) as $action
+            | (if (.item | type) == "string" then .item else "" end) as $item
+            | (if $action == "scan_finished" and $item == "" then
+                "verbose: scan_finished ("
+                    + (if (.total_files | type) == "number" then "\(.total_files) files" else "0 files" end)
+                    + (if (.data_size | type) == "number" then ", " + (.data_size | fmt_bytes_short) else "" end)
+                    + ")"
+              elif $item != "" then
+                "verbose: \($action) \($item)"
+              else
+                "verbose: \($action)"
+              end)
+            | gsub("\r"; "\\r")
+            | gsub("\n"; "\\n");
         fromjson?
         | select(type == "object")
         | if .message_type == "summary" then "S:" + tojson
-          elif .message_type == "status" then "P:" + fmt_status
+          elif $want_progress == 1 and .message_type == "status" then "P:" + fmt_status
+          elif $want_verbose == 1 and .message_type == "verbose_status" then "V:" + fmt_verbose
           else empty end
     '
 
     (
         set -o pipefail
-        _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json "${_RF_BACKUP_ARGS[@]}" |
-            jq --unbuffered -rR "${_jq_filter}" |
-            while IFS= read -r _rf_line; do
+        _common::run_restic "${_backup_cmd[@]}" |
+            jq --unbuffered -rR \
+                --argjson want_progress "${_want_progress}" \
+                --argjson want_verbose "${_want_verbose}" \
+                "${_jq_filter}" |
+            while IFS= read -r _rf_line || [[ -n "${_rf_line}" ]]; do
                 case "${_rf_line}" in
                     S:*) printf '%s\n' "${_rf_line#S:}" ;;
-                    P:*) printf '%s\n' "${_rf_line#P:}" >&2 ;;
+                    P:*)
+                        if [[ "${_want_progress}" -eq 1 ]]; then
+                            printf '%s\n' "${_rf_line#P:}" >&2
+                        fi
+                        ;;
+                    V:*)
+                        if [[ "${_want_verbose}" -eq 1 ]]; then
+                            printf '%s\n' "${_rf_line#V:}" >&2
+                        fi
+                        ;;
                 esac
             done
     )
@@ -4094,11 +4271,16 @@ _backup::run() {
     local -a _snapshot_ids=() _stats_cmd_args=()
 
     if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
+        local -a _dry_verbose_args=()
+        if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+            _dry_verbose_args=("--verbose=${_RF_RESTIC_VERBOSE}")
+        fi
         restic-fleet::common::info \
             "Dry-run mode enabled: no repository changes, post-verify hooks, notifications," \
             "or MQTT messages will be sent."
         restic-fleet::common::log-verbose --scope restic "Running restic backup --dry-run for ${_RF_JOB_LABEL}..."
-        _backup::run_dry_step backup --dry-run "${_RF_BACKUP_ARGS[@]}" || _backup_exit=$?
+        _backup::run_dry_step backup --dry-run \
+            ${_dry_verbose_args[@]+"${_dry_verbose_args[@]}"} "${_RF_BACKUP_ARGS[@]}" || _backup_exit=$?
         if [[ "${_backup_exit}" -eq 3 ]]; then
             _backup_partial=1
             restic-fleet::common::warn \
@@ -4116,7 +4298,9 @@ _backup::run() {
                 restic-fleet::common::info \
                     "Note: forget --dry-run previews against existing snapshots only (no new snapshot was created)."
                 restic-fleet::common::log-verbose --scope restic "Running retention preview (forget --dry-run)..."
-                _backup::run_dry_step forget --dry-run ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || _forget_exit=$?
+                _backup::run_dry_step forget --dry-run \
+                    ${_dry_verbose_args[@]+"${_dry_verbose_args[@]}"} \
+                    ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || _forget_exit=$?
                 if [[ "${_forget_exit}" -ne 0 ]]; then
                     _backup::log_step_nonzero "Restic forget dry-run" "${_forget_exit}"
                     return "${_forget_exit}"
@@ -4128,6 +4312,7 @@ _backup::run() {
                     "Note: forget --prune --dry-run previews against existing snapshots only (no new snapshot was created)."
                 restic-fleet::common::log-verbose --scope restic "Running retention preview (forget --prune --dry-run)..."
                 _backup::run_dry_step forget --prune --dry-run \
+                    ${_dry_verbose_args[@]+"${_dry_verbose_args[@]}"} \
                     ${_RF_FORGET_ARGS[@]+"${_RF_FORGET_ARGS[@]}"} || _forget_exit=$?
                 if [[ "${_forget_exit}" -ne 0 ]]; then
                     _backup::log_step_nonzero "Restic forget --prune dry-run" "${_forget_exit}"
@@ -4155,13 +4340,29 @@ _backup::run() {
 
     # Stream-filter JSON stdout in constant memory so failed runs never publish partial telemetry.
     restic-fleet::common::log-verbose --scope restic "Running restic backup for ${_RF_JOB_LABEL}..."
+    local _want_progress=0 _want_verbose=0
     if _backup::progress_enabled; then
-        _backup_summary_json="$(_backup::run_with_progress "${_retry_lock}")" || _backup_exit=$?
-    else
+        _want_progress=1
+    fi
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" && "${RESTIC_FLEET_QUIET:-0}" != "1" ]]; then
+        _want_verbose=1
+    fi
+    if [[ "${_want_progress}" -eq 1 || "${_want_verbose}" -eq 1 ]]; then
         _backup_summary_json="$(
-            _common::run_restic "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json \
-                "${_RF_BACKUP_ARGS[@]}" |
-                jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
+            _backup::run_with_progress "${_retry_lock}" "${_want_progress}" "${_want_verbose}"
+        )" || _backup_exit=$?
+    else
+        local -a _backup_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" backup --json)
+        if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+            _backup_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+        fi
+        _backup_cmd+=("${_RF_BACKUP_ARGS[@]}")
+        _backup_summary_json="$(
+            (
+                set -o pipefail
+                _common::run_restic "${_backup_cmd[@]}" |
+                    jq -cR 'fromjson? | select(type == "object" and .message_type == "summary")'
+            )
         )" || _backup_exit=$?
     fi
     if [[ "${_backup_exit}" -eq 3 ]]; then
@@ -4318,7 +4519,8 @@ _backup::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --prune-mode=* | --instance=* | --config-dir=* | --env-file=* | --conf-file=* | --backup-conf-name=*)
+            --prune-mode=* | --instance=* | --config-dir=* | --env-file=* | --conf-file=* | --backup-conf-name=* | \
+                --disable-extension=* | --restic-verbose=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -4346,6 +4548,14 @@ _backup::cmd() {
             --with-stats)
                 _RF_WITH_STATS=1
                 shift
+                ;;
+            --disable-extension)
+                _common::parse_disable_extension "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            --restic-verbose)
+                _common::parse_restic_verbose "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --prune-mode)
                 restic-fleet::common::require-opt-value "$1" "$#" "${2:-}" \
@@ -4426,15 +4636,18 @@ _check::usage() {
     cat <<'EOF'
 Usage: restic-fleet check --env-file <path> [options]
 
-Run a locked Restic repository integrity check with buffered JSON summary
-parsing, exit-11-safe lock handling, and optional Home Assistant MQTT
-discovery and state reporting.
+Run a locked Restic repository integrity check with line-by-line streaming JSON
+summary parsing (retaining only the last summary line and streaming non-summary
+lines to stderr under --restic-verbose), exit-11-safe lock handling, and
+optional Home Assistant MQTT discovery and state reporting.
 
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --subset <size|none>        Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
                               to omit; overrides REPO_CHECK_SUBSET; default: 1G)
   --output <mode>             Output format: human (default) or json
+  --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic check and stream extra lines to stderr
   -q, --quiet                 Suppress informational output, warnings, and human summaries (keep errors and JSON)
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -4502,24 +4715,43 @@ _check::format_human() {
     fi
 }
 
-# Extract the last JSON summary object from restic check output, ignoring noise lines.
-_check::extract_summary() {
-    local _raw_output="${1:-}"
-    local _summary=""
-
-    if [[ -z "${_raw_output}" ]]; then
-        return 0
+# Stream restic check --json, emitting summary JSON objects to stdout (S:)
+# and forwarding non-summary lines to stderr (L:) only when --restic-verbose
+# is active and quiet mode is off.
+_check::run_stream() {
+    local _want_verbose=0
+    local _rf_line=""
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" && "${RESTIC_FLEET_QUIET:-0}" != "1" ]]; then
+        _want_verbose=1
     fi
+    # shellcheck disable=SC2016
+    local _jq_filter='
+        . as $raw
+        | (try fromjson catch null) as $obj
+        | if ($obj | type) == "object" and $obj.message_type == "summary" then
+            "S:" + ($obj | tojson)
+          elif $raw != "" then
+            "L:" + $raw
+          else
+            empty
+          end
+    '
 
-    _summary="$(
-        jq -Rsc \
-            '[split("\n")[] | fromjson? | select(type == "object" and .message_type == "summary")] | last // empty' \
-            <<<"${_raw_output}" 2>/dev/null
-    )" || _summary=""
-
-    if [[ -n "${_summary}" ]]; then
-        printf '%s\n' "${_summary}"
-    fi
+    (
+        set -o pipefail
+        _common::run_restic "$@" |
+            jq --unbuffered -rR "${_jq_filter}" |
+            while IFS= read -r _rf_line || [[ -n "${_rf_line}" ]]; do
+                case "${_rf_line}" in
+                    S:*) printf '%s\n' "${_rf_line#S:}" ;;
+                    L:*)
+                        if [[ "${_want_verbose}" -eq 1 ]]; then
+                            printf '%s\n' "${_rf_line#L:}" >&2
+                        fi
+                        ;;
+                esac
+            done
+    )
 }
 
 # Exit callback invoked by lock::on_exit inside the check locked subshell.
@@ -4547,7 +4779,7 @@ _check::on_exit() {
 # shellcheck disable=SC2329
 _check::run() {
     local _retry_lock="${REPO_RETRY_LOCK:-30m}"
-    local _check_stdout="" _summary_json="" _checked_at="" _enriched_json=""
+    local _summary_json="" _checked_at="" _enriched_json=""
     local _parsed_errors=0 _check_exit=0 _publish_exit=0
     local -a _check_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" check)
 
@@ -4557,12 +4789,16 @@ _check::run() {
     if [[ -n "${_RF_CHECK_SUBSET}" ]]; then
         _check_cmd+=(--read-data-subset "${_RF_CHECK_SUBSET}")
     fi
-    _check_cmd+=(--json ${_RF_CHECK_EXTRA_ARGS[@]+"${_RF_CHECK_EXTRA_ARGS[@]}"})
+    _check_cmd+=(--json)
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+        _check_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+    fi
+    _check_cmd+=(${_RF_CHECK_EXTRA_ARGS[@]+"${_RF_CHECK_EXTRA_ARGS[@]}"})
 
     _lock::arm_unlock
     restic-fleet::common::log-verbose --scope restic \
         "Running restic check${_RF_CHECK_SUBSET:+ (subset: ${_RF_CHECK_SUBSET})}..."
-    _check_stdout="$(_common::run_restic "${_check_cmd[@]}")" || _check_exit=$?
+    _summary_json="$(_check::run_stream "${_check_cmd[@]}")" || _check_exit=$?
 
     # Exit 11 means another host holds the repo lock: skip unlock and state publish.
     if [[ "${_check_exit}" -eq 11 ]]; then
@@ -4577,7 +4813,7 @@ _check::run() {
         _lock::disarm_unlock
     fi
 
-    _summary_json="$(_check::extract_summary "${_check_stdout}")"
+    _summary_json="${_summary_json##*$'\n'}"
 
     if [[ -n "${_summary_json}" ]]; then
         _checked_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -4653,7 +4889,7 @@ _check::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --subset=* | --env-file=* | --output=*)
+            --subset=* | --env-file=* | --output=* | --disable-extension=* | --restic-verbose=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -4673,6 +4909,14 @@ _check::cmd() {
                 RESTIC_FLEET_QUIET=0
                 export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
                 shift
+                ;;
+            --disable-extension)
+                _common::parse_disable_extension "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            --restic-verbose)
+                _common::parse_restic_verbose "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --output)
                 _runner::parse_output_mode "$#" "${2:-}" || exit 1
@@ -4746,6 +4990,8 @@ Options:
   --tag <tag>                 Filter source snapshots by tag (repeatable)
   --host <host>               Filter source snapshots by host (repeatable)
   --with-stats                Run repository stats refresh on the target repository after copy succeeds
+  --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic copy (suppressed with -q)
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -4909,6 +5155,9 @@ _copy::run() {
     local _tag="" _host=""
     local _copy_exit=0
     local -a _copy_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" copy)
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+        _copy_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+    fi
 
     _RF_LOCK_ACQUIRED=1
 
@@ -4955,7 +5204,7 @@ _copy::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --tag=* | --host=* | --env-file=* | --from-env-file=*)
+            --tag=* | --host=* | --env-file=* | --from-env-file=* | --disable-extension=* | --restic-verbose=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -4979,6 +5228,14 @@ _copy::cmd() {
             --with-stats)
                 _RF_WITH_STATS=1
                 shift
+                ;;
+            --disable-extension)
+                _common::parse_disable_extension "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            --restic-verbose)
+                _common::parse_restic_verbose "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --tag)
                 restic-fleet::common::require-opt-value "$1" "$#" "${2:-}" || exit 1
@@ -5040,6 +5297,8 @@ post-upload verification, and optional repository statistics refresh.
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --with-stats                Run repository stats refresh in repository-only mode after prune succeeds
+  --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic prune (suppressed with -q)
   -n, --dry-run               Preview prune without modifying the repository, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
@@ -5072,19 +5331,21 @@ _prune::on_exit() {
 _prune::run() {
     local _retry_lock="${REPO_RETRY_LOCK:-30m}"
     local _prune_exit=0
-    local -a _prune_cmd=(
-        "${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" prune
-        ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
-    )
+    local -a _prune_cmd=("${RESTIC_CMD[@]}" --retry-lock "${_retry_lock}" prune)
+    if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+        _prune_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+    fi
+    _prune_cmd+=(${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"})
 
     if [[ "${_RF_DRY_RUN}" -eq 1 ]]; then
         restic-fleet::common::info \
             "Dry-run mode enabled: no repository changes, post-verify hooks, notifications," \
             "or MQTT messages will be sent."
-        _prune_cmd=(
-            "${RESTIC_CMD[@]}" --no-lock prune --dry-run
-            ${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"}
-        )
+        _prune_cmd=("${RESTIC_CMD[@]}" --no-lock prune --dry-run)
+        if [[ -n "${_RF_RESTIC_VERBOSE:-}" ]]; then
+            _prune_cmd+=("--verbose=${_RF_RESTIC_VERBOSE}")
+        fi
+        _prune_cmd+=(${_RF_PRUNE_EXTRA_ARGS[@]+"${_RF_PRUNE_EXTRA_ARGS[@]}"})
         restic-fleet::common::log-verbose --scope restic "Running restic prune --dry-run for ${_RF_JOB_LABEL}..."
         if [[ "${RESTIC_FLEET_QUIET:-0}" == "1" ]]; then
             _common::run_restic "${_prune_cmd[@]}" >/dev/null || _prune_exit=$?
@@ -5141,7 +5402,7 @@ _prune::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --env-file=*)
+            --env-file=* | --disable-extension=* | --restic-verbose=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -5169,6 +5430,14 @@ _prune::cmd() {
             --with-stats)
                 _RF_WITH_STATS=1
                 shift
+                ;;
+            --disable-extension)
+                _common::parse_disable_extension "$#" "${2:-}" || exit 1
+                shift 2
+                ;;
+            --restic-verbose)
+                _common::parse_restic_verbose "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --env-file)
                 _runner::append_config_opt "$1" "$#" "${2:-}" || exit 1
@@ -5223,6 +5492,7 @@ Options:
   --backup-conf-name <name>   Backup config name enabling backup MQTT discovery and next-run lookup
                               (omit for repository-only stats)
   --output <mode>             Output format: human (default) or json
+  --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
   -q, --quiet                 Suppress informational output, warnings, and human summaries (keep errors and JSON)
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -5431,7 +5701,8 @@ _stats::cmd() {
     _runner::reset_state
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=* | --output=*)
+            --config-dir=* | --instance=* | --backup-conf-name=* | --env-file=* | --output=* | \
+                --disable-extension=*)
                 set -- "${1%%=*}" "${1#*=}" "${@:2}"
                 ;;
         esac
@@ -5451,6 +5722,10 @@ _stats::cmd() {
                 RESTIC_FLEET_QUIET=0
                 export RESTIC_FLEET_VERBOSE RESTIC_FLEET_QUIET
                 shift
+                ;;
+            --disable-extension)
+                _common::parse_disable_extension "$#" "${2:-}" || exit 1
+                shift 2
                 ;;
             --output)
                 _runner::parse_output_mode "$#" "${2:-}" || exit 1
@@ -5479,7 +5754,11 @@ _stats::cmd() {
     _common::check_prereqs --jq || exit 1
     _common::rotate_logs || exit 1
 
-    _common::load_optional_libs "${EXT_DIR}" || exit 1
+    local -a _ext_load_opts=()
+    if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
+        _ext_load_opts=(--with-scheduler)
+    fi
+    _common::load_optional_libs "${EXT_DIR}" ${_ext_load_opts[@]+"${_ext_load_opts[@]}"} || exit 1
     restic-fleet::hook::run phase::prereq || exit 1
     restic-fleet::hook::run phase::setup stats || exit 1
 
@@ -5503,7 +5782,12 @@ _stats::cmd() {
     fi
 
     if [[ -n "${RESTIC_FLEET_CONF_NAME:-}" ]]; then
-        if [[ -n "${EXT_DIR}" && -f "${EXT_DIR}/scheduler.sh" ]]; then
+        if _common::is_ext_disabled scheduler; then
+            if [[ "${_RF_DISABLE_ALL_EXTS:-0}" -ne 1 ]]; then
+                restic-fleet::common::warn "Extension 'scheduler' is disabled for this run."
+            fi
+            restic-fleet::common::log-verbose "extension skipped: scheduler (disabled)"
+        elif [[ -n "${EXT_DIR}" && -f "${EXT_DIR}/scheduler.sh" ]]; then
             # shellcheck source=/dev/null
             source "${EXT_DIR}/scheduler.sh"
             restic-fleet::common::log-verbose "extension loaded: scheduler"

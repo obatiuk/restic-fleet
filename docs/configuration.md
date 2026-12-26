@@ -455,6 +455,30 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
 | `143`          | Graceful `SIGTERM` stop (`Idle` when `Running` was published + `warn`)                                                  |
 | Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh          |
 
+### Logging & Verbosity
+
+- **`-v` / `--verbose` (`RESTIC_FLEET_VERBOSE=1`)**: Prints timestamped `[scope]` progress lines from `restic-fleet` to
+  `stderr`. It is not forwarded to `restic`.
+- **`-q` / `--quiet` (`RESTIC_FLEET_QUIET=1`)**: Suppresses informational messages, warnings, and non-error `stdout`
+  while keeping errors and structured `JSON` output.
+- **`RESTIC_PROGRESS_FPS`**: When set to a positive number in `.env.restic.<env>`, live `restic-fleet backup` runs
+  stream formatted `Progress: ...` lines to `stderr` (suppressed under `-q`).
+- **Passing verbosity to `restic`**: Pass the CLI-only flag `--restic-verbose <1|2>` (or `--restic-verbose=<1|2>`; no
+  short flag or env/config variable) to `backup`, `check`, `prune`, or `copy` (rejected on `stats`, `exec`, `doctor`,
+  and `units`).
+  - Live `backup` forwards `--verbose=<1|2>` only to `restic backup --json` (not `snapshots`, `diff`, `forget`, or
+    `stats latest`) and streams formatted `verbose_status` lines to `stderr` even when `RESTIC_PROGRESS_FPS` is unset
+    (suppressed under `-q`; `JSON` and `MQTT` payloads stay unchanged). `--dry-run` forwards `--verbose=<1|2>` to
+    `backup --dry-run` and opted-in `forget --dry-run` / `forget --prune --dry-run`.
+  - `check` forwards `--verbose=<1|2>` to `restic check --json` and streams non-`summary` lines to `stderr` only when
+    set and not `-q` (`restic 0.19.1` `check --json` emits no extra lines on healthy repos; `JSON` and `MQTT` stay
+    unchanged). `prune` and `copy` forward `--verbose=<1|2>` directly (output suppressed under `-q`).
+  - Persistent config alternative: upstream `restic backup` accepts `-v`, `-vv`, or `--verbose=2` in
+    `BACKUP_ARGS_BACKUP` (for example `BACKUP_ARGS_BACKUP+=(-vv)` after `restic-fleet::backup::build-standard-args`),
+    or run `restic` directly through `restic-fleet exec <env> -- restic backup --dry-run --no-lock -vv ...`. Without
+    `--restic-verbose`, live `restic-fleet backup` drops `verbose_status` records, and per-file listings appear only
+    during `--dry-run`. Remove `-vv` after debugging if you want concise `--dry-run` output.
+
 ## Pre-Flight & Post-Upload Hooks
 
 All lifecycle extensions stay opt-in and disabled by default even when installed on disk. Extensions register callbacks
@@ -462,6 +486,13 @@ in core's 8-slot FIFO deduplicated hook registry (`phase::prereq`, `phase::setup
 `gate::custom`, `phase::verify`, `on::event`, `on::alert`); `REPO_EXTENSIONS` overrides auto-selection order while gate
 slots always run in fixed `gate::host` -> `gate::online` -> `gate::custom` order (`--dry-run` skips every slot except
 `phase::prereq`).
+
+To isolate a single run without editing config files, pass repeatable CLI-only `--disable-extension <name>` (or
+`--disable-extension=<name>`) on `backup`, `check`, `prune`, `copy`, or `stats` (no config or environment variable
+exists for disabling extensions). Pass an extension name (matching `^[a-z0-9][a-z0-9_-]*$`, including `scheduler` on
+linked `stats` runs) or `all` for core-only execution. Disabled extensions are skipped before checking whether
+`<ext>.sh` exists on disk, forwarded via CLI flags to `--with-stats`, and warned on `stderr` for both live and
+`--dry-run` runs unless `-q` is set; valid names not enabled for a run succeed with a verbose note under `-v`.
 
 Extension ownership is cleanly partitioned:
 
@@ -523,6 +554,9 @@ preserving downstream `Home Assistant` and `Telegraf` topic contracts:
 | Backup     | `Restic Backup: <conf>/<env>@<host>` | `homeassistant/device/restic-backup-<id>/{config,state,stats,next_start}`                        |
 | Repository | `Restic Repository: <env>`           | `homeassistant/device/restic-repo-<id>/{config,stats,state,check_state,stats_state,prune_state}` |
 
+See [JSON Output Schemas](json-schemas.md) for exact payload schemas, field types, `on::event` envelopes, alert
+payloads, and CLI `--output json` contracts.
+
 - **Host separation & shared repository linking**: Device IDs normalize `_` to `-`
   (`restic-backup-<host>-<conf>-<env>`, `restic-repo-<env>`) and component IDs normalize `-` to `_`. Including `<host>`
   in every backup device ID lets multiple machines reuse identical `.conf.backup.srv` and `.env.restic.primary` names
@@ -546,9 +580,11 @@ preserving downstream `Home Assistant` and `Telegraf` topic contracts:
   - `restic-fleet stats` buffers `restic --no-lock stats --mode raw-data --json` in memory before publishing `.../stats`
     so slow cloud scans never drop broker connections, and prints a human-readable summary to `stdout` by default (or
     the validated compact JSON object with `--output=json`).
-  - `restic-fleet check` buffers `restic check --json`, enriches the `summary` object with `last_checked` (UTC
-    ISO-8601), publishes `.../state` only when a valid `summary` is present and the exit code is not `11`, and prints a
-    human-readable summary to `stdout` by default (or compact JSON with `--output=json`).
+  - `restic-fleet check` streams `restic check --json` line-by-line via `_check::run_stream`, retaining only the last
+    `summary` line and forwarding non-`summary` lines to `stderr` only under `--restic-verbose` (when `-q` is off),
+    enriches the `summary` object with `last_checked` (UTC ISO-8601), publishes `.../state` only when a valid
+    `summary` is present and the exit code is not `11`, and prints a human-readable summary to `stdout` by default
+    (or compact JSON with `--output=json`).
 
 ## Execution Modes & `sudo` Pitfalls
 

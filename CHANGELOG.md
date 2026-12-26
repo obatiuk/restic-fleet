@@ -4,6 +4,21 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## dev
 
+- Install GNU parallel on macOS CI runners, pre-create its citation notice file, and log its detected version during
+  toolchain verification
+- Add a CLI-only disable-extension flag to skip named or all optional extensions for a single run without modifying
+  repository configuration
+- Add a CLI-only restic-verbose flag at level 1 or 2 with live stderr streaming for backup and check commands while
+  keeping stdout summaries and MQTT payloads unchanged
+- Stream repository check JSON output line-by-line instead of buffering the full stream, retaining only the final
+  summary object and forwarding non-summary lines to stderr only in verbose mode
+- Escape carriage returns and newlines in verbose backup status fields so multiline filenames and actions stay on a
+  single stderr line and cannot forge summary or progress lines
+- Preserve child stderr when closing inherited lock file descriptors in subprocesses and internal stats refreshes
+- Enforce C-locale matching during optional extension name validation and scope pipeline failure propagation inside
+  the non-progress backup pipeline
+- Document exact JSON output schemas for MQTT discovery, telemetry payloads, internal events, alerts, unit manager
+  commands, and upstream inputs
 - Remove unused scheduler stats helpers and stage OpenWrt LuCI session cookies in private exit-cleaned files instead
   of exporting them
 - Standardize all public shell helper and extension function names to kebab-case segments (matching hyphenated
