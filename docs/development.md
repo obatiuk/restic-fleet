@@ -20,7 +20,7 @@ These tools are used only for repository development, testing, and CI; end users
 | [GNU `parallel`](https://www.gnu.org/software/parallel/) or `rush` | Optional parallel execution for `make test` when `flock`/`shlock` exist |
 | [`xmllint`](https://gitlab.gnome.org/GNOME/libxml2)                | `launchd` plist validation on `Linux` CI runners (`libxml2-utils`)      |
 
-Runtime prerequisites (`restic`, `bash` 4.1+, `GNU Make` 4+, `flock`, and `jq`) are also needed when running tests.
+`bash` 4.1+, `GNU Make` 4+, `flock`, and `jq` are also needed when running tests (`restic` is stubbed via `PATH` mocks).
 
 ## Bootstrapping Pinned Local Tools
 
@@ -79,12 +79,15 @@ module map):
 - `build/shell-ast.sh`: Wraps `shfmt --to-json` and `jq` for `symbols`, `calls`, `summary`, `diff`, and raw `json`
   output. Use `diff <before> <after>` to confirm zero declaration or call-count drift on pure refactors.
 - `.tools/bin/ast-grep`: Uses `sgconfig.yml`, which maps extensionless `restic-fleet`, `.env.*`, and `.conf.*` files
-  to the `bash` parser. Always invoke `.tools/bin/ast-grep` (never `/usr/bin/sg`), and pass `--lang bash` and
-  `--no-ignore hidden` when scanning hidden `.env.*` or `.conf.*` files.
+  to the `bash` parser.
 - `build/check-pii.sh`: Scans working-tree files (or `--staged` index content) for personal home paths, non-RFC-2606
   emails, internal domains, private IPs, secret tokens, and binary or locked `git-crypt` files.
 - `build/bootstrap-bats.sh` and `build/bootstrap-ast-grep.sh`: SHA-256-verified atomic installers backing the
   `bootstrap-*` targets.
+
+> [!WARNING]
+> Always invoke `.tools/bin/ast-grep`, never bare `sg` (on `Linux`, `/usr/bin/sg` is the `newgrp` setgid helper), and
+> pass `--lang bash --no-ignore hidden` when scanning hidden `.env.*` or `.conf.*` files.
 
 Keep temporary AST snapshots outside `tests/` so test discovery stays clean.
 
@@ -112,9 +115,9 @@ No `# shellcheck source=` directive is required.
 
 `.github/workflows/release.yml` runs on pushes to `main`, `v*` tags, pull requests, and manual dispatches:
 
-- **Check matrix (`ubuntu-latest` and `macos-latest`)**: Installs `jq`, `shellcheck`, `shfmt`, and GNU `parallel`
-  (plus `libxml2-utils` on `Linux`, and `bash`, `coreutils`, `flock`, and `make` via Homebrew on `macOS`), bootstraps
-  pinned Bats, and runs `make check`.
+- **Check matrix (`ubuntu-latest` and `macos-latest`)**: Installs `jq`, `shellcheck`, and `shfmt` (plus `libxml2-utils`
+  on `Linux`, and `bash`, `coreutils`, `flock`, `make`, and GNU `parallel` via Homebrew on `macOS`), creates
+  `~/.parallel/will-cite`, bootstraps pinned Bats, and runs `make check`.
 - **Release job (`v*` tags only)**: Validates the tag format and `HEAD` commit, builds the tarball and `SHA256SUMS`,
   smoke-tests `install-core`, selective `install-extensions`, selective `install-commands`, and full `install` with
   `DESTDIR`, runs `build/check-pii.sh`, checks version matching, attests build provenance, and publishes the GitHub

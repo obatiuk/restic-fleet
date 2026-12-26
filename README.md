@@ -795,10 +795,11 @@ during `restic-fleet stats` when the file is installed and linked to a backup co
 | `notify`    | Sends run alerts through Linux desktop popups, Synology DSM alerts, or a custom command             | `REPO_NOTIFY_BACKENDS` including `notify-send`, `synology`, or `exec`                                        | `notify-send`, `synologset1` and `synonotify`, or your custom command    |
 | `scheduler` | Queries active `systemd` timers to report the next scheduled backup run during `restic-fleet stats` | Installed on disk and linked via `--instance` or `--backup-conf-name`; no configuration variable is required | `systemctl`, plus `jq` on `Linux` for JSON parsing with a text fallback  |
 
-Broker alerts belong to the `mqtt` extension rather than `notify`. To forward alert messages to an `MQTT` topic, set
-`REPO_MQTT_ENABLED="true"`, include `mqtt` in `REPO_NOTIFY_BACKENDS`, and set `REPO_NOTIFY_MQTT_TOPIC` in
-`.env.restic.<env>`. The `notify` extension silently ignores `mqtt` and handles only `notify-send`, `synology`, and
-`exec`.
+> [!IMPORTANT]
+> Broker alerts belong to the `mqtt` extension rather than `notify`. To forward alert messages to an `MQTT` topic, set
+> `REPO_MQTT_ENABLED="true"`, include `mqtt` in `REPO_NOTIFY_BACKENDS`, and set `REPO_NOTIFY_MQTT_TOPIC` in
+> `.env.restic.<env>`. The `notify` extension silently ignores `mqtt` and handles only `notify-send`, `synology`, and
+> `exec`.
 
 ### How to Enable Extensions
 
@@ -889,11 +890,13 @@ service-manager credentials such as `systemd` `LoadCredential` referenced via `R
 
 #### Live Host PostgreSQL Backups
 
-Never back up live [PostgreSQL](https://www.postgresql.org/) data directories such as `/var/lib/postgresql` while the
-server is running, because copying active files in place can leave an unrecoverable cluster. These host recipes run
-logical dumps using `sudo -u postgres` for local socket peer authentication, either interactively with `sudo` or
-unattended under `root` services without `NoNewPrivileges=yes`. To drop `sudo` entirely, run the service as
-`User=postgres` or use `PGHOST`, `PGUSER`, and `PGPASSFILE`.
+> [!CAUTION]
+> Never back up live [PostgreSQL](https://www.postgresql.org/) data directories such as `/var/lib/postgresql` while the
+> server is running, because copying active files in place can leave an unrecoverable cluster.
+
+These host recipes run logical dumps using `sudo -u postgres` for local socket peer authentication, either
+interactively with `sudo` or unattended under `root` services without `NoNewPrivileges=yes`. To drop `sudo`
+entirely, run the service as `User=postgres` or use `PGHOST`, `PGUSER`, and `PGPASSFILE`.
 
 - [`.conf.backup.postgres`](docs/examples/recipes/.conf.backup.postgres) - Writes a staged full-cluster `pg_dumpall`
   dump to a private temporary folder; works on any Restic version.
@@ -1015,11 +1018,14 @@ Synology DSM 6 Task Scheduler entries:
 | `restic-fleet help`   | Lists commands and installed extensions, or prints extension vars  | `<command>`, `<extension>`                                                                                                                                                   |
 
 Common flags across `backup`, `stats`, `check`, `prune`, `copy`, `exec`, and `units` are `-q`/`--quiet`,
-`-v`/`--verbose`, and `-h`/`--help`; top-level `restic-fleet` also accepts `-V`/`--version`. `restic-fleet doctor`
-accepts only `--config` and `-h`/`--help`.
+`-v`/`--verbose`, and `-h`/`--help`; top-level `restic-fleet` also accepts `-V`/`--version`. After the `doctor`
+subcommand, only `--config` and `-h`/`--help` are accepted, though `-q`/`--quiet` and `-v`/`--verbose` work before
+the subcommand name.
 
-Because `restic-fleet exec` runs any arbitrary command after loading the environment, include `restic` itself after
-`--`, for example `restic-fleet exec primary -- restic snapshots --no-lock` rather than `-- --no-lock snapshots`.
+> [!TIP]
+> Because `restic-fleet exec` runs any arbitrary command after loading the environment, include `restic` itself after
+> `--`, for example `restic-fleet exec primary -- restic snapshots --no-lock` rather than `-- --no-lock snapshots`.
+
 `restic-fleet exec` enforces permission, binary, and locked `git-crypt` checks, keeps `MQTT_PASSWORD` unexported,
 preloads `restic-fleet::*` helpers, and scopes top-level `local` variables. For dynamic `.env.*` files, start with a
 `declare -F` guard like [`.env.restic.keyring`](docs/examples/recipes/.env.restic.keyring). See
@@ -1044,6 +1050,11 @@ restic-fleet backup --config-dir ~/.config/restic-fleet --instance home-primary 
 restic-fleet backup --config-dir ~/.config/restic-fleet --instance home-primary -n -v --disable-extension all --restic-verbose=2
 restic-fleet check --env-file ~/.config/restic-fleet/.env.restic.primary --disable-extension all --restic-verbose 2 --output json
 ```
+
+> [!TIP]
+> See [Logging & Verbosity](docs/configuration.md#logging--verbosity) for why healthy `restic check --json` runs print
+> no extra verbose lines, and [JSON Output Schemas](docs/json-schemas.md) for why `stats` and `check` pass upstream
+> `restic` `JSON` through directly without a wrapper envelope.
 
 ### Exit Codes
 
@@ -1078,12 +1089,14 @@ Use `make` from your `restic-fleet` checkout to install or remove files:
 For development, testing, linting, and PII-check targets, see the [Development Guide](docs/development.md).
 
 `Makefile` manages file installation and removal; scheduler lifecycle actions run through `restic-fleet units`.
-When removing an installation that manages live schedules, run `restic-fleet units uninstall` with your manifest
-options before running `make uninstall` so managed units are disabled and removed first. `restic-fleet doctor` reports
-the core runtime as self-contained and lists optional extensions and the `units` command as installed or absent without
-failing when unused; it exits `1` when required tools are missing or `--config` encounters binary-file, permission,
-missing-extension, or extension-inspection failures. When `units` runs, it loads `commands/units/manage.sh` in the same
-process so it can reuse loaded core helpers directly.
+`restic-fleet doctor` reports the core runtime as self-contained and lists optional extensions and the `units` command
+as installed or absent without failing when unused; it exits `1` when required tools are missing or `--config`
+encounters binary-file, permission, missing-extension, or extension-inspection failures. When `units` runs, it loads
+`commands/units/manage.sh` in the same process so it can reuse loaded core helpers directly.
+
+> [!WARNING]
+> When removing an installation that manages live schedules, run `restic-fleet units uninstall` with your manifest
+> options before running `make uninstall` so managed units are disabled and removed first.
 
 ## How Config and Env Files Are Sourced
 

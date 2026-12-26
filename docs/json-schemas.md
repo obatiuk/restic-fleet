@@ -7,6 +7,13 @@ All schemas match current runtime behavior verbatim. Payloads are compact single
 Synthetic, pretty-printed example outputs live under [`docs/json-schemas/`](json-schemas/) for readability (runtime
 discovery `config` payloads match the 2-space `jq -n` formatting verbatim; all other runtime payloads are compact).
 
+> [!IMPORTANT]
+> **Upstream `restic` JSON passthrough (no wrapper envelope):** `restic-fleet stats --output json` and
+> `restic-fleet check --output json` intentionally have different shapes because they pass upstream `restic` JSON
+> through directly so CLI `--output json` stays identical `1:1` to the `Home Assistant` `MQTT` payloads (`stats` emits
+> `restic stats --mode raw-data --json`; `check` emits the `summary` object plus `last_checked`). Only
+> `restic-fleet units --output json` uses a `restic-fleet`-native envelope because it has no upstream `restic` JSON.
+
 ## Inventory
 
 All `MQTT` `homeassistant/device/...` topics below are abbreviated to `restic-{repo,backup}-<id>/...`.

@@ -17,7 +17,7 @@ exported to child processes, and whether it belongs to an upstream tool:
 | `MQTT_*` (`11` variables)                  | `.env.mqtt.<env>` (`REPO_MQTT_ENV_FILE`) | Yes*     | Shared `MQTT` broker connection, origin override, and uplink pre-flight check          |
 | `BACKUP_*` (`9` variables)                 | `.conf.backup.<conf>`                    | No       | Per-backup-set `Bash` argument arrays, retention mode, OS/extra tags, and temp paths   |
 | `SCHED_*`, `SYSTEMD_*`, `LAUNCHD_*` (`41`) | `.conf.restic-fleet`                     | No       | Cross-platform and dialect-specific scheduler unit generator directives                |
-| `RESTIC_FLEET_*` (`15` variables)          | Agents & rendered scheduler units        | Mixed    | Read-only runtime context globals and unit-injected internal runtime settings          |
+| `RESTIC_FLEET_*` (`15` + CLI/overrides)    | Agents & rendered scheduler units        | Mixed    | Read-only context globals, unit settings, and `CONFIG`/`QUIET`/`VERBOSE`/`BIN`         |
 
 *\*`REPO_ARGS_*` are `Bash` indexed arrays (unexported in subshells), and `MQTT_PASSWORD` is immediately un-exported
 with `export -n` after sourcing `.env.restic.<env>` and `REPO_MQTT_ENV_FILE` so broker passwords stay in-process only.*
@@ -59,8 +59,10 @@ Agents load configuration in five deterministic stages:
   `units` fall back to `RESTIC_FLEET_CONFIG`, `${XDG_CONFIG_HOME}/restic-fleet/.conf.restic-fleet` (or
   `${HOME}/.config/restic-fleet/.conf.restic-fleet` when `XDG_CONFIG_HOME` is unset), then
   `/etc/restic-fleet/.conf.restic-fleet` (`doctor` stays green if none exist, while `units` errors). Absent optional
-  extensions print `Info:` only; `doctor` fails only when required tools are missing or decrypted `.env.*` /
-  `.conf.backup.*` files enable an extension that is not installed (comments and `*.example` files are skipped).
+  extensions print `Info:` only; `doctor` exits `1` when `Bash` is older than `4.1`, required tools are missing,
+  `--config` or decrypted `.env.*` files fail binary, permission, or ownership checks, decrypted `.env.*` /
+  `.conf.backup.*` files enable an extension that is not installed (comments and `*.example` files are skipped), or an
+  installed extension's `restic-fleet::<ext>::inspect` callback fails.
 - **Longest-prefix `--instance` matching**: `src/bin/restic-fleet` (folded config API) lists all `.conf.backup.*` files
   in `<dir>` sorted by descending short-name length (lexicographic tie-breaker) and picks the first `<conf>` where
   `<instance>` starts with `<conf>-` and `<dir>/.env.restic.<rest>` exists on disk. Both `<conf>` and `<env>` may
@@ -75,11 +77,13 @@ Agents load configuration in five deterministic stages:
 
 Before sourcing any `.env.restic.*`, `--from-env-file`, `REPO_MQTT_ENV_FILE`, `.conf.backup.*`, or `.conf.restic-fleet`
 file, `src/bin/restic-fleet` scans the full file for NUL bytes using POSIX `tr` and `wc` and aborts if the file appears
-binary (including locked `git-crypt` blobs). It then checks both the file and its parent directory with POSIX `find -L`
-and `-perm` (`-L` follows symlinks to target modes so dotfile symlink managers work cleanly):
+binary (including locked `git-crypt` blobs). It then checks ownership (current UID or `0`) and permissions on the
+file, symlink target, and parent/resolved directory with POSIX `find` and `-perm` (`-L` follows symlinks to target
+modes so dotfile symlink managers work cleanly):
 
 | Condition                                                       | Secret Files (`.env.restic.*`, `--from-env-file`, `REPO_MQTT_ENV_FILE`) | Code Files (`.conf.backup.*`, `.conf.restic-fleet`) |
 | :-------------------------------------------------------------- | :---------------------------------------------------------------------- | :-------------------------------------------------- |
+| Foreign owner (neither caller UID nor `0`) on file or directory | Error (`exit 1`) before sourcing                                        | Error (`exit 1`) before sourcing                    |
 | World-writable file or parent directory (`-perm -0002`)         | Error (`exit 1`) before sourcing                                        | Error (`exit 1`) before sourcing                    |
 | Group-writable file or parent directory (`-perm -0020`)         | `Warning:` on `stderr`, continues                                       | `Warning:` on `stderr`, continues                   |
 | Group- or world-readable file (`-perm -0040` or `-perm -0004`)  | `Warning:` on `stderr`, continues                                       | Allowed silently (`0644` / `0640`)                  |
@@ -199,9 +203,11 @@ the client with `XDG_CONFIG_HOME` set to that directory for that call only, and 
 afterward (with `EXIT`/`INT`/`TERM` trap protection) so passwords never appear in `ps` or `/proc/*/cmdline`. When
 `MQTT_PASSWORD` is non-empty, any user `~/.config/mosquitto_{pub,sub}` file is bypassed for those calls.
 
-`restic-fleet::mqtt::resolve-args` keeps TLS settings configurable with simple defaults and emits non-fatal warnings
-when `MQTT_PORT="8883"` is set without `MQTT_CAFILE`, when `MQTT_PASSWORD` is set without TLS (`MQTT_CAFILE` or
-`MQTT_PORT="8883"`), or when `MQTT_INSECURE="true"` is combined with `MQTT_CAFILE`.
+> [!NOTE]
+> `restic-fleet::mqtt::resolve-args` keeps TLS settings configurable with simple defaults and emits non-fatal warnings
+> when `MQTT_PORT="8883"` is set without `MQTT_CAFILE` (confirming TLS relies on system CA trust), when `MQTT_PASSWORD`
+> is set without TLS (`MQTT_CAFILE` or `MQTT_PORT="8883"`), or when `MQTT_INSECURE="true"` is combined with
+> `MQTT_CAFILE`.
 
 ## 3. Backup Set Configuration (`.conf.backup.<conf>`) & Built-In Helpers
 
@@ -321,7 +327,9 @@ the `restic-fleet::job::*` DSL, cache isolation rules, hardening presets, and sc
 Users never assign `RESTIC_FLEET_*` inside `.env.restic.<env>`, `.env.mqtt.<env>`, or `.conf.backup.<conf>`
 (except dynamic interactive-shell wrappers such as `${RESTIC_FLEET_ENV_NAME:-}` fallback checks when sourcing an env
 file outside an agent). Ten variables are populated at agent startup as read-only context for sourced configs, and
-five are injected by rendered scheduler units (alongside upstream `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`, and `PATH`):
+five are injected by rendered scheduler units (alongside upstream `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`, and `PATH`);
+CLI/override variables `RESTIC_FLEET_CONFIG`, `RESTIC_FLEET_QUIET`, `RESTIC_FLEET_VERBOSE`, and `RESTIC_FLEET_BIN` are
+documented alongside their owning flags or loader helpers:
 
 | Variable                           | Populated / Injected By                                  | Default / Value                         | Description                                                                                      |
 | :--------------------------------- | :------------------------------------------------------- | :-------------------------------------- | :----------------------------------------------------------------------------------------------- |
@@ -424,13 +432,21 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
     (suppressed under `-q`; `JSON` and `MQTT` payloads stay unchanged). `--dry-run` forwards `--verbose=<1|2>` to
     `backup --dry-run` and opted-in `forget --dry-run` / `forget --prune --dry-run`.
   - `check` forwards `--verbose=<1|2>` to `restic check --json` and streams non-`summary` lines to `stderr` only when
-    set and not `-q` (`restic check --json` may emit no extra lines on healthy repositories; `JSON` and `MQTT` stay
-    unchanged). `prune` and `copy` forward `--verbose=<1|2>` directly (output suppressed under `-q`).
+    set and not `-q` (`JSON` and `MQTT` stay unchanged). `prune` and `copy` forward `--verbose=<1|2>` directly (output
+    suppressed under `-q`).
   - Persistent config alternative: upstream `restic backup` accepts `-v`, `-vv`, or `--verbose=2` in
     `BACKUP_ARGS_BACKUP` (for example `BACKUP_ARGS_BACKUP+=(-vv)` after `restic-fleet::backup::build-standard-args`),
-    or run `restic` directly through `restic-fleet exec <env> -- restic backup --dry-run --no-lock -vv ...`. Without
-    `--restic-verbose`, live `restic-fleet backup` drops `verbose_status` records, and per-file listings appear only
-    during `--dry-run`. Remove `-vv` after debugging if you want concise `--dry-run` output.
+    or run `restic` directly through `restic-fleet exec <env> -- restic backup --dry-run --no-lock -vv ...`. Remove
+    `-vv` after debugging if you want concise `--dry-run` output.
+
+> [!NOTE]
+> `restic-fleet check` always passes `--json` to `restic` even when `--output json` is omitted, and healthy
+> repositories may emit zero extra `stderr` lines under `check --restic-verbose <1|2>` because upstream
+> `restic check --json` prints only the `summary` object when no errors are found. Run
+> `restic-fleet exec <env|path> -- restic --no-lock check --verbose=2` to see raw text progress. When
+> `--restic-verbose` is omitted, live `restic-fleet backup` drops `verbose_status` records even with `-vv` in
+> `BACKUP_ARGS_BACKUP`; pass `--restic-verbose <1|2>` (without `-q`) to stream them to `stderr` during live runs, or
+> add `-n` for plain `restic backup --dry-run` output.
 
 ## Pre-Flight & Post-Upload Hooks
 
@@ -440,12 +456,13 @@ in core's 8-slot FIFO deduplicated hook registry (`phase::prereq`, `phase::setup
 slots always run in fixed `gate::host` -> `gate::online` -> `gate::custom` order (`--dry-run` skips every slot except
 `phase::prereq`).
 
-To isolate a single run without editing config files, pass repeatable CLI-only `--disable-extension <name>` (or
-`--disable-extension=<name>`) on `backup`, `check`, `prune`, `copy`, or `stats` (no config or environment variable
-exists for disabling extensions). Pass an extension name (matching `^[a-z0-9][a-z0-9_-]*$`, including `scheduler` on
-linked `stats` runs) or `all` for core-only execution. Disabled extensions are skipped before checking whether
-`<ext>.sh` exists on disk, forwarded via CLI flags to `--with-stats`, and warned on `stderr` for both live and
-`--dry-run` runs unless `-q` is set; valid names not enabled for a run succeed with a verbose note under `-v`.
+> [!TIP]
+> To isolate a single run without editing config files, pass repeatable CLI-only `--disable-extension <name>` (or
+> `--disable-extension=<name>`) on `backup`, `check`, `prune`, `copy`, or `stats` (no config or environment variable
+> exists for disabling extensions). Pass an extension name (matching `^[a-z0-9][a-z0-9_-]*$`, including `scheduler` on
+> linked `stats` runs) or `all` for core-only execution. Disabled extensions are skipped before checking whether
+> `<ext>.sh` exists on disk, forwarded via CLI flags to `--with-stats`, and warned on `stderr` for both live and
+> `--dry-run` runs unless `-q` is set; valid names not enabled for a run succeed with a verbose note under `-v`.
 
 Extension ownership is cleanly partitioned:
 
@@ -557,6 +574,11 @@ you can pick the right user, scheduler dialect, and privilege model before enabl
 | `recipes/.conf.backup.postgres-stream`                                                             | Manual interactive or `root` service (no TTY child)  | Yes         |
 | `recipes/.conf.backup.system`                                                                      | Manual interactive regular user (or `root` unit)     | Yes         |
 
+> [!CAUTION]
+> **Never run `sudo restic-fleet backup` as a shortcut:** it executes config shell code as `root`, shifts `HOME` to
+> `/root`, drops desktop D-Bus sessions (`secret-tool`, `notify-send`), and leaves root-owned logs, locks, staging
+> directories, and cache files.
+
 Keep these `sudo` and privilege boundaries in mind:
 
 - **`NoNewPrivileges=yes` breaks `sudo` and `setcap`**: Blocks privilege gain across `execve(2)`. Omit it whenever
@@ -572,9 +594,6 @@ Keep these `sudo` and privilege boundaries in mind:
 - **Root-owned `RESTIC_CACHE_DIR` mixing**: Running `sudo` `backup` and unprivileged `check`/`prune`/`stats` against
   the same cache creates root-owned files that unprivileged runs cannot update or clean. Use dedicated cache dirs or
   run all jobs touching that cache with the same user.
-- **D-Bus keyring loss under `sudo restic-fleet`**: Never run `sudo restic-fleet backup` as a shortcut; it shifts
-  `HOME` to `/root`, drops desktop D-Bus sessions (`secret-tool`, `notify-send`), runs config shell code as `root`, and
-  leaves root-owned logs, locks, and staging directories.
 - **Avoiding `sudo` cleanly**: Run host `PostgreSQL` jobs as `User=postgres` or via `PGHOST`/`PGUSER`/`PGPASSFILE`;
   run system backups as a `root` `systemd-system` unit with plain `REPO_RESTIC_CMD="restic"`; and run rootless `podman`
   under `systemd-user` with lingering enabled (remember the `docker` group grants root-equivalent access).

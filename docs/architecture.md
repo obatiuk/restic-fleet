@@ -9,7 +9,8 @@ locking or exit-code state transitions.
 `restic-fleet` ships a standalone executable core, `src/bin/restic-fleet`, with the `common`, `backup`,
 `config`, and `lock` APIs folded directly inside guarded blocks (`_RESTIC_FLEET_{COMMON,BACKUP,CONFIG,LOCK}_LOADED`).
 Core commands (`backup`, `check`, `copy`, `prune`, `stats`, `doctor`, `exec`) run with zero `lib/` directory on disk and
-require only `Bash 4.1+`, `restic`, `flock`, `jq`, and POSIX core utilities. Optional runtime extensions live under
+require only `Bash 4.1+`, `restic`, `flock`, `jq`, `readlink -f`, and POSIX core utilities (plus `gzip` when
+`RESTIC_FLEET_LOG_DIR` is set). Optional runtime extensions live under
 `src/lib/extensions/` (installed to `<prefix>/lib/restic-fleet/extensions/`), and optional CLI subcommands live under
 `src/lib/commands/` (installed to `<prefix>/lib/restic-fleet/commands/`):
 
@@ -119,7 +120,7 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
           └─► _common::check_prereqs ──► _common::rotate_logs (gzip copytruncate) ──► _common::load_optional_libs
                 └─► phase::prereq (runs on normal & --dry-run) ──► phase::setup (skipped on --dry-run)
                       └─► _common::run_preflight (gate::host → gate::online → gate::custom)
-                            ├── non-zero ──► emit state=Skipped (phase=preflight), on::alert, exit
+                            ├── non-zero ──► emit state=Skipped (check/prune/stats), on::alert, exit
                             └─► _lock::run_with_lock --disarmed (defers parent INT/TERM/HUP; acquires flock FD)
                                   ├── emit state=Running (on::event → discovery + retained Running)
                                   ├── _lock::arm_unlock ──► mutating restic (--retry-lock) ──► _lock::disarm_unlock
@@ -141,14 +142,16 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
    `_lock::acquire` refuses symlinks, non-regular files, and foreign-owned files both **before** and
    **after** opening in append mode (`exec {RESTIC_LOCK_FD}>>`), preventing symlink-swap and truncation races.
 3. **Remote repository lock (`restic --retry-lock`)**: Waits up to `REPO_RETRY_LOCK` (`30m` default) for locks held by
-   other hosts; `stats` always passes `--no-lock`. Inline `--with-stats` executes `_stats::cmd` inside an isolated
-   subshell that resets traps, closes any inherited lock FD copy without `flock -u`, clears optional-lib sentinels, and
-   unsets `RESTIC_FROM_*` on `copy --with-stats`.
+   other hosts; `stats` always passes `--no-lock`. Inline `--with-stats` runs `_runner::run_internal_stats` in a
+   subshell that resets traps, closes any inherited lock FD copy without `flock -u`, clears optional-lib sentinels and
+   runner flags, unsets `RESTIC_FROM_*` on `copy --with-stats`, and invokes `exec "${BASH:-bash}" "${_self_bin}" stats`
+   (forwarding `--disable-extension` flags) as a clean child process.
 
 ### Exit-Code & Signal State Machine
 
-`_lock::run_with_lock` defers parent `INT`/`TERM`/`HUP` traps with `trap ':'` (never `trap ''`, which child processes
-would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once:
+> [!IMPORTANT]
+> `_lock::run_with_lock` defers parent `INT`/`TERM`/`HUP` traps with `trap ':'` (never `trap ''`, which child
+> processes would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once.
 
 | Condition / Signal                       | `restic unlock` (if armed) | `MQTT` State Published                     | Alert  | Exit Code   |
 | :--------------------------------------- | :------------------------- | :----------------------------------------- | :----- | :---------- |
@@ -168,8 +171,9 @@ would inherit as `SIG_IGN`) while the locked subshell runs `_lock::on_exit` once
 
 - **Pre-source binary and mode gate**: `common::assert-not-binary` scans the full file for NUL bytes via POSIX `tr`
   and `wc` (prefixing bare names with `./` so leading-hyphen filenames never parse as options) and rejects binary files,
-  including locked `git-crypt` blobs. `common::check-file-perms` uses `find -L -prune` to reject world-writable
-  (`-0002`) files or parent directories before any shell code is sourced, and warns on group-writable or
+  including locked `git-crypt` blobs. `common::check-file-perms` uses `find -prune` and `find -L -prune` to reject
+  files, symlink targets, or parent/resolved directories owned by neither the current UID nor `0`, rejects
+  world-writable (`-0002`) files or directories before any shell code is sourced, and warns on group-writable or
   world/group-readable secrets.
 - **Off-`argv` `MQTT_PASSWORD` delivery**: `common::source-env-file` runs `export -n MQTT_PASSWORD` immediately after
   sourcing so child processes (`restic`, `rclone`, hooks) never inherit broker credentials. When `MQTT_PASSWORD` is
