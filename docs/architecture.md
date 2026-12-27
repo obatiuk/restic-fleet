@@ -168,9 +168,10 @@ Every variable prefix maps `1:1` to its owning file and export boundary, elimina
 | Success                                  | Never (disarmed)           | `Idle`                                     | None   | `0`         |
 | `restic backup` partial read             | Never (disarmed)           | `Partial` (after retention/verify/stats)   | `warn` | `3`         |
 | Pre-flight gate non-zero                 | Never (before lock)        | `Skipped` on `check`/`prune`/`stats`       | `err`* | Gate code   |
-| `restic` exit `11` (`backup`, `copy`)    | **Never** (remote lock)    | `Failure`                                  | `err`  | `11`        |
+| `restic` exit `11` (`backup`)            | **Never** (remote lock)    | `Failure`                                  | `err`  | `11`        |
+| `restic` exit `11` (`copy`)              | **Never** (remote lock)    | None                                       | `err`  | `11`        |
 | `restic` exit `11` (`check`, `prune`)    | **Never** (remote lock)    | `Skipped` (`repo/state` summary untouched) | `warn` | `11`        |
-| Follow-up step exit `11` (`--reason`)    | Never (already disarmed)   | `Failure` (overrides `exit 11` skip rule)  | `err`  | `11`        |
+| Follow-up step exit `11` (`--reason`)    | Never (already disarmed)   | `Failure` (except `copy` itself: None)     | `err`  | `11`        |
 | Graceful stop (`SIGTERM` / `143`)        | Bounded `timeout` unlock   | Reverts active `Running` back to `Idle`    | `warn` | `143`       |
 | Interrupt (`SIGINT` `130` / `HUP` `129`) | Bounded `timeout` unlock   | `Failure` (when lock was acquired)         | `err`  | `130`/`129` |
 | Other `restic` / hook / `MQTT` error     | Bounded `timeout` unlock   | `Failure` (when lock was acquired)         | `err`  | Exact code  |
@@ -248,10 +249,12 @@ single-message device discovery payloads under `homeassistant/device/` (exact pa
   line-oriented `jq` filter so multi-hour verbose progress streams consume constant memory while preserving `restic`'s
   pipeline exit status, then merges the final `summary` record with `restic --no-lock stats latest --json`.
   `_common::emit_event` feeds event `data` payloads over `stdin` (`< <(printf '%s' ...)`) so payloads larger than
-  `ARG_MAX` never fail `execve`. `restic-fleet stats` buffers and validates single-object JSON in memory before opening
-  a `mosquitto_pub` connection so slow remote scans never time out mid-publish, while `restic-fleet check` streams
-  `restic check --json` line-by-line via `_check::run_stream` (retaining only the last `summary` object and forwarding
-  non-`summary` lines to `stderr` only under `--restic-verbose`).
+  `ARG_MAX` never fail `execve`. `restic-fleet stats` publishes `Running` and, when linked to a backup config name with
+  `scheduler` installed and not disabled, `.../next_start` via short-lived `mosquitto_pub` calls first, then buffers and
+  validates the full single-object JSON response in memory before publishing `.../stats` and `Idle` so slow remote scans
+  never hold a broker connection open mid-scan, while `restic-fleet check` streams `restic check --json` line-by-line
+  via `_check::run_stream` (retaining only the last `summary` object and forwarding non-`summary` lines to `stderr`
+  only under `--restic-verbose`).
 - **Cross-manager `next_start` discovery**: `scheduler::next-run` queries both system and `--user` `systemd` managers
   for `restic-backup-*@<conf>-<env>.timer` (using `--output=json` on modern `Linux` with text fallback, and text
   `list-timers` on `Synology DSM`), returning the earliest upcoming UTC timestamp or empty output (published as JSON

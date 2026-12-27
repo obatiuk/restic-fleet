@@ -391,10 +391,12 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
   it fails with an error instead of falling back to `/tmp`. Locks open in append mode (`>>`) without truncating existing
   files and refuse symlinks, non-regular files, and files owned by another user both before and after opening.
 - **External lock contention (`exit 11`)**: Every locking command passes `--retry-lock "${REPO_RETRY_LOCK:-30m}"` and
-  never runs `restic unlock` on `exit 11`. When `restic` itself exits `11`, `backup` and `copy` report `Failure` with an
-  `err` notification, whereas `check` and `prune` report `Skipped` with a `warn` notification (leaving
-  `.../state` untouched). If a follow-up step (`REPO_POST_VERIFY_CMD` or `--with-stats`) fails with exit
-  `11` after `prune` or `copy` succeeded, it reports `Failure` and `err` with that follow-up failure reason.
+  never runs `restic unlock` on `exit 11`. When `restic` itself exits `11`, `backup` reports `Failure` with an `err`
+  notification, `copy` sends an `err` notification without emitting `MQTT` `Failure` state, and `check` and `prune`
+  report `Skipped` with a `warn` notification while leaving `.../state` untouched. If a follow-up step, such as
+  `REPO_POST_VERIFY_CMD` or `--with-stats`, fails with exit `11` after `backup` or `prune` succeeded, it reports
+  `Failure` and `err` with that follow-up failure reason; on `copy`, it sends `err` with that reason without emitting
+  `MQTT` `Failure` state.
 - **Graceful `SIGTERM` stops (`exit 143`)**: Stopping a running unit via `SIGTERM` (`systemctl stop`) runs bounded
   `restic unlock` if a mutating `restic` step was armed, cleans `BACKUP_TEMP_FILES`, releases the local `flock`,
   reverts an active `Running` `MQTT` state to `Idle`, sends a `warn` notification instead of `err`, and exits `143`.
@@ -407,14 +409,14 @@ these helpers are available inside `.env.restic.<env>` and `.conf.backup.<conf>`
   sharing a repository across machines), and `forget-prune` runs `restic forget --prune` inline (suited for single-host
   repositories).
 
-| Exit Code      | Meaning & Lifecycle Behavior                                                                                            |
-| :------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| `0`            | Primary operation and all enabled follow-up steps succeeded (`Idle`)                                                    |
-| `1`            | CLI, config, permission, prerequisite, or JSON validation failure (`check` also exits `1` when `num_errors > 0`)        |
-| `3`            | `backup` saved a partial snapshot (`Partial` + `warn`); `3` from follow-up steps or other commands is `Failure`         |
-| `11`           | External repository lock contention (`Failure` + `err` on `backup`/`copy`; `Skipped` + `warn` on `check`/`prune`)       |
-| `143`          | Graceful `SIGTERM` stop (`Idle` when `Running` was published + `warn`)                                                  |
-| Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh          |
+| Exit Code      | Meaning & Lifecycle Behavior                                                                                                     |
+| :------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| `0`            | Primary operation and all enabled follow-up steps succeeded (`Idle`)                                                             |
+| `1`            | CLI, config, permission, prerequisite, or JSON validation failure (`check` also exits `1` when `num_errors > 0`)                 |
+| `3`            | `backup` saved a partial snapshot (`Partial` + `warn`); `3` from follow-up steps or other commands is `Failure`                  |
+| `11`           | External repository lock contention (`Failure` + `err` on `backup`; `err` only on `copy`; `Skipped` + `warn` on `check`/`prune`) |
+| `143`          | Graceful `SIGTERM` stop (`Idle` when `Running` was published + `warn`)                                                           |
+| Other non-zero | Exact exit code propagated from `restic`, a pre-flight or post-verify hook, `MQTT` publish, or `stats` refresh                   |
 
 ### Logging & Verbosity
 

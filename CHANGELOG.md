@@ -4,6 +4,13 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## v0.0.1
 
+- Normalize macOS platform paths and Bash 4.1+ re-execution before resolving script paths in both the main CLI and
+  standalone unit manager
+- Check Synology DSM notification binaries accurately in read-only doctor output
+- Clarify repository check warnings and errors when summary JSON is absent so they reflect skipped summary publishing
+  instead of state publishing
+- Document that snapshot copy omits MQTT failure state on exit 11 while still sending error alerts, including
+  follow-up failures
 - Add Bash, Zsh, and Fish shell completions with safe extension and configuration discovery that skips example files
   and never executes configuration files
 - Report installed or absent shell completions in read-only doctor output without warnings when omitted
