@@ -4,6 +4,8 @@ Finished work, newest first. Open work lives in [docs/TODO.md](docs/TODO.md).
 
 ## v0.0.1
 
+- Add a Copr source RPM Makefile, optional RPM and Copr packaging targets and variables, and GNU Make and Bash
+  portability guidance in the development guide
 - Normalize macOS platform paths and Bash 4.1+ re-execution before resolving script paths in both the main CLI and
   standalone unit manager
 - Check Synology DSM notification binaries accurately in read-only doctor output

@@ -71,6 +71,12 @@ make -pq >/dev/null
 make -nB check
 ```
 
+### `Makefile` Portability
+
+`Makefile` and `.copr/Makefile` require `GNU Make` 4+ (`gmake` on `macOS`, not `/usr/bin/make` 3.81). Because
+`SHELL := /bin/bash` invokes `Bash` 3.2 on `macOS`, `Makefile` recipes must stay `Bash` 3.2-safe (no `mapfile`,
+associative arrays, or `Bash` 4+ parameter expansions).
+
 ## Repository Tooling & AST Workflow
 
 Helper scripts under `build/` stay outside installed runtime paths (see [Architecture](architecture.md) for the full
@@ -130,15 +136,50 @@ No `# shellcheck source=` directive is required.
 `%make_install PREFIX=%{_prefix} DATADIR=%{_datadir}` so shell completions land under standard `/usr/share` paths.
 Keep `Version:` aligned with `v*` release tags without the leading `v` prefix (for example, `0.0.1` for tag `v0.0.1`).
 
-Verify the spec in a scratch directory under `.tmp/` (outside tracked paths):
+`.copr/Makefile` provides the `Fedora Copr` SCM `make_srpm` entrypoint. It archives `HEAD` with the
+`restic-fleet-v<version>/` prefix matching `.github/workflows/release.yml` and `%autosetup -n %{name}-v%{version}`,
+then invokes `rpmbuild -bs` to write the `.src.rpm` into `outdir`.
+
+All packaging targets are optional and excluded from `make check`. Outputs default to `.tmp/rpm` (ignored by Git).
+
+| Target       | Action                                                                           |
+| :----------- | :------------------------------------------------------------------------------- |
+| `srpm`       | Build a `.src.rpm` under `RPM_OUT_DIR/SRPMS` via `.copr/Makefile`                |
+| `rpm-build`  | Build source and binary RPMs under `RPM_OUT_DIR` via `rpmbuild -ba`              |
+| `rpm-lint`   | Run `rpmlint` on `SPEC_FILE` and any built `.src.rpm` or `.rpm` artifacts        |
+| `rpm-review` | Run `fedora-review` on the generated `.src.rpm` under `RPM_OUT_DIR/review`       |
+| `copr-build` | Submit the generated `.src.rpm` to `Fedora Copr` (requires `COPR_PROJECT`)       |
+
+Optional `?=` variables override tool binaries, paths, and `Copr` settings without editing `Makefile`:
+
+| Variable        | Default                           | Purpose                                                       |
+| :-------------- | :-------------------------------- | :------------------------------------------------------------ |
+| `RPMBUILD`      | `rpmbuild`                        | `rpmbuild` binary name or path                                |
+| `RPMLINT`       | `rpmlint`                         | `rpmlint` binary name or path                                 |
+| `FEDORA_REVIEW` | `fedora-review`                   | `fedora-review` binary name or path                           |
+| `COPR_CLI`      | `copr-cli`                        | `copr-cli` binary name or path                                |
+| `COPR_CONFIG`   | empty                             | Optional path passed as `--config` to `copr-cli`              |
+| `COPR_PROJECT`  | empty                             | Target `Copr` project (`<user>/restic-fleet`)                 |
+| `SPEC_FILE`     | `packaging/rpm/restic-fleet.spec` | Path to the `RPM` spec file                                   |
+| `RPM_OUT_DIR`   | `$(CURDIR)/.tmp/rpm`              | Scratch directory for generated RPM artifacts and review data |
 
 ```bash
-mkdir -p .tmp/rpmbuild/SOURCES .tmp/rpmbuild/SPECS
-git archive --format=tar --prefix=restic-fleet-v0.0.1/ HEAD | gzip -n -9 > .tmp/rpmbuild/SOURCES/restic-fleet-v0.0.1.tar.gz
-cp packaging/rpm/restic-fleet.spec .tmp/rpmbuild/SPECS/
-rpmbuild --define "_topdir $PWD/.tmp/rpmbuild" -ba .tmp/rpmbuild/SPECS/restic-fleet.spec
+# Build a source RPM directly with the Copr entrypoint
+make -f .copr/Makefile srpm outdir=.tmp/rpm/SRPMS
+
+# Build, lint, and review locally
+make srpm
+make rpm-build
+make rpm-lint
+make rpm-review
+
+# Submit to Fedora Copr (credentials stay outside the repository)
+make copr-build COPR_PROJECT=<user>/restic-fleet
+make copr-build COPR_PROJECT=<user>/restic-fleet COPR_CONFIG=/path/to/copr
 ```
 
+- **Prerequisites (`rpm-review`)**: `fedora-review` requires `mock` installed and membership in the `mock` group.
+- **Copr credentials**: Keep API tokens outside the repository in `~/.config/copr` or pass `COPR_CONFIG=/path/to/copr`.
 - **Maintainer email in `%changelog`**: `build/check-pii.sh` grants a narrow `email-address` exemption strictly for
   `RPM` `%changelog` header lines in `packaging/rpm/restic-fleet.spec`; all other lines, sections, and rules stay
   enforced.
