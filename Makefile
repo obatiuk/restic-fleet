@@ -173,96 +173,35 @@ install-comp-fish: src/share/fish/vendor_completions.d/restic-fleet.fish
 
 .PHONY: srpm
 srpm: .copr/Makefile $(SPEC_FILE) ## Build source RPM into RPM_OUT_DIR using .copr/Makefile
-	@if ! command -v "$(RPMBUILD)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(RPMBUILD)" >&2
-		exit 1
-	fi
-	$(MAKE) -f "$<" srpm outdir="$(RPM_OUT_DIR)/SRPMS" spec="$(SPEC_FILE)" RPMBUILD="$(RPMBUILD)"
+	@$(MAKE) --no-print-directory -f "$<" srpm \
+		outdir="$(RPM_OUT_DIR)/SRPMS" spec="$(SPEC_FILE)" RPMBUILD="$(RPMBUILD)"
 
 .PHONY: rpm-build
 rpm-build: $(SPEC_FILE) ## Build source and binary RPMs into RPM_OUT_DIR
-	@if ! command -v "$(RPMBUILD)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(RPMBUILD)" >&2
-		exit 1
-	fi
-	_name="$$(awk '$$1 == "Name:" { print $$2; exit }' "$<")"
-	_version="$$(awk '$$1 == "Version:" { print $$2; exit }' "$<")"
-	if [ -z "$${_name}" ] || [ -z "$${_version}" ]; then
-		printf 'ERROR: failed to parse Name or Version from %s\n' "$<" >&2
-		exit 1
-	fi
-	_prefix="$${_name}-v$${_version}"
-	mkdir -p -- "$(RPM_OUT_DIR)/SOURCES" "$(RPM_OUT_DIR)/SPECS"
-	_topdir="$$(cd -- "$(RPM_OUT_DIR)" && pwd)"
-	git archive --format=tar --prefix="$${_prefix}/" HEAD \
-		| gzip -n -9 >"$${_topdir}/SOURCES/$${_prefix}.tar.gz"
-	cp -- "$<" "$${_topdir}/SPECS/$$(basename -- "$<")"
-	"$(RPMBUILD)" --define "_topdir $${_topdir}" -ba "$${_topdir}/SPECS/$$(basename -- "$<")"
+	@_prefix="$$(awk '$$1 == "Name:" { n = $$2 } $$1 == "Version:" { v = $$2 } \
+		END { if (!n || !v) exit 1; print n "-v" v }' "$<")"
+	mkdir -p -- "$(RPM_OUT_DIR)/SOURCES"
+	git archive --prefix="$${_prefix}/" HEAD | gzip -n -9 >"$(RPM_OUT_DIR)/SOURCES/$${_prefix}.tar.gz"
+	"$(RPMBUILD)" --define "_topdir $$(cd -- "$(RPM_OUT_DIR)" && pwd)" -ba "$<"
 
 .PHONY: rpm-lint
 rpm-lint: $(SPEC_FILE) ## Run rpmlint against the spec file and any built RPM artifacts
-	@if ! command -v "$(RPMLINT)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(RPMLINT)" >&2
-		exit 1
-	fi
-	_targets=("$<")
-	for _rpm in "$(RPM_OUT_DIR)"/SRPMS/*.src.rpm "$(RPM_OUT_DIR)"/RPMS/*/*.rpm; do
-		if [ -f "$${_rpm}" ]; then
-			_targets+=("$${_rpm}")
-		fi
-	done
-	"$(RPMLINT)" "$${_targets[@]}"
+	@shopt -s nullglob
+	"$(RPMLINT)" "$<" "$(RPM_OUT_DIR)"/SRPMS/*.src.rpm "$(RPM_OUT_DIR)"/RPMS/*/*.rpm
 
 .PHONY: rpm-review
 rpm-review: srpm ## Run fedora-review on the generated source RPM (requires mock group)
-	@if ! command -v "$(FEDORA_REVIEW)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(FEDORA_REVIEW)" >&2
-		exit 1
-	fi
-	_srpm=""
-	for _f in "$(RPM_OUT_DIR)"/SRPMS/*.src.rpm; do
-		if [ -f "$${_f}" ]; then
-			if [ -z "$${_srpm}" ] || [ "$${_f}" -nt "$${_srpm}" ]; then
-				_srpm="$${_f}"
-			fi
-		fi
-	done
-	if [ -z "$${_srpm}" ]; then
-		printf 'ERROR: no .src.rpm found in %s/SRPMS\n' "$(RPM_OUT_DIR)" >&2
-		exit 1
-	fi
-	_srpm="$$(cd -- "$$(dirname -- "$${_srpm}")" && pwd)/$$(basename -- "$${_srpm}")"
-	mkdir -p -- "$(RPM_OUT_DIR)/review"
-	cd -- "$(RPM_OUT_DIR)/review"
+	@_dir="$$(cd -- "$(RPM_OUT_DIR)" && pwd)"
+	_srpm="$$(ls -1t "$${_dir}"/SRPMS/*.src.rpm | awk 'NR == 1')"
+	mkdir -p -- "$${_dir}/review"
+	cd -- "$${_dir}/review"
 	"$(FEDORA_REVIEW)" --rpm-spec -n "$${_srpm}"
 
 .PHONY: copr-build
 copr-build: srpm ## Submit source RPM to Fedora Copr (requires COPR_PROJECT)
-	@if ! command -v "$(COPR_CLI)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(COPR_CLI)" >&2
-		exit 1
-	fi
-	if [ -z "$(COPR_PROJECT)" ]; then
-		printf 'ERROR: COPR_PROJECT must be set (for example, COPR_PROJECT=<user>/restic-fleet)\n' >&2
-		exit 1
-	fi
-	_srpm=""
-	for _f in "$(RPM_OUT_DIR)"/SRPMS/*.src.rpm; do
-		if [ -f "$${_f}" ]; then
-			if [ -z "$${_srpm}" ] || [ "$${_f}" -nt "$${_srpm}" ]; then
-				_srpm="$${_f}"
-			fi
-		fi
-	done
-	if [ -z "$${_srpm}" ]; then
-		printf 'ERROR: no .src.rpm found in %s/SRPMS\n' "$(RPM_OUT_DIR)" >&2
-		exit 1
-	fi
-	_args=()
-	if [ -n "$(COPR_CONFIG)" ]; then
-		_args+=(--config "$(COPR_CONFIG)")
-	fi
-	"$(COPR_CLI)" $${_args[@]+"$${_args[@]}"} build "$(COPR_PROJECT)" "$${_srpm}"
+	@test -n "$(COPR_PROJECT)" || { printf 'ERROR: set COPR_PROJECT=<user>/restic-fleet\n' >&2; exit 1; }
+	_srpm="$$(ls -1t "$(RPM_OUT_DIR)"/SRPMS/*.src.rpm | awk 'NR == 1')"
+	"$(COPR_CLI)" $(if $(COPR_CONFIG),--config "$(COPR_CONFIG)") build "$(COPR_PROJECT)" "$${_srpm}"
 
 ########################################################################################################################
 #

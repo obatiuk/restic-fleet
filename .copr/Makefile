@@ -17,10 +17,10 @@ SHELL := /bin/bash
 .ONESHELL:
 .SHELLFLAGS := -eu -o pipefail -c
 
-outdir ?= $(CURDIR)
-spec ?= packaging/rpm/restic-fleet.spec
-RPMBUILD ?= rpmbuild
 REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+outdir ?= $(CURDIR)
+spec ?= $(REPO_ROOT)/packaging/rpm/restic-fleet.spec
+RPMBUILD ?= rpmbuild
 
 ########################################################################################################################
 #
@@ -28,40 +28,14 @@ REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 #
 ##@ Packaging
 
+.PHONY: srpm
 srpm: ## Build a source RPM into outdir using the configured spec file
-	@if ! command -v "$(RPMBUILD)" >/dev/null 2>&1; then
-		printf 'ERROR: %s not found on PATH\n' "$(RPMBUILD)" >&2
-		exit 1
-	fi
-	_spec="$(spec)"
-	case "$${_spec}" in
-	/*) ;;
-	*)
-		if [ -r "$${_spec}" ]; then
-			_spec="$$(pwd)/$${_spec}"
-		else
-			_spec="$(REPO_ROOT)/$${_spec}"
-		fi
-		;;
-	esac
-	if [ ! -r "$${_spec}" ]; then
-		printf 'ERROR: spec file is not readable: %s\n' "$(spec)" >&2
-		exit 1
-	fi
-	_name="$$(awk '$$1 == "Name:" { print $$2; exit }' "$${_spec}")"
-	_version="$$(awk '$$1 == "Version:" { print $$2; exit }' "$${_spec}")"
-	if [ -z "$${_name}" ] || [ -z "$${_version}" ]; then
-		printf 'ERROR: failed to parse Name or Version from %s\n' "$${_spec}" >&2
-		exit 1
-	fi
-	_prefix="$${_name}-v$${_version}"
-	mkdir -p -- "$(outdir)"
-	_outdir="$$(cd -- "$(outdir)" && pwd)"
+	@_prefix="$$(awk '$$1 == "Name:" { n = $$2 } $$1 == "Version:" { v = $$2 } \
+		END { if (!n || !v) exit 1; print n "-v" v }' "$(spec)")"
 	_tmp="$$(mktemp -d)"
 	trap 'rm -rf -- "$${_tmp}"' EXIT
-	git -C "$(REPO_ROOT)" archive --format=tar --prefix="$${_prefix}/" HEAD \
-		| gzip -n -9 >"$${_tmp}/$${_prefix}.tar.gz"
-	"$(RPMBUILD)" -bs --define "_topdir $${_tmp}" \
-		--define "_sourcedir $${_tmp}" --define "_srcrpmdir $${_outdir}" "$${_spec}"
-
-.PHONY: srpm
+	mkdir -p -- "$(outdir)"
+	_outdir="$$(cd -- "$(outdir)" && pwd)"
+	git -C "$(REPO_ROOT)" archive --prefix="$${_prefix}/" HEAD | gzip -n -9 >"$${_tmp}/$${_prefix}.tar.gz"
+	"$(RPMBUILD)" -bs --define "_topdir $${_tmp}" --define "_sourcedir $${_tmp}" \
+		--define "_srcrpmdir $${_outdir}" "$(spec)"
