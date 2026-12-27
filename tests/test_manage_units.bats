@@ -3927,6 +3927,76 @@ EOF
     assert_stderr --partial "readlink -f"
 }
 
+@test "manage-units: Regression: standalone manage.sh runs bootstrap-platform before readlink -f path resolution" {
+    local _init_bin="${CASE_DIR}/darwin-init-bin"
+    local _gnu_bin="${CASE_DIR}/darwin-gnu-bin"
+    local _mock_brew_bash="${CASE_DIR}/mock-brew-bash"
+    local _real_dirname _real_readlink _real_cat
+    _real_dirname="$(command -v dirname)"
+    _real_readlink="$(command -v readlink)"
+    _real_cat="$(command -v cat)"
+
+    mock_install_uname "${_init_bin}"
+    ln -s "${_real_dirname}" "${_init_bin}/dirname"
+    ln -s "${_real_cat}" "${_init_bin}/cat"
+    write_exec "${_init_bin}/readlink" <<EOF
+#!${BASH}
+exit 1
+EOF
+
+    mkdir -p "${_gnu_bin}"
+    ln -s "${_real_readlink}" "${_gnu_bin}/readlink"
+
+    write_exec "${_mock_brew_bash}" <<EOF
+#!${BASH}
+printf 'REEXEC_OK:%s\n' "\${_RESTIC_FLEET_REEXECED:-}"
+EOF
+
+    # Case 1: Darwin with Bash >= 4 resolves readlink -f from RESTIC_FLEET_BIN_PATH before path lookup
+    run --separate-stderr env -u _RESTIC_FLEET_REEXECED \
+        PATH="${_init_bin}" \
+        RESTIC_FLEET_BIN_PATH="${_gnu_bin}" \
+        MOCK_UNAME_S="Darwin" \
+        RESTIC_FLEET_BASH_MAJOR_OVERRIDE="5" \
+        "${BASH}" "${MANAGE_UNITS}" --help
+    assert_success
+    assert_output --partial "Usage:"
+    refute_stderr
+
+    # Case 2: Darwin with Bash < 4 re-execs under Homebrew bash before failing on stock readlink
+    run --separate-stderr env -u _RESTIC_FLEET_REEXECED \
+        PATH="${_init_bin}" \
+        RESTIC_FLEET_BIN_PATH="" \
+        MOCK_UNAME_S="Darwin" \
+        RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
+        RESTIC_FLEET_HOMEBREW_BASH="${_mock_brew_bash}" \
+        "${BASH}" "${MANAGE_UNITS}" --help
+    assert_success
+    assert_output "REEXEC_OK:1"
+    refute_stderr
+}
+
+@test "manage-units: Regression: --help succeeds without external cat in PATH" {
+    local _min_bin="${CASE_DIR}/no-cat-bin"
+    local _real_dirname _real_readlink
+    _real_dirname="$(command -v dirname)"
+    _real_readlink="$(command -v readlink)"
+
+    mkdir -p "${_min_bin}"
+    ln -s "${_real_dirname}" "${_min_bin}/dirname"
+    ln -s "${_real_readlink}" "${_min_bin}/readlink"
+
+    run --separate-stderr env PATH="${_min_bin}" "${BASH}" "${MANAGE_UNITS}" --help
+    assert_success
+    assert_output --partial "Usage: restic-fleet units <command> [options]"
+    refute_stderr
+
+    run --separate-stderr env PATH="${_min_bin}" "${BASH}" "${MANAGE_UNITS}" render --help
+    assert_success
+    assert_output --partial "Usage: restic-fleet units <command> [options]"
+    refute_stderr
+}
+
 @test "manage-units: Verify default manifest auto-discovery follows --config > RESTIC_FLEET_CONFIG > XDG_CONFIG_HOME > HOME/.config" {
     local _empty_home="${CASE_DIR}/empty-home"
     local _fake_home="${CASE_DIR}/def-home"

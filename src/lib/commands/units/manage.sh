@@ -33,6 +33,36 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
 fi
 
+# Resolve _UNITS_DIR without GNU readlink -f so standalone startup can source
+# restic-fleet and run bootstrap-platform first on stock macOS.
+_units::resolve_bootstrap_dir() {
+    local _src="${BASH_SOURCE[0]:-$0}"
+    local _dir="" _link="" _rl_arg="" _hops=0
+    while [[ -L "${_src}" ]]; do
+        _hops=$((_hops + 1))
+        if ((_hops > 40)); then
+            printf 'ERROR: Too many symlink levels while resolving script path: %s\n' "${_src}" >&2
+            return 1
+        fi
+        _rl_arg="${_src}"
+        if [[ "${_rl_arg}" == -* ]]; then
+            _rl_arg="./${_rl_arg}"
+        fi
+        _link="$(readlink "${_rl_arg}" 2>/dev/null)" || break
+        if [[ "${_link}" == /* ]]; then
+            _src="${_link}"
+        else
+            _dir="$(dirname -- "${_src}")"
+            _src="${_dir}/${_link}"
+        fi
+    done
+    _dir="$(dirname -- "${_src}")"
+    if ! _UNITS_DIR="$(cd -P -- "${_dir}" 2>/dev/null && pwd -P)" || [[ -z "${_UNITS_DIR}" ]]; then
+        printf 'ERROR: Unable to resolve script directory: %s\n' "${_dir}" >&2
+        return 1
+    fi
+}
+
 _units::resolve_dir() {
     local _script_path=""
     if ! command -v readlink >/dev/null 2>&1 ||
@@ -65,15 +95,18 @@ _units::ensure_core() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    _units::resolve_dir || exit 1
+    _units::resolve_bootstrap_dir || exit 1
     _units::ensure_core || exit 1
     restic-fleet::common::bootstrap-platform "$0" "$@"
+    _units::resolve_dir || exit 1
 fi
 
 if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
     _RESTIC_FLEET_UNITS_MANAGE_LOADED=1
-    _units::resolve_dir || return 1
-    _units::ensure_core || return 1
+    if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+        _units::resolve_dir || return 1
+        _units::ensure_core || return 1
+    fi
     # Internal runner state shared with manage.sh and scheduler backends.
     _UNITS_DIR="${_UNITS_DIR:-}"
     _RENDER_AWK="${_RENDER_AWK:-}"
@@ -1081,8 +1114,7 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
 
     # Print CLI usage text and option summary to stdout.
     _units::usage() {
-        cat <<'EOF'
-Usage: restic-fleet units <command> [options]
+        printf '%s\n' 'Usage: restic-fleet units <command> [options]
 
 Render, validate, install, manage, and verify cross-platform systemd and
 launchd scheduler units from a declarative .conf.restic-fleet manifest.
@@ -1107,8 +1139,7 @@ Options:
   --output <mode>      Output format: human (default) or json
   -q, --quiet          Suppress informational output and human summaries (keep errors and JSON)
   -v, --verbose        Print timestamped progress lines to stderr
-  -h, --help           Show this help message
-EOF
+  -h, --help           Show this help message'
     }
 
     # Validate --output mode ('human' or 'json') and assign _OUTPUT_MODE.
@@ -1212,7 +1243,7 @@ EOF
 
         case "$1" in
             -h | --help)
-                _units::usage
+                _units::usage || return 1
                 exit 0
                 ;;
             render | install | uninstall | enable | disable | status | check)
@@ -1235,7 +1266,7 @@ EOF
             esac
             case "$1" in
                 -h | --help)
-                    _units::usage
+                    _units::usage || return 1
                     exit 0
                     ;;
                 -q | --quiet)

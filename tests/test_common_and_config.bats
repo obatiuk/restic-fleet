@@ -212,6 +212,53 @@ EOF
     assert_stderr --partial "ERROR:"
 }
 
+@test "common-config: Regression: restic-fleet runs bootstrap-platform before readlink -f path resolution" {
+    local _init_bin="${BATS_TEST_TMPDIR}/darwin-init-bin"
+    local _gnu_bin="${BATS_TEST_TMPDIR}/darwin-gnu-bin"
+    local _mock_brew_bash="${BATS_TEST_TMPDIR}/mock-brew-bash"
+    local _real_dirname _real_readlink
+    _real_dirname="$(command -v dirname)"
+    _real_readlink="$(command -v readlink)"
+
+    mock_install_uname "${_init_bin}"
+    ln -s "${_real_dirname}" "${_init_bin}/dirname"
+    write_exec "${_init_bin}/readlink" <<EOF
+#!${BASH}
+exit 1
+EOF
+
+    mkdir -p "${_gnu_bin}"
+    ln -s "${_real_readlink}" "${_gnu_bin}/readlink"
+
+    write_exec "${_mock_brew_bash}" <<EOF
+#!${BASH}
+printf 'REEXEC_OK:%s\n' "\${_RESTIC_FLEET_REEXECED:-}"
+EOF
+
+    # Case 1: Darwin with Bash >= 4 resolves readlink -f from RESTIC_FLEET_BIN_PATH before path lookup
+    run --separate-stderr env -u _RESTIC_FLEET_REEXECED \
+        PATH="${_init_bin}" \
+        RESTIC_FLEET_BIN_PATH="${_gnu_bin}" \
+        MOCK_UNAME_S="Darwin" \
+        RESTIC_FLEET_BASH_MAJOR_OVERRIDE="5" \
+        "${BASH}" "${COMMON_LIB}" --version
+    assert_success
+    assert_output "restic-fleet v0.0.1"
+    refute_stderr
+
+    # Case 2: Darwin with Bash < 4 re-execs under Homebrew bash before failing on stock readlink
+    run --separate-stderr env -u _RESTIC_FLEET_REEXECED \
+        PATH="${_init_bin}" \
+        RESTIC_FLEET_BIN_PATH="" \
+        MOCK_UNAME_S="Darwin" \
+        RESTIC_FLEET_BASH_MAJOR_OVERRIDE="3" \
+        RESTIC_FLEET_HOMEBREW_BASH="${_mock_brew_bash}" \
+        "${BASH}" "${COMMON_LIB}" --version
+    assert_success
+    assert_output "REEXEC_OK:1"
+    refute_stderr
+}
+
 @test "common-config: Verify multi-word REPO_RESTIC_CMD array parsing, executable validation, and invocation" {
     local _mock_bin="${BATS_TEST_TMPDIR}/mock-bin"
     write_exec "${_mock_bin}/sudo" <<EOF

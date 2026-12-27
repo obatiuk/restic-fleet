@@ -71,7 +71,7 @@ EOF
     assert_success
     assert_output --partial "Usage:"
     assert_output --partial "  --env-file <path>"
-    assert_output --partial -- "--subset"
+    assert_output --partial -- "--subset <size|%|none>"
     refute_output --partial "choose one"
     refute_output --partial -- "--config-dir"
     refute_output --partial -- "--instance"
@@ -253,7 +253,9 @@ EOF
         MOCK_RESTIC_STDOUT_CHECK="${_chk}" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
     assert_failure 11
-    assert_stderr --partial "Warning:"
+    local _exp_warn="Warning: Repository lock is held by another host (exit 11);"
+    _exp_warn+=" skipping restic unlock and check summary publish."
+    assert_stderr --partial "${_exp_warn}"
 
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
@@ -334,6 +336,7 @@ EOF
         MOCK_RESTIC_STDOUT_CHECK="Fatal: connection reset by peer" \
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
     assert_failure 3
+    assert_stderr --partial "skipping check summary publish."
     assert_equal "$(mock_mqtt_count)" "3"
     assert_equal "$(mock_mqtt_payload 2)" '{"state":"Running"}'
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
@@ -355,6 +358,7 @@ EOF
         --env-file "${CASE_CFG}/.env.restic.primary-infra"
     assert_success
     assert_stderr --partial "Warning:"
+    assert_stderr --partial "skipping check summary publish."
     assert_equal "$(mock_mqtt_count)" "3"
     assert_equal "$(mock_mqtt_payload 2)" '{"state":"Running"}'
     assert_equal "$(mock_mqtt_payload 3)" '{"state":"Idle"}'
@@ -578,6 +582,9 @@ EOF
     assert_output --partial "Usage:"
     assert_output --partial "  --env-file <path>"
     assert_output --partial -- "--with-stats"
+    local _exp_verbose="  --restic-verbose <1|2>      "
+    _exp_verbose+="Pass --verbose=<1|2> to restic prune (stdout suppressed with -q)"
+    assert_output --partial "${_exp_verbose}"
     refute_output --partial "choose one"
     refute_output --partial -- "--config-dir"
     refute_output --partial -- "--instance"
@@ -942,6 +949,9 @@ EOF
     assert_output --partial -- "--tag"
     assert_output --partial -- "--host"
     assert_output --partial -- "--with-stats"
+    local _exp_verbose="  --restic-verbose <1|2>      "
+    _exp_verbose+="Pass --verbose=<1|2> to restic copy (stdout suppressed with -q)"
+    assert_output --partial "${_exp_verbose}"
     refute_output --partial "choose one"
     refute_output --partial -- "--config-dir"
     refute_output --partial -- "--instance"
@@ -2118,7 +2128,7 @@ EOF
         "NOTIFY_EXEC:[err][Restic Copy: primary-infra->cloud-infra@myhost][Repository stats refresh failed (exit 5).]"
 }
 
-@test "check-prune: Regression: prune and copy follow-up steps exiting 11 report Failure and err with fail_reason" {
+@test "check-prune: Regression: prune reports Failure and copy omits MQTT Failure state on follow-up exit 11" {
     _write_cloud_env
     local _repo_base="homeassistant/device/restic-repo-primary-infra"
     local _notify_hook="${CASE_DIR}/notify-followup-11.sh"
@@ -2181,10 +2191,13 @@ EOF
     assert_output --partial \
         "NOTIFY_EXEC:[err][Restic Prune: primary-infra@myhost][Repository stats refresh failed (exit 11).]"
 
-    # 3. restic-fleet copy succeeds, REPO_POST_VERIFY_CMD exits 11 -> preserves Post-upload verification failed reason
+    # 3. restic-fleet copy succeeds, REPO_POST_VERIFY_CMD exits 11 -> err alert only, no MQTT Failure state
     mock_reset_logs
     run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
-        REPO_NOTIFY_BACKENDS="exec" \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="synology mqtt exec" \
+        REPO_NOTIFY_MQTT_TOPIC="home/alerts/restic" \
+        REPO_NOTIFY_MQTT_SEVERITIES="err" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         REPO_POST_VERIFY_CMD="exit 11" \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
@@ -2192,15 +2205,25 @@ EOF
     assert_failure 11
     local _exp_copy_verify="NOTIFY_EXEC:[err][Restic Copy: primary-infra->cloud-infra@myhost]"
     _exp_copy_verify+="[Post-upload verification failed (exit 11).]"
+    assert_equal "$(mock_mqtt_count)" "1"
+    assert_equal "$(mock_mqtt_topic 1)" "home/alerts/restic"
+    assert_equal "$(mock_mqtt_payload 1)" \
+        '{"title":"Restic Copy: primary-infra->cloud-infra@myhost","message":"Post-upload verification failed (exit 11)."}'
+    run mock_mqtt_topics
+    refute_output --partial "state"
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
+    assert_output --partial "SYNONOTIFY:[DSMSupportFormCustomFailure]"
     assert_output --partial "${_exp_copy_verify}"
     refute_output --partial "repository lock held by another host"
 
-    # 4. restic-fleet copy succeeds, --with-stats exits 11 -> preserves Repository stats refresh failed reason
+    # 4. restic-fleet copy succeeds, --with-stats exits 11 -> stats reports Failure; copy emits err alert only
     mock_reset_logs
     run --separate-stderr _run_agent "${_staged}/bin/restic-fleet" copy \
-        REPO_NOTIFY_BACKENDS="exec" \
+        REPO_MQTT_ENABLED="true" \
+        REPO_NOTIFY_BACKENDS="synology mqtt exec" \
+        REPO_NOTIFY_MQTT_TOPIC="home/alerts/restic" \
+        REPO_NOTIFY_MQTT_SEVERITIES="err" \
         REPO_NOTIFY_CMD="${_notify_hook}" \
         MOCK_RESTIC_EXIT_STATS=11 \
         --env-file "${CASE_CFG}/.env.restic.cloud-infra" \
@@ -2209,8 +2232,20 @@ EOF
     assert_failure 11
     local _exp_copy_stats="NOTIFY_EXEC:[err][Restic Copy: primary-infra->cloud-infra@myhost]"
     _exp_copy_stats+="[Repository stats refresh failed (exit 11).]"
+    local _cloud_base="homeassistant/device/restic-repo-cloud-infra"
+    assert_equal "$(mock_mqtt_count)" "5"
+    assert_equal "$(mock_mqtt_topic 1)" "${_cloud_base}/config"
+    assert_equal "$(mock_mqtt_topic 2)" "${_cloud_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 2)" '{"state":"Running"}'
+    assert_equal "$(mock_mqtt_topic 3)" "${_cloud_base}/stats_state"
+    assert_equal "$(mock_mqtt_payload 3)" '{"state":"Failure"}'
+    assert_equal "$(mock_mqtt_topic 4)" "home/alerts/restic"
+    assert_equal "$(mock_mqtt_topic 5)" "home/alerts/restic"
+    assert_equal "$(mock_mqtt_payload 5)" \
+        '{"title":"Restic Copy: primary-infra->cloud-infra@myhost","message":"Repository stats refresh failed (exit 11)."}'
     run cat "${MOCK_LOG}"
     refute_output --partial "RESTIC(unlock|"
+    assert_output --partial "SYNONOTIFY:[DSMSupportFormCustomFailure]"
     assert_output --partial "${_exp_copy_stats}"
     refute_output --partial "repository lock held by another host"
 }
@@ -2721,4 +2756,48 @@ EOF
     assert_success
     run grep -- '--verbose' "${MOCK_LOG}"
     assert_failure 1
+
+    # prune live: -q with --restic-verbose 2 suppresses stdout while keeping stderr
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        MOCK_RESTIC_STDOUT_PRUNE="prune-stdout-noise" \
+        MOCK_RESTIC_STDERR_PRUNE="prune-stderr-detail" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --restic-verbose 2 \
+        -q
+    assert_success
+    refute_output --partial "prune-stdout-noise"
+    assert_stderr --partial "prune-stderr-detail"
+    run grep '^RESTIC(prune|' "${MOCK_LOG}"
+    assert_output --partial '[prune][--verbose=2]'
+
+    # prune --dry-run: -q with --restic-verbose=2 suppresses stdout while keeping stderr
+    mock_reset_logs
+    run --separate-stderr _run_prune \
+        MOCK_RESTIC_STDOUT_PRUNE="prune-dry-stdout-noise" \
+        MOCK_RESTIC_STDERR_PRUNE="prune-dry-stderr-detail" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --dry-run \
+        --restic-verbose=2 \
+        -q
+    assert_success
+    refute_output --partial "prune-dry-stdout-noise"
+    assert_stderr --partial "prune-dry-stderr-detail"
+    run grep '^RESTIC(prune|' "${MOCK_LOG}"
+    assert_output --partial '[--no-lock][prune][--dry-run][--verbose=2]'
+
+    # copy live: -q with --restic-verbose 2 suppresses stdout while keeping stderr
+    mock_reset_logs
+    run --separate-stderr _run_copy \
+        MOCK_RESTIC_STDOUT_COPY="copy-stdout-noise" \
+        MOCK_RESTIC_STDERR_COPY="copy-stderr-detail" \
+        --env-file "${CASE_CFG}/.env.restic.primary-infra" \
+        --from-env-file "${CASE_CFG}/.env.restic.source" \
+        --restic-verbose 2 \
+        -q
+    assert_success
+    refute_output --partial "copy-stdout-noise"
+    assert_stderr --partial "copy-stderr-detail"
+    run grep '^RESTIC(copy|' "${MOCK_LOG}"
+    assert_output --partial '[copy][--verbose=2]'
 }

@@ -713,3 +713,53 @@ EOF
     assert_output --partial \
         "OK: completion installed: fish (${_solo}/share/fish/vendor_completions.d/restic-fleet.fish)"
 }
+
+@test "doctor: Regression: synology checks synologset1 and synonotify instead of synodsmnotify" {
+    local _prefix="${CASE_DIR}/prefix-syno"
+    local _dsm_version="${CASE_DIR}/dsm-VERSION"
+    local _syno_bin="${CASE_DIR}/syno-bin"
+    _stage_full_prefix "${_prefix}"
+    : >"${_dsm_version}"
+
+    # 1. Absent optional tools warn for synologset1 and synonotify, never synodsmnotify
+    run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u RESTIC_FLEET_BIN_PATH -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${REQ_BIN}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${_dsm_version}" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_stderr --partial "Warning: Optional tool not found: synologset1"
+    assert_stderr --partial "Warning: Optional tool not found: synonotify"
+    refute_output --partial "synodsmnotify"
+    refute_stderr --partial "synodsmnotify"
+    assert_output --partial "Doctor summary: 0 error(s),"
+
+    # 2. Installed synologset1 and synonotify report OK with their paths (RESTIC_FLEET_BIN_PATH precedes DSM native)
+    mkdir -p "${_syno_bin}"
+    cp -P "${REQ_BIN}"/* "${_syno_bin}/"
+    write_exec "${_syno_bin}/synologset1" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    write_exec "${_syno_bin}/synonotify" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+    run --separate-stderr env \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
+        HOME="${CASE_DIR}/empty-home" \
+        PATH="${_syno_bin}" \
+        RESTIC_FLEET_BIN_PATH="${_syno_bin}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${_dsm_version}" \
+        "${_prefix}/bin/restic-fleet" doctor
+    assert_success
+    assert_output --partial "OK: synologset1 (${_syno_bin}/synologset1)"
+    assert_output --partial "OK: synonotify (${_syno_bin}/synonotify)"
+    refute_output --partial "synodsmnotify"
+    refute_stderr --partial "synodsmnotify"
+    assert_output --partial "Doctor summary: 0 error(s),"
+}

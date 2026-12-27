@@ -1441,7 +1441,8 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
     #     notifies warn.
     #   - Exit 11 without --reason (repository lock held by another host):
     #     * "fail" policy (backup, copy): emits a Failure state event when
-    #       --lock-acquired=1, and notifies err.
+    #       --lock-acquired=1 and --scope is non-empty (copy passes no --scope,
+    #       so it emits no MQTT Failure state), and notifies err.
     #     * "skip" policy (check, prune): emits a Skipped state event when
     #       --lock-acquired=1, and notifies warn.
     #   - Non-empty --reason or other non-zero exits: emits a Failure state event
@@ -1882,9 +1883,9 @@ if [[ -z "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
 fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    _cli::resolve_exec_dirs || exit 1
     # Normalize PATH and re-exec under Bash 4.1+ on macOS before resolving paths.
     restic-fleet::common::bootstrap-platform "$0" "$@"
+    _cli::resolve_exec_dirs || exit 1
     export RESTIC_FLEET_LIB_DIR="${LIB_DIR}"
 fi
 
@@ -4655,7 +4656,7 @@ optional Home Assistant MQTT discovery and state reporting.
 
 Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
-  --subset <size|none>        Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
+  --subset <size|%|none>      Data subset passed to restic --read-data-subset (e.g., 1G, 5%, or none
                               to omit; overrides REPO_CHECK_SUBSET; default: 1G)
   --output <mode>             Output format: human (default) or json
   --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
@@ -4812,10 +4813,10 @@ _check::run() {
         "Running restic check${_RF_CHECK_SUBSET:+ (subset: ${_RF_CHECK_SUBSET})}..."
     _summary_json="$(_check::run_stream "${_check_cmd[@]}")" || _check_exit=$?
 
-    # Exit 11 means another host holds the repo lock: skip unlock and state publish.
+    # Exit 11 means another host holds the repo lock: skip unlock and check summary publish.
     if [[ "${_check_exit}" -eq 11 ]]; then
         restic-fleet::common::warn \
-            "Repository lock is held by another host (exit 11); skipping restic unlock and MQTT state publish."
+            "Repository lock is held by another host (exit 11); skipping restic unlock and check summary publish."
         return 11
     fi
     if _common::is_graceful_stop "${_check_exit}"; then
@@ -4875,11 +4876,11 @@ _check::run() {
     else
         if [[ "${_check_exit}" -eq 0 ]]; then
             restic-fleet::common::warn \
-                "Restic check completed without emitting a JSON summary object; skipping MQTT state publish."
+                "Restic check completed without emitting a JSON summary object; skipping check summary publish."
         else
             restic-fleet::common::err \
                 "Restic check failed (exit ${_check_exit}) without emitting a JSON summary object;" \
-                "skipping MQTT state publish."
+                "skipping check summary publish."
         fi
     fi
 
@@ -5003,7 +5004,7 @@ Options:
   --host <host>               Filter source snapshots by host (repeatable)
   --with-stats                Run repository stats refresh on the target repository after copy succeeds
   --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
-  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic copy (suppressed with -q)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic copy (stdout suppressed with -q)
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
   -h, --help                  Show this help message and exit
@@ -5310,7 +5311,7 @@ Options:
   --env-file <path>           Path to repository environment file (.env.restic.<env>; required)
   --with-stats                Run repository stats refresh in repository-only mode after prune succeeds
   --disable-extension <name>  Disable an optional extension or 'all' for this run only (repeatable)
-  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic prune (suppressed with -q)
+  --restic-verbose <1|2>      Pass --verbose=<1|2> to restic prune (stdout suppressed with -q)
   -n, --dry-run               Preview prune without modifying the repository, unlocking, hooks, alerts, or MQTT
   -q, --quiet                 Suppress informational output, warnings, and non-error stdout
   -v, --verbose               Print timestamped progress lines to stderr
@@ -6281,7 +6282,7 @@ _doctor::cmd() {
     case "${_platform}" in
         linux) _opt_tools+=(systemctl systemd-analyze notify-send systemd-inhibit) ;;
         darwin) _opt_tools+=(launchctl plutil caffeinate) ;;
-        synology) _opt_tools+=(systemctl synodsmnotify) ;;
+        synology) _opt_tools+=(systemctl synologset1 synonotify) ;;
     esac
     for _tool in "${_opt_tools[@]}"; do
         if _tool_path="$(command -v "${_tool}" 2>/dev/null)" && [[ -n "${_tool_path}" ]]; then
