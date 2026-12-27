@@ -821,11 +821,16 @@ EOF
         printf 'temp\n' >"${_tmp_file}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
         exec 6<>"${_ready_fifo}"
+        exec 9<>"${_block_fifo}"
 
         (
             if ! read -r -t 10 _target_pid <&6; then
                 printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                printf 'UNBLOCK\n' >&9
                 exit 1
+            fi
+            if [[ "${_target_pid}" == "STOP" ]]; then
+                exit 0
             fi
             kill "-${_sig}" "${_target_pid}"
         ) 3>&- &
@@ -847,21 +852,24 @@ EOF
                 _lock::install_exit_trap
                 restic-fleet::config::register-temp-file "$3"
                 exec 9<>"$6"
-                cat <&9 9>&- >/dev/null 3>&- &
+                head -n 1 <&9 9>&- >/dev/null 3>&- &
                 _wait_pid=$!
                 exec 9>&-
                 printf "%s\n" "${BASHPID}" >"$5"
                 wait "${_wait_pid}" || true
-            ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&-
+            ' _ "${CONFIG_LIB}" "${LOCK_LIB}" "${_tmp_file}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&- 9>&-
 
-        kill "${_signaller_pid}" 2>/dev/null || true
-        wait "${_signaller_pid}" || true
-        exec 6>&-
+        local _signaller_rc=0
+        printf 'STOP\n' >&6
+        printf 'UNBLOCK\n' >&9
+        wait "${_signaller_pid}" || _signaller_rc=$?
+        exec 6>&- 9>&-
 
         local _unlock_count _cb_count
         _unlock_count="$(grep -c '^RESTIC:\[unlock\]$' "${_log}" || true)"
         _cb_count="$(grep -c "^CB:${_expected_rc}\$" "${_cb_log}" || true)"
 
+        assert_equal "${_signaller_rc}" "0"
         assert_failure "${_expected_rc}"
         assert_equal "${_unlock_count}" "1"
         assert_equal "${_cb_count}" "1"
@@ -968,19 +976,35 @@ EOF
     (
         if ! read -r -t 10 _pids_line <&6; then
             printf 'TIMEOUT waiting on %s\n' "${_pids_fifo}" >&2
+            printf 'FINISH_UNLOCK\n' >&8
+            printf 'UNBLOCK\n' >&9
             exit 1
+        fi
+        if [[ "${_pids_line}" == "STOP" ]]; then
+            exit 0
         fi
         _parent_pid="${_pids_line%%:*}"
         _rest="${_pids_line#*:}"
         _sub_pid="${_rest%%:*}"
         _cat_pid="${_rest#*:}"
         kill -TERM "${_parent_pid}" "${_sub_pid}"
-        if ! read -r -t 10 _ <&7; then
+        _unlock_msg=""
+        if ! read -r -t 10 _unlock_msg <&7; then
             printf 'TIMEOUT waiting on %s\n' "${_unlock_started}" >&2
+            printf 'FINISH_UNLOCK\n' >&8
+            printf 'UNBLOCK\n' >&9
             if [[ -n "${_cat_pid}" ]]; then
                 kill "${_cat_pid}" 2>/dev/null || true
             fi
             exit 1
+        fi
+        if [[ "${_unlock_msg}" == "STOP" ]]; then
+            printf 'FINISH_UNLOCK\n' >&8
+            printf 'UNBLOCK\n' >&9
+            if [[ -n "${_cat_pid}" ]]; then
+                kill "${_cat_pid}" 2>/dev/null || true
+            fi
+            exit 0
         fi
         if kill -0 "${_parent_pid}" 2>/dev/null; then
             printf 'PARENT_ALIVE_DURING_UNLOCK=yes\n' >"${_alive_check}"
@@ -1025,11 +1049,15 @@ EOF
             exit "${_sub_rc}"
         ' _ "${LOCK_LIB}" "${_pids_fifo}" "${_block_fifo}" "${_parent_state}" 6>&- 7>&- 8>&- 9>&-
 
-    kill "${_defer_sig_pid}" 2>/dev/null || true
-    wait "${_defer_sig_pid}" || true
+    local _defer_sig_rc=0
+    printf 'STOP\n' >&6
+    printf 'STOP\n' >&7
+    printf 'FINISH_UNLOCK\n' >&8
     printf 'UNBLOCK\n' >&9
+    wait "${_defer_sig_pid}" || _defer_sig_rc=$?
     exec 6>&- 7>&- 8>&- 9>&-
 
+    assert_equal "${_defer_sig_rc}" "0"
     assert_failure 143
     assert_equal "$(cat "${_alive_check}")" "PARENT_ALIVE_DURING_UNLOCK=yes"
 
@@ -1103,11 +1131,16 @@ EOF
         : >"${_cb_log}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
         exec 6<>"${_ready_fifo}"
+        exec 9<>"${_block_fifo}"
 
         (
             if ! read -r -t 10 _target_pid <&6; then
                 printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                printf 'UNBLOCK\n' >&9
                 exit 1
+            fi
+            if [[ "${_target_pid}" == "STOP" ]]; then
+                exit 0
             fi
             kill "-${_sig}" "${_target_pid}"
         ) 3>&- &
@@ -1132,17 +1165,20 @@ EOF
                 RESTIC_EXIT_CALLBACK="_on_sig_meta"
                 _lock::install_exit_trap
                 exec 9<>"$4"
-                cat <&9 9>&- >/dev/null 3>&- &
+                head -n 1 <&9 9>&- >/dev/null 3>&- &
                 _wait_pid=$!
                 exec 9>&-
                 printf "%s\n" "${BASHPID}" >"$3"
                 wait "${_wait_pid}" || true
-            ' _ "${LOCK_LIB}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&-
+            ' _ "${LOCK_LIB}" "${_cb_log}" "${_ready_fifo}" "${_block_fifo}" 6>&- 9>&-
 
-        kill "${_signaller_pid}" 2>/dev/null || true
-        wait "${_signaller_pid}" || true
-        exec 6>&-
+        local _signaller_rc=0
+        printf 'STOP\n' >&6
+        printf 'UNBLOCK\n' >&9
+        wait "${_signaller_pid}" || _signaller_rc=$?
+        exec 6>&- 9>&-
 
+        assert_equal "${_signaller_rc}" "0"
         assert_failure "${_expected_rc}"
         assert_equal "$(cat "${_cb_log}")" \
             "ARGC=2|RC=${_expected_rc}|ARG2=${_sig}|ENV_SIG=${_sig}|GRACEFUL=${_expected_graceful}"

@@ -1264,6 +1264,7 @@ EOF
         rm -f "${_ready_fifo}" "${_block_fifo}" "${_stats_pid_file}"
         mkfifo "${_ready_fifo}" "${_block_fifo}"
         exec 6<>"${_ready_fifo}"
+        exec 9<>"${_block_fifo}"
 
         write_exec "${_sig_bin}/restic" <<EOF
 #!${BASH}
@@ -1274,13 +1275,17 @@ exec 9<>"${_block_fifo}"
 exec 8<>"${_ready_fifo}"
 printf '%s:%s:%s\n' "\${_main_pid}" "\${PPID}" "\${BASHPID}" >&8
 exec 8>&-
-exec cat <&9 9>&- >/dev/null
+exec head -n 1 <&9 9>&- >/dev/null
 EOF
 
         (
             if ! read -r -t 10 _pids_line <&6; then
                 printf 'TIMEOUT waiting on %s\n' "${_ready_fifo}" >&2
+                printf 'UNBLOCK\n' >&9
                 exit 1
+            fi
+            if [[ "${_pids_line}" == "STOP" ]]; then
+                exit 0
             fi
             _stats_pid="${_pids_line%%:*}"
             _rest="${_pids_line#*:}"
@@ -1304,12 +1309,15 @@ EOF
             REPO_MQTT_ENABLED="true" \
             REPO_NOTIFY_BACKENDS="exec" \
             REPO_NOTIFY_CMD="${_notify_hook}" \
-            "${FLEET_BIN}" stats --env-file "${CASE_CFG}/.env.restic.primary-infra" 6>&-
+            "${FLEET_BIN}" stats --env-file "${CASE_CFG}/.env.restic.primary-infra" 6>&- 9>&-
 
-        kill "${_signaller_pid}" 2>/dev/null || true
-        wait "${_signaller_pid}" || true
-        exec 6>&-
+        local _signaller_rc=0
+        printf 'STOP\n' >&6
+        printf 'UNBLOCK\n' >&9
+        wait "${_signaller_pid}" || _signaller_rc=$?
+        exec 6>&- 9>&-
 
+        assert_equal "${_signaller_rc}" "0"
         assert_failure "${_expected_rc}"
         refute_output
         assert_equal "$(mock_mqtt_count)" "3"
