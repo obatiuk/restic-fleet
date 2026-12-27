@@ -223,6 +223,11 @@ fmt-check: $(SHELL_FILES) ## Verify shell script formatting with shfmt
 check-pii: build/check-pii.sh ## Scan repository files for PII, internal domains, and secrets
 	@./$<
 
+.PHONY: order-check
+order-check: $(SHELL_FILES) ## Verify function ordering and forward-call rules via shell-ast.sh
+	@$(if $(strip $^),,$(error no shell scripts found to order-check))
+	build/shell-ast.sh order $^
+
 .PHONY: test
 test: $(TEST_BATS) ## Run isolated unit test suite
 	@$(if $(strip $^),,$(error no .bats test files found under tests/))
@@ -263,7 +268,7 @@ uninstall: ## Remove installed restic-fleet binary, extensions, commands, and co
 		"$(DESTDIR)$(FISHCOMPDIR)" "$(DESTDIR)$(DATADIR)/fish" \
 		"$(DESTDIR)$(DATADIR)" 2>/dev/null || true
 
-check: lint fmt-check check-pii test ## Run all non-mutating lint, formatting, PII, and test checks
+check: lint fmt-check check-pii order-check test ## Run all non-mutating lint, formatting, PII, order, and test checks
 
 help: ## Display this help message
 	@awk -F ':.*## ' ' \

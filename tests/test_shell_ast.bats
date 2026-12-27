@@ -124,3 +124,181 @@ EOF
     assert_failure
     assert_stderr --partial "ERROR:"
 }
+
+@test "shell-ast: Verify order passes for pub, bottom-up priv, and main including load guards and allowed calls" {
+    local _guarded="${BATS_TEST_TMPDIR}/guarded.sh"
+    local _standalone="${BATS_TEST_TMPDIR}/standalone.sh"
+    local _empty="${BATS_TEST_TMPDIR}/empty.conf"
+
+    cat >"${_guarded}" <<'EOF'
+if [[ -z "${_DEMO_LOADED:-}" ]]; then
+    _DEMO_LOADED=1
+
+    pkg::pub_a() {
+        _priv_leaf
+        pkg::pub_a
+    }
+
+    pkg::pub_b() {
+        pkg::pub_a
+        _priv_top
+    }
+
+    _priv_leaf() {
+        pkg::pub_a
+        _priv_leaf
+    }
+
+    _priv_top() {
+        _priv_leaf
+    }
+
+    pkg::main() {
+        pkg::pub_b
+        _priv_top
+    }
+fi
+EOF
+    cat >"${_standalone}" <<'EOF'
+run_task() {
+    _helper
+}
+
+_helper() {
+    printf 'ok\n'
+}
+
+main() {
+    run_task
+    _helper
+}
+EOF
+    cat >"${_empty}" <<'EOF'
+# Config-only file with zero function declarations
+FOO="bar"
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_guarded}" "${_standalone}" "${_empty}"
+    assert_success
+    assert_output ""
+    refute_stderr
+}
+
+@test "shell-ast: Verify order fails when pub is declared after priv" {
+    local _sample="${BATS_TEST_TMPDIR}/pub_after_priv.sh"
+    cat >"${_sample}" <<'EOF'
+_helper() { printf 'ok\n'; }
+pkg::late_pub() { _helper; }
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_sample}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_sample}:2:"
+    refute_stderr
+}
+
+@test "shell-ast: Verify order fails when priv or pub is declared after main" {
+    local _priv_after="${BATS_TEST_TMPDIR}/priv_after_main.sh"
+    local _pub_after="${BATS_TEST_TMPDIR}/pub_after_main.sh"
+
+    cat >"${_priv_after}" <<'EOF'
+main() { printf 'ok\n'; }
+_late_priv() { printf 'nope\n'; }
+EOF
+    cat >"${_pub_after}" <<'EOF'
+pkg::main() { printf 'ok\n'; }
+late_pub() { printf 'nope\n'; }
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_priv_after}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_priv_after}:2:"
+    refute_stderr
+
+    run --separate-stderr "${AST_BIN}" order "${_pub_after}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_pub_after}:2:"
+    refute_stderr
+}
+
+@test "shell-ast: Verify order fails on pub-to-pub and priv-to-priv forward calls" {
+    local _sample="${BATS_TEST_TMPDIR}/forward_calls.sh"
+    cat >"${_sample}" <<'EOF'
+pub_a() {
+    pub_b
+}
+pub_b() {
+    printf 'ok\n'
+}
+_priv_a() {
+    _priv_b
+}
+_priv_b() {
+    printf 'ok\n'
+}
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_sample}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_sample}:2:"
+    assert_output --partial "${_sample}:8:"
+    refute_stderr
+}
+
+@test "shell-ast: Regression: order does not leak calls from nested FuncDecl into outer function" {
+    local _sample="${BATS_TEST_TMPDIR}/nested_func.sh"
+    cat >"${_sample}" <<'EOF'
+_outer() {
+    _inner() {
+        _later
+    }
+}
+_later() {
+    printf 'ok\n'
+}
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_sample}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_sample}:3:"
+    refute_output --partial "_outer"
+    refute_stderr
+}
+
+@test "shell-ast: Verify order reports violations across multiple files and rejects bad args" {
+    local _file_a="${BATS_TEST_TMPDIR}/a.sh"
+    local _file_b="${BATS_TEST_TMPDIR}/b.sh"
+
+    cat >"${_file_a}" <<'EOF'
+_p() { printf 'ok\n'; }
+late_pub() { _p; }
+EOF
+    cat >"${_file_b}" <<'EOF'
+_a() {
+    _b
+}
+_b() { printf 'ok\n'; }
+EOF
+
+    run --separate-stderr "${AST_BIN}" order "${_file_a}" "${_file_b}"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_output --partial "${_file_a}:2:"
+    assert_output --partial "${_file_b}:2:"
+    refute_stderr
+
+    run --separate-stderr "${AST_BIN}" order
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_stderr --partial "ERROR:"
+
+    run --separate-stderr "${AST_BIN}" order "${BATS_TEST_TMPDIR}/missing.sh"
+    assert_failure
+    [ "${status}" -eq 1 ]
+    assert_stderr --partial "ERROR:"
+}

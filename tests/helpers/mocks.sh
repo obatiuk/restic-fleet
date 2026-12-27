@@ -34,24 +34,6 @@ mock_reset_logs() {
     fi
 }
 
-_mock_script_header() {
-    local _log_file="$1"
-    local _state_dir="${2:-}"
-    printf '#!%s\n' "${BASH}"
-    printf 'set -uo pipefail\n'
-    printf '_DEFAULT_MOCK_LOG=%q\n' "${_log_file}"
-    if [[ -n "${_state_dir}" ]]; then
-        printf '_DEFAULT_MOCK_STATE_DIR=%q\n' "${_state_dir}"
-        cat <<'EOF'
-_state="${MOCK_STATE_DIR:-${_DEFAULT_MOCK_STATE_DIR}}"
-EOF
-    fi
-    cat <<'EOF'
-_log="${MOCK_LOG:-${_DEFAULT_MOCK_LOG}}"
-[[ "${_log}" != */* || -d "${_log%/*}" ]] || mkdir -p "${_log%/*}"
-EOF
-}
-
 # Write a logging executable stub with optional env-driven stdout, stderr, stdin capture, and exit code.
 mock_write_stub() {
     local _bin_dir="${MOCK_BIN}"
@@ -867,4 +849,22 @@ mock_mqtt_payload() {
     local _seq="${1:?mock_mqtt_payload requires sequence number}"
     local _state_dir="${2:-${MOCK_STATE_DIR}}"
     cat "${_state_dir}/mqtt/${_seq}.payload"
+}
+
+_mock_script_header() {
+    local _log_file="$1"
+    local _state_dir="${2:-}"
+    printf '#!%s\n' "${BASH}"
+    printf 'set -uo pipefail\n'
+    printf '_DEFAULT_MOCK_LOG=%q\n' "${_log_file}"
+    if [[ -n "${_state_dir}" ]]; then
+        printf '_DEFAULT_MOCK_STATE_DIR=%q\n' "${_state_dir}"
+        cat <<'EOF'
+_state="${MOCK_STATE_DIR:-${_DEFAULT_MOCK_STATE_DIR}}"
+EOF
+    fi
+    cat <<'EOF'
+_log="${MOCK_LOG:-${_DEFAULT_MOCK_LOG}}"
+[[ "${_log}" != */* || -d "${_log%/*}" ]] || mkdir -p "${_log%/*}"
+EOF
 }

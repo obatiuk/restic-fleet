@@ -21,108 +21,6 @@ Options:
 EOF
 }
 
-main() {
-    local staged=0
-    local use_default_denylist=1
-    local check_current_user=1
-    local -a deny_files=()
-    local -a target_paths=()
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --staged)
-                staged=1
-                shift
-                ;;
-            --deny-file)
-                if [[ $# -lt 2 ]]; then
-                    printf 'ERROR: --deny-file requires a file path.\n' >&2
-                    exit 2
-                fi
-                deny_files+=("$2")
-                shift 2
-                ;;
-            --no-default-denylist)
-                use_default_denylist=0
-                shift
-                ;;
-            --no-current-user)
-                check_current_user=0
-                shift
-                ;;
-            -h | --help)
-                _usage
-                exit 0
-                ;;
-            --)
-                shift
-                if [[ $# -gt 0 ]]; then
-                    target_paths+=("$@")
-                fi
-                break
-                ;;
-            -*)
-                printf 'ERROR: unknown option: %s\n' "$1" >&2
-                exit 2
-                ;;
-            *)
-                target_paths+=("$1")
-                shift
-                ;;
-        esac
-    done
-
-    local current_user=""
-    if [[ "${check_current_user}" -eq 1 ]]; then
-        current_user="$(_resolve_current_user)"
-    fi
-
-    _CHECK_PII_TMP_DIR="$(mktemp -d)"
-    trap _cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    local merged_deny="${_CHECK_PII_TMP_DIR}/deny.patterns"
-    _load_deny_patterns "${merged_deny}" "${use_default_denylist}" ${deny_files[@]+"${deny_files[@]}"}
-
-    CANDIDATE_FILES=()
-    DISPLAY_PREFIX=""
-    _collect_candidates "${staged}" "${_CHECK_PII_TMP_DIR}/staged" ${target_paths[@]+"${target_paths[@]}"}
-
-    local violations=0
-    local -a text_files=()
-    local file scan_file
-    for file in ${CANDIDATE_FILES[@]+"${CANDIDATE_FILES[@]}"}; do
-        [[ -r "${file}" ]] || continue
-        # Prefix relative paths so head and awk never parse leading '-' or '=' as options.
-        if [[ "${file}" != /* && "${file}" != ./* ]]; then
-            scan_file="./${file}"
-        else
-            scan_file="${file}"
-        fi
-        if _is_git_crypt_blob "${scan_file}"; then
-            printf 'ERROR: %s:1: git-crypt-ciphertext: encrypted git-crypt file detected\n' \
-                "$(_display_path "${file}")" >&2
-            violations=$((violations + 1))
-            continue
-        fi
-        if _is_binary_file "${scan_file}"; then
-            continue
-        fi
-        text_files+=("${scan_file}")
-    done
-
-    if [[ "${#text_files[@]}" -gt 0 ]]; then
-        if ! _scan_text_files "${merged_deny}" "${current_user}" "${text_files[@]}"; then
-            violations=$((violations + 1))
-        fi
-    fi
-
-    if [[ "${violations}" -ne 0 ]]; then
-        exit 1
-    fi
-}
-
 _cleanup() {
     if [[ -n "${_CHECK_PII_TMP_DIR}" ]]; then
         rm -rf -- "${_CHECK_PII_TMP_DIR}"
@@ -535,6 +433,108 @@ END {
     }
 }
 ' "$@"
+}
+
+main() {
+    local staged=0
+    local use_default_denylist=1
+    local check_current_user=1
+    local -a deny_files=()
+    local -a target_paths=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --staged)
+                staged=1
+                shift
+                ;;
+            --deny-file)
+                if [[ $# -lt 2 ]]; then
+                    printf 'ERROR: --deny-file requires a file path.\n' >&2
+                    exit 2
+                fi
+                deny_files+=("$2")
+                shift 2
+                ;;
+            --no-default-denylist)
+                use_default_denylist=0
+                shift
+                ;;
+            --no-current-user)
+                check_current_user=0
+                shift
+                ;;
+            -h | --help)
+                _usage
+                exit 0
+                ;;
+            --)
+                shift
+                if [[ $# -gt 0 ]]; then
+                    target_paths+=("$@")
+                fi
+                break
+                ;;
+            -*)
+                printf 'ERROR: unknown option: %s\n' "$1" >&2
+                exit 2
+                ;;
+            *)
+                target_paths+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    local current_user=""
+    if [[ "${check_current_user}" -eq 1 ]]; then
+        current_user="$(_resolve_current_user)"
+    fi
+
+    _CHECK_PII_TMP_DIR="$(mktemp -d)"
+    trap _cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    local merged_deny="${_CHECK_PII_TMP_DIR}/deny.patterns"
+    _load_deny_patterns "${merged_deny}" "${use_default_denylist}" ${deny_files[@]+"${deny_files[@]}"}
+
+    CANDIDATE_FILES=()
+    DISPLAY_PREFIX=""
+    _collect_candidates "${staged}" "${_CHECK_PII_TMP_DIR}/staged" ${target_paths[@]+"${target_paths[@]}"}
+
+    local violations=0
+    local -a text_files=()
+    local file scan_file
+    for file in ${CANDIDATE_FILES[@]+"${CANDIDATE_FILES[@]}"}; do
+        [[ -r "${file}" ]] || continue
+        # Prefix relative paths so head and awk never parse leading '-' or '=' as options.
+        if [[ "${file}" != /* && "${file}" != ./* ]]; then
+            scan_file="./${file}"
+        else
+            scan_file="${file}"
+        fi
+        if _is_git_crypt_blob "${scan_file}"; then
+            printf 'ERROR: %s:1: git-crypt-ciphertext: encrypted git-crypt file detected\n' \
+                "$(_display_path "${file}")" >&2
+            violations=$((violations + 1))
+            continue
+        fi
+        if _is_binary_file "${scan_file}"; then
+            continue
+        fi
+        text_files+=("${scan_file}")
+    done
+
+    if [[ "${#text_files[@]}" -gt 0 ]]; then
+        if ! _scan_text_files "${merged_deny}" "${current_user}" "${text_files[@]}"; then
+            violations=$((violations + 1))
+        fi
+    fi
+
+    if [[ "${violations}" -ne 0 ]]; then
+        exit 1
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -33,80 +33,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
 fi
 
-# Resolve _UNITS_DIR without GNU readlink -f so standalone startup can source
-# restic-fleet and run bootstrap-platform first on stock macOS.
-_units::resolve_bootstrap_dir() {
-    local _src="${BASH_SOURCE[0]:-$0}"
-    local _dir="" _link="" _rl_arg="" _hops=0
-    while [[ -L "${_src}" ]]; do
-        _hops=$((_hops + 1))
-        if ((_hops > 40)); then
-            printf 'ERROR: Too many symlink levels while resolving script path: %s\n' "${_src}" >&2
-            return 1
-        fi
-        _rl_arg="${_src}"
-        if [[ "${_rl_arg}" == -* ]]; then
-            _rl_arg="./${_rl_arg}"
-        fi
-        _link="$(readlink "${_rl_arg}" 2>/dev/null)" || break
-        if [[ "${_link}" == /* ]]; then
-            _src="${_link}"
-        else
-            _dir="$(dirname -- "${_src}")"
-            _src="${_dir}/${_link}"
-        fi
-    done
-    _dir="$(dirname -- "${_src}")"
-    if ! _UNITS_DIR="$(cd -P -- "${_dir}" 2>/dev/null && pwd -P)" || [[ -z "${_UNITS_DIR}" ]]; then
-        printf 'ERROR: Unable to resolve script directory: %s\n' "${_dir}" >&2
-        return 1
-    fi
-}
-
-_units::resolve_dir() {
-    local _script_path=""
-    if ! command -v readlink >/dev/null 2>&1 ||
-        ! _script_path="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
-        [[ -z "${_script_path}" ]]; then
-        printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
-        return 1
-    fi
-    _UNITS_DIR="$(dirname -- "${_script_path}")"
-    _RENDER_AWK="${_UNITS_DIR}/render-template.awk"
-}
-
-_units::ensure_core() {
-    if [[ -n "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
-        return 0
-    fi
-    local _rf_units_bin="${RESTIC_FLEET_BIN:-}"
-    if [[ -z "${_rf_units_bin}" || ! -f "${_rf_units_bin}" ]]; then
-        if [[ -f "${_UNITS_DIR}/../../../bin/restic-fleet" ]]; then
-            _rf_units_bin="${_UNITS_DIR}/../../../bin/restic-fleet"
-        elif [[ -f "${_UNITS_DIR}/../../../../bin/restic-fleet" ]]; then
-            _rf_units_bin="${_UNITS_DIR}/../../../../bin/restic-fleet"
-        else
-            printf 'ERROR: Unable to locate restic-fleet core binary for units extension.\n' >&2
-            return 1
-        fi
-    fi
-    # shellcheck source=/dev/null
-    source "${_rf_units_bin}"
-}
-
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    _units::resolve_bootstrap_dir || exit 1
-    _units::ensure_core || exit 1
-    restic-fleet::common::bootstrap-platform "$0" "$@"
-    _units::resolve_dir || exit 1
-fi
-
 if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
     _RESTIC_FLEET_UNITS_MANAGE_LOADED=1
-    if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-        _units::resolve_dir || return 1
-        _units::ensure_core || return 1
-    fi
+
     # Internal runner state shared with manage.sh and scheduler backends.
     _UNITS_DIR="${_UNITS_DIR:-}"
     _RENDER_AWK="${_RENDER_AWK:-}"
@@ -381,23 +310,65 @@ if [[ -z "${_RESTIC_FLEET_UNITS_MANAGE_LOADED:-}" ]]; then
         _units_dsl::register_job "custom" "${BASH_SOURCE[1]:-${_MANIFEST_SOURCE}}" "${BASH_LINENO[0]:-0}" "$@"
     }
 
-    # Parse CLI flags, set up temporary scratch space, load and validate the
-    # manifest, and dispatch the requested subcommand.
-    restic-fleet::units::main() {
-        _units::parse_cli "$@" || exit 1
+    # Resolve _UNITS_DIR without GNU readlink -f so standalone startup can source
+    # restic-fleet and run bootstrap-platform first on stock macOS.
+    _units::resolve_bootstrap_dir() {
+        local _src="${BASH_SOURCE[0]:-$0}"
+        local _dir="" _link="" _rl_arg="" _hops=0
+        while [[ -L "${_src}" ]]; do
+            _hops=$((_hops + 1))
+            if ((_hops > 40)); then
+                printf 'ERROR: Too many symlink levels while resolving script path: %s\n' "${_src}" >&2
+                return 1
+            fi
+            _rl_arg="${_src}"
+            if [[ "${_rl_arg}" == -* ]]; then
+                _rl_arg="./${_rl_arg}"
+            fi
+            _link="$(readlink "${_rl_arg}" 2>/dev/null)" || break
+            if [[ "${_link}" == /* ]]; then
+                _src="${_link}"
+            else
+                _dir="$(dirname -- "${_src}")"
+                _src="${_dir}/${_link}"
+            fi
+        done
+        _dir="$(dirname -- "${_src}")"
+        if ! _UNITS_DIR="$(cd -P -- "${_dir}" 2>/dev/null && pwd -P)" || [[ -z "${_UNITS_DIR}" ]]; then
+            printf 'ERROR: Unable to resolve script directory: %s\n' "${_dir}" >&2
+            return 1
+        fi
+    }
 
-        _TMP_WORK="$(mktemp -d)"
-        trap '_units::cleanup_tmp' EXIT
+    _units::resolve_dir() {
+        local _script_path=""
+        if ! command -v readlink >/dev/null 2>&1 ||
+            ! _script_path="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" 2>/dev/null)" ||
+            [[ -z "${_script_path}" ]]; then
+            printf 'ERROR: readlink -f is required to resolve script paths.\n' >&2
+            return 1
+        fi
+        _UNITS_DIR="$(dirname -- "${_script_path}")"
+        _RENDER_AWK="${_UNITS_DIR}/render-template.awk"
+    }
 
-        _units::load_manifest || exit 1
-
-        case "${_SUBCMD}" in
-            render) _units::cmd_render ;;
-            install) _units::cmd_install ;;
-            uninstall) _units::cmd_uninstall ;;
-            enable | disable | status) _units::run_live_action "${_SUBCMD}" ;;
-            check) _units::cmd_check ;;
-        esac
+    _units::ensure_core() {
+        if [[ -n "${_RESTIC_FLEET_COMMON_LOADED:-}" ]]; then
+            return 0
+        fi
+        local _rf_units_bin="${RESTIC_FLEET_BIN:-}"
+        if [[ -z "${_rf_units_bin}" || ! -f "${_rf_units_bin}" ]]; then
+            if [[ -f "${_UNITS_DIR}/../../../bin/restic-fleet" ]]; then
+                _rf_units_bin="${_UNITS_DIR}/../../../bin/restic-fleet"
+            elif [[ -f "${_UNITS_DIR}/../../../../bin/restic-fleet" ]]; then
+                _rf_units_bin="${_UNITS_DIR}/../../../../bin/restic-fleet"
+            else
+                printf 'ERROR: Unable to locate restic-fleet core binary for units extension.\n' >&2
+                return 1
+            fi
+        fi
+        # shellcheck source=/dev/null
+        source "${_rf_units_bin}"
     }
 
     # Resolve path $1 against _WORKDIR (handling "/" without double slashes) and
@@ -1353,6 +1324,66 @@ Options:
         fi
     }
 
+    # Remove the temporary _TMP_WORK scratch directory on EXIT when present.
+    _units::cleanup_tmp() {
+        if [[ -n "${_TMP_WORK:-}" && -d "${_TMP_WORK}" ]]; then
+            rm -rf "${_TMP_WORK}"
+        fi
+    }
+
+    # Map SCHED_BACKEND to the systemd or launchd backend family and lazily
+    # source its module under _UNITS_DIR.
+    _units::load_backend_module() {
+        local _mod=""
+        case "${SCHED_BACKEND}" in
+            systemd-219 | systemd-system | systemd-user)
+                _BACKEND_MODULE="systemd"
+                if [[ -z "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-}" ]]; then
+                    _mod="${_UNITS_DIR}/systemd.sh"
+                    if [[ ! -r "${_mod}" ]]; then
+                        restic-fleet::common::err "Scheduler backend module not found: ${_mod}"
+                        return 1
+                    fi
+                    # shellcheck source=src/lib/commands/units/systemd.sh
+                    source "${_mod}"
+                fi
+                ;;
+            launchd-daemon | launchd-agent)
+                _BACKEND_MODULE="launchd"
+                if [[ -z "${_RESTIC_FLEET_UNITS_LAUNCHD_LOADED:-}" ]]; then
+                    _mod="${_UNITS_DIR}/launchd.sh"
+                    if [[ ! -r "${_mod}" ]]; then
+                        restic-fleet::common::err "Scheduler backend module not found: ${_mod}"
+                        return 1
+                    fi
+                    # shellcheck source=src/lib/commands/units/launchd.sh
+                    source "${_mod}"
+                fi
+                ;;
+            *)
+                restic-fleet::common::err \
+                    "Unsupported or missing SCHED_BACKEND: '${SCHED_BACKEND}'" \
+                    "(expected systemd-219, systemd-system, systemd-user, launchd-daemon, or launchd-agent)."
+                return 1
+                ;;
+        esac
+    }
+
+    # Dispatch operation $1 (forwarding remaining arguments) to the loaded
+    # restic-fleet::units::<backend>::<op> function.
+    _units::backend_call() {
+        local _op="$1"
+        shift
+        case "${_BACKEND_MODULE}" in
+            systemd) "restic-fleet::units::systemd::${_op}" "$@" ;;
+            launchd) "restic-fleet::units::launchd::${_op}" "$@" ;;
+            *)
+                restic-fleet::common::err "No scheduler backend module loaded for operation: ${_op}"
+                return 1
+                ;;
+        esac
+    }
+
     # Resolve, verify (assert-not-binary + check-file-perms), and source the manifest,
     # load the scheduler backend, normalize SCHED_CONFIG_DIR/SCHED_UNIT_DIR/SCHED_MANIFEST_FILE/
     # SCHED_WORKING_DIR (avoiding double _DESTDIR prefixing on SCHED_MANIFEST_FILE),
@@ -1423,152 +1454,6 @@ Options:
         _units::backend_call validate-jobs || return 1
     }
 
-    # Render and validate all scheduler units in scratch space, then copy them
-    # (mode 0644) into _OUTPUT_DIR without writing a manifest or touching host state.
-    _units::cmd_render() {
-        local _stage="${_TMP_WORK}/stage"
-        restic-fleet::common::log-verbose --scope units "Rendering units (${SCHED_BACKEND})..."
-        _units::render_all_to_stage "${_stage}" || return 1
-        _units::backend_call validate-staged "${_stage}" || return 1
-
-        mkdir -p "${_OUTPUT_DIR}"
-        local _rel _dst
-        for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
-            _dst="${_OUTPUT_DIR%/}/${_rel}"
-            mkdir -p "$(dirname "${_dst}")"
-            install -m 0644 "${_stage}/${_rel}" "${_dst}"
-            restic-fleet::common::log-verbose --scope units "Rendered ${_dst}"
-        done
-
-        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
-            printf '{"command":"render","ok":true,"backend":%s,"unit_dir":%s,"output_dir":%s,"rendered":%d,"files":%s}\n' \
-                "$(_units::json_escape "${SCHED_BACKEND}")" \
-                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
-                "$(_units::json_escape "${_OUTPUT_DIR}")" \
-                "${#_RENDERED_FILES[@]}" \
-                "$(_units::json_array ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"})"
-        else
-            restic-fleet::common::info \
-                "OK: rendered ${#_RENDERED_FILES[@]} unit(s) to ${_OUTPUT_DIR} (${SCHED_BACKEND})."
-        fi
-    }
-
-    # Render, validate, and diff-install changed units (mode 0644), prune orphaned
-    # paths from the previous manifest (disabling live first when _DESTDIR is empty),
-    # update _EFFECTIVE_MANIFEST when changed, and run post-install-live if modified.
-    _units::cmd_install() {
-        local _stage="${_TMP_WORK}/stage"
-        restic-fleet::common::log-verbose --scope units "Rendering and validating units (${SCHED_BACKEND})..."
-        _units::render_all_to_stage "${_stage}" || return 1
-        _units::backend_call validate-staged "${_stage}" || return 1
-
-        mkdir -p "${_TARGET_UNIT_DIR}"
-
-        local -A _new_set=()
-        local -a _installed_paths=()
-        local -a _installed_rels=()
-        local -a _removed_rels=()
-        local _changed=0
-        local _unchanged=0
-        local _manifest_updated="false"
-        local _reloaded="false"
-        local _rel _src _dst
-
-        for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
-            _new_set["${_rel}"]=1
-            _src="${_stage}/${_rel}"
-            _dst="${_TARGET_UNIT_DIR%/}/${_rel}"
-            if [[ ! -f "${_dst}" ]] || ! cmp -s "${_src}" "${_dst}"; then
-                mkdir -p "$(dirname "${_dst}")"
-                install -m 0644 "${_src}" "${_dst}"
-                _installed_paths+=("${_dst}")
-                _installed_rels+=("${_rel}")
-                _changed=1
-                restic-fleet::common::log-verbose --scope units "Installed ${_rel}"
-            else
-                _unchanged=$((_unchanged + 1))
-                restic-fleet::common::log-verbose --scope units "Unchanged ${_rel}"
-            fi
-        done
-
-        # Prune orphans recorded in previous manifest
-        if [[ -f "${_EFFECTIVE_MANIFEST}" && -r "${_EFFECTIVE_MANIFEST}" ]]; then
-            local -a _old_rels=()
-            local _old_rel
-            while IFS= read -r _old_rel || [[ -n "${_old_rel}" ]]; do
-                _old_rel="$(restic-fleet::common::trim-ws "${_old_rel}")"
-                [[ -n "${_old_rel}" ]] || continue
-                _units::validate_manifest_rel "${_old_rel}" || return 1
-                _old_rels+=("${_old_rel}")
-            done <"${_EFFECTIVE_MANIFEST}"
-            for _old_rel in ${_old_rels[@]+"${_old_rels[@]}"}; do
-                if [[ -z "${_new_set[${_old_rel}]:-}" ]]; then
-                    if [[ -z "${_DESTDIR}" ]]; then
-                        _units::run_live_cmd _units::backend_call disable-orphan-live "${_old_rel}"
-                    fi
-                    _units::remove_unit_rel "${_old_rel}" || return 1
-                    _removed_rels+=("${_old_rel}")
-                    _changed=1
-                    restic-fleet::common::log-verbose --scope units "Removed orphan ${_old_rel}"
-                fi
-            done
-        fi
-
-        # Write sorted manifest file only when missing or changed to avoid mtime churn.
-        local _new_manifest="${_TMP_WORK}/new.manifest"
-        _units::write_manifest_file "${_new_manifest}"
-        mkdir -p "$(dirname "${_EFFECTIVE_MANIFEST}")"
-        if [[ ! -f "${_EFFECTIVE_MANIFEST}" ]] || ! cmp -s "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"; then
-            install -m 0644 "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"
-            _manifest_updated="true"
-            restic-fleet::common::log-verbose --scope units "Updated manifest ${_EFFECTIVE_MANIFEST}"
-        fi
-
-        if [[ -z "${_DESTDIR}" && "${_changed}" -eq 1 ]]; then
-            restic-fleet::common::log-verbose --scope units "Reloading scheduler daemon..."
-            _units::run_live_cmd \
-                _units::backend_call post-install-live ${_installed_paths[@]+"${_installed_paths[@]}"} || return $?
-            _reloaded="true"
-        elif [[ -n "${_DESTDIR}" ]]; then
-            restic-fleet::common::log-verbose --scope units \
-                "Skipping live reload because --destdir is set (${_DESTDIR})."
-        else
-            restic-fleet::common::log-verbose --scope units "Skipping scheduler reload (no unit changes)."
-        fi
-
-        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
-            local _changed_bool="false"
-            if [[ "${_changed}" -eq 1 ]]; then
-                _changed_bool="true"
-            fi
-            printf '{"command":"install","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
-                "$(_units::json_escape "${SCHED_BACKEND}")" \
-                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
-                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
-                "$(_units::json_escape "${_DESTDIR}")"
-            printf ',"changed":%s,"installed":%d,"removed":%d,"unchanged":%d' \
-                "${_changed_bool}" "${#_installed_rels[@]}" "${#_removed_rels[@]}" "${_unchanged}"
-            printf ',"manifest_updated":%s,"reloaded":%s,"installed_files":%s,"removed_files":%s}\n' \
-                "${_manifest_updated}" "${_reloaded}" \
-                "$(_units::json_array ${_installed_rels[@]+"${_installed_rels[@]}"})" \
-                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
-        else
-            local _staged_note=""
-            if [[ -n "${_DESTDIR}" ]]; then
-                _staged_note=" [staged: ${_DESTDIR}]"
-            fi
-            if [[ "${_changed}" -eq 0 ]]; then
-                restic-fleet::common::info \
-                    "OK: up to date (0 installed, 0 removed, ${_unchanged} unchanged)" \
-                    "in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
-            else
-                restic-fleet::common::info \
-                    "OK: installed ${#_installed_rels[@]}, removed ${#_removed_rels[@]}, unchanged ${_unchanged}" \
-                    "unit(s) in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
-            fi
-        fi
-    }
-
     # Dispatch enable, disable, or status to "<action>_live", skipping live
     # scheduler calls when _DESTDIR is non-empty.
     _units::run_live_action() {
@@ -1632,91 +1517,83 @@ Options:
         fi
     }
 
-    # Stop, disable, and delete all managed units (combining _EFFECTIVE_MANIFEST
-    # with freshly rendered job paths) plus the manifest file, skipping live hooks
-    # when _DESTDIR is non-empty.
-    _units::cmd_uninstall() {
-        local -a _to_remove=()
-        local -a _removed_rels=()
-        local -A _seen_rm=()
-        local _manifest_removed="false"
-        local _reloaded="false"
+    # Populate _RENDERED_FILES with LC_ALL=C-sorted relative file paths under
+    # stage directory $1 for deterministic manifest ordering.
+    _units::collect_staged_files() {
+        local _stage="$1"
+        _RENDERED_FILES=()
+        local _rel
+        while IFS= read -r _rel; do
+            [[ -n "${_rel}" ]] || continue
+            _RENDERED_FILES+=("${_rel}")
+        done < <(
+            cd "${_stage}"
+            find . -type f | sed 's|^\./||' | LC_ALL=C sort
+        )
+    }
 
-        if [[ -f "${_EFFECTIVE_MANIFEST}" && -r "${_EFFECTIVE_MANIFEST}" ]]; then
-            local _line
-            while IFS= read -r _line || [[ -n "${_line}" ]]; do
-                _line="$(restic-fleet::common::trim-ws "${_line}")"
-                [[ -n "${_line}" ]] || continue
-                _units::validate_manifest_rel "${_line}" || return 1
-                if [[ -z "${_seen_rm[${_line}]:-}" ]]; then
-                    _seen_rm["${_line}"]=1
-                    _to_remove+=("${_line}")
-                fi
-            done <"${_EFFECTIVE_MANIFEST}"
-        fi
+    # Create stage directory $1, run backend render, and index _RENDERED_FILES.
+    _units::render_all_to_stage() {
+        local _stage="$1"
+        mkdir -p "${_stage}"
+        _units::backend_call render "${_stage}" || return 1
+        _units::collect_staged_files "${_stage}"
+    }
 
-        # Include freshly rendered paths alongside the manifest so uninstall still
-        # cleans up units when the manifest file is missing or incomplete.
-        if [[ "${#_JOB_TYPE[@]}" -gt 0 ]]; then
-            local _stage="${_TMP_WORK}/uninstall_stage"
-            _units::render_all_to_stage "${_stage}" || return 1
-            local _rel
-            for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
-                if [[ -z "${_seen_rm[${_rel}]:-}" ]]; then
-                    _seen_rm["${_rel}"]=1
-                    _to_remove+=("${_rel}")
-                fi
-            done
-        fi
+    # Render and validate all scheduler units in scratch space, then copy them
+    # (mode 0644) into _OUTPUT_DIR without writing a manifest or touching host state.
+    _units::cmd_render() {
+        local _stage="${_TMP_WORK}/stage"
+        restic-fleet::common::log-verbose --scope units "Rendering units (${SCHED_BACKEND})..."
+        _units::render_all_to_stage "${_stage}" || return 1
+        _units::backend_call validate-staged "${_stage}" || return 1
 
-        if [[ -z "${_DESTDIR}" ]]; then
-            restic-fleet::common::log-verbose --scope units \
-                "Disabling managed units (${SCHED_BACKEND})..."
-            _units::run_live_cmd _units::backend_call uninstall-live ${_to_remove[@]+"${_to_remove[@]}"}
-        else
-            restic-fleet::common::log-verbose --scope units \
-                "Skipping live uninstall because --destdir is set (${_DESTDIR})."
-        fi
-
-        local _r _path
-        for _r in ${_to_remove[@]+"${_to_remove[@]}"}; do
-            _path="${_TARGET_UNIT_DIR%/}/${_r}"
-            if [[ -e "${_path}" || -L "${_path}" ]]; then
-                _removed_rels+=("${_r}")
-                restic-fleet::common::log-verbose --scope units "Removed ${_r}"
-            fi
-            _units::remove_unit_rel "${_r}" || return 1
+        mkdir -p "${_OUTPUT_DIR}"
+        local _rel _dst
+        for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
+            _dst="${_OUTPUT_DIR%/}/${_rel}"
+            mkdir -p "$(dirname "${_dst}")"
+            install -m 0644 "${_stage}/${_rel}" "${_dst}"
+            restic-fleet::common::log-verbose --scope units "Rendered ${_dst}"
         done
 
-        if [[ -e "${_EFFECTIVE_MANIFEST}" || -L "${_EFFECTIVE_MANIFEST}" ]]; then
-            _manifest_removed="true"
-            restic-fleet::common::log-verbose --scope units "Removed manifest ${_EFFECTIVE_MANIFEST}"
-        fi
-        rm -f -- "${_EFFECTIVE_MANIFEST}"
-
-        if [[ -z "${_DESTDIR}" ]]; then
-            restic-fleet::common::log-verbose --scope units "Reloading scheduler daemon..."
-            _units::run_live_cmd _units::backend_call post-uninstall-live || return $?
-            _reloaded="true"
-        fi
-
         if [[ "${_OUTPUT_MODE}" == "json" ]]; then
-            printf '{"command":"uninstall","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
+            printf '{"command":"render","ok":true,"backend":%s,"unit_dir":%s,"output_dir":%s,"rendered":%d,"files":%s}\n' \
                 "$(_units::json_escape "${SCHED_BACKEND}")" \
                 "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
-                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
-                "$(_units::json_escape "${_DESTDIR}")"
-            printf ',"removed":%d,"manifest_removed":%s,"reloaded":%s,"removed_files":%s}\n' \
-                "${#_removed_rels[@]}" "${_manifest_removed}" "${_reloaded}" \
-                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
+                "$(_units::json_escape "${_OUTPUT_DIR}")" \
+                "${#_RENDERED_FILES[@]}" \
+                "$(_units::json_array ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"})"
         else
-            local _staged_note=""
-            if [[ -n "${_DESTDIR}" ]]; then
-                _staged_note=" [staged: ${_DESTDIR}]"
-            fi
             restic-fleet::common::info \
-                "OK: removed ${#_removed_rels[@]} unit(s) from ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+                "OK: rendered ${#_RENDERED_FILES[@]} unit(s) to ${_OUTPUT_DIR} (${SCHED_BACKEND})."
         fi
+    }
+
+    # Write _RENDERED_FILES one relative path per line to $1 (truncating to an
+    # empty file when _RENDERED_FILES is empty).
+    _units::write_manifest_file() {
+        local _path="$1"
+        : >"${_path}"
+        if ((${#_RENDERED_FILES[@]} > 0)); then
+            printf '%s\n' "${_RENDERED_FILES[@]}" >"${_path}"
+        fi
+    }
+
+    # Reject absolute paths, dot/dotdot segments, and empty/duplicate slashes
+    # before joining a manifest entry with _TARGET_UNIT_DIR.
+    _units::validate_manifest_rel() {
+        local _rel="$1"
+        if [[ -z "${_rel}" || "${_rel}" == /* || "${_rel}" == */ ]]; then
+            restic-fleet::common::err "Unsafe manifest entry in ${_EFFECTIVE_MANIFEST}: ${_rel}"
+            return 1
+        fi
+        case "/${_rel}/" in
+            *//* | */./* | */../*)
+                restic-fleet::common::err "Unsafe manifest entry in ${_EFFECTIVE_MANIFEST}: ${_rel}"
+                return 1
+                ;;
+        esac
     }
 
     # Verify required restic-* binaries in _BIN_DIR, render and validate expected
@@ -1840,115 +1717,6 @@ Options:
             "OK: ${#_RENDERED_FILES[@]} unit(s) and required binaries verified (${SCHED_BACKEND})."
     }
 
-    # Remove the temporary _TMP_WORK scratch directory on EXIT when present.
-    _units::cleanup_tmp() {
-        if [[ -n "${_TMP_WORK:-}" && -d "${_TMP_WORK}" ]]; then
-            rm -rf "${_TMP_WORK}"
-        fi
-    }
-
-    # Map SCHED_BACKEND to the systemd or launchd backend family and lazily
-    # source its module under _UNITS_DIR.
-    _units::load_backend_module() {
-        local _mod=""
-        case "${SCHED_BACKEND}" in
-            systemd-219 | systemd-system | systemd-user)
-                _BACKEND_MODULE="systemd"
-                if [[ -z "${_RESTIC_FLEET_UNITS_SYSTEMD_LOADED:-}" ]]; then
-                    _mod="${_UNITS_DIR}/systemd.sh"
-                    if [[ ! -r "${_mod}" ]]; then
-                        restic-fleet::common::err "Scheduler backend module not found: ${_mod}"
-                        return 1
-                    fi
-                    # shellcheck source=src/lib/commands/units/systemd.sh
-                    source "${_mod}"
-                fi
-                ;;
-            launchd-daemon | launchd-agent)
-                _BACKEND_MODULE="launchd"
-                if [[ -z "${_RESTIC_FLEET_UNITS_LAUNCHD_LOADED:-}" ]]; then
-                    _mod="${_UNITS_DIR}/launchd.sh"
-                    if [[ ! -r "${_mod}" ]]; then
-                        restic-fleet::common::err "Scheduler backend module not found: ${_mod}"
-                        return 1
-                    fi
-                    # shellcheck source=src/lib/commands/units/launchd.sh
-                    source "${_mod}"
-                fi
-                ;;
-            *)
-                restic-fleet::common::err \
-                    "Unsupported or missing SCHED_BACKEND: '${SCHED_BACKEND}'" \
-                    "(expected systemd-219, systemd-system, systemd-user, launchd-daemon, or launchd-agent)."
-                return 1
-                ;;
-        esac
-    }
-
-    # Dispatch operation $1 (forwarding remaining arguments) to the loaded
-    # restic-fleet::units::<backend>::<op> function.
-    _units::backend_call() {
-        local _op="$1"
-        shift
-        case "${_BACKEND_MODULE}" in
-            systemd) "restic-fleet::units::systemd::${_op}" "$@" ;;
-            launchd) "restic-fleet::units::launchd::${_op}" "$@" ;;
-            *)
-                restic-fleet::common::err "No scheduler backend module loaded for operation: ${_op}"
-                return 1
-                ;;
-        esac
-    }
-
-    # Populate _RENDERED_FILES with LC_ALL=C-sorted relative file paths under
-    # stage directory $1 for deterministic manifest ordering.
-    _units::collect_staged_files() {
-        local _stage="$1"
-        _RENDERED_FILES=()
-        local _rel
-        while IFS= read -r _rel; do
-            [[ -n "${_rel}" ]] || continue
-            _RENDERED_FILES+=("${_rel}")
-        done < <(
-            cd "${_stage}"
-            find . -type f | sed 's|^\./||' | LC_ALL=C sort
-        )
-    }
-
-    # Create stage directory $1, run backend render, and index _RENDERED_FILES.
-    _units::render_all_to_stage() {
-        local _stage="$1"
-        mkdir -p "${_stage}"
-        _units::backend_call render "${_stage}" || return 1
-        _units::collect_staged_files "${_stage}"
-    }
-
-    # Write _RENDERED_FILES one relative path per line to $1 (truncating to an
-    # empty file when _RENDERED_FILES is empty).
-    _units::write_manifest_file() {
-        local _path="$1"
-        : >"${_path}"
-        if ((${#_RENDERED_FILES[@]} > 0)); then
-            printf '%s\n' "${_RENDERED_FILES[@]}" >"${_path}"
-        fi
-    }
-
-    # Reject absolute paths, dot/dotdot segments, and empty/duplicate slashes
-    # before joining a manifest entry with _TARGET_UNIT_DIR.
-    _units::validate_manifest_rel() {
-        local _rel="$1"
-        if [[ -z "${_rel}" || "${_rel}" == /* || "${_rel}" == */ ]]; then
-            restic-fleet::common::err "Unsafe manifest entry in ${_EFFECTIVE_MANIFEST}: ${_rel}"
-            return 1
-        fi
-        case "/${_rel}/" in
-            *//* | */./* | */../*)
-                restic-fleet::common::err "Unsafe manifest entry in ${_EFFECTIVE_MANIFEST}: ${_rel}"
-                return 1
-                ;;
-        esac
-    }
-
     # Delete relative unit path $1 under _TARGET_UNIT_DIR and remove its parent
     # *.d drop-in directory when empty.
     _units::remove_unit_rel() {
@@ -1960,9 +1728,240 @@ Options:
             rmdir -- "$(dirname -- "${_path}")" 2>/dev/null || true
         fi
     }
+
+    # Render, validate, and diff-install changed units (mode 0644), prune orphaned
+    # paths from the previous manifest (disabling live first when _DESTDIR is empty),
+    # update _EFFECTIVE_MANIFEST when changed, and run post-install-live if modified.
+    _units::cmd_install() {
+        local _stage="${_TMP_WORK}/stage"
+        restic-fleet::common::log-verbose --scope units "Rendering and validating units (${SCHED_BACKEND})..."
+        _units::render_all_to_stage "${_stage}" || return 1
+        _units::backend_call validate-staged "${_stage}" || return 1
+
+        mkdir -p "${_TARGET_UNIT_DIR}"
+
+        local -A _new_set=()
+        local -a _installed_paths=()
+        local -a _installed_rels=()
+        local -a _removed_rels=()
+        local _changed=0
+        local _unchanged=0
+        local _manifest_updated="false"
+        local _reloaded="false"
+        local _rel _src _dst
+
+        for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
+            _new_set["${_rel}"]=1
+            _src="${_stage}/${_rel}"
+            _dst="${_TARGET_UNIT_DIR%/}/${_rel}"
+            if [[ ! -f "${_dst}" ]] || ! cmp -s "${_src}" "${_dst}"; then
+                mkdir -p "$(dirname "${_dst}")"
+                install -m 0644 "${_src}" "${_dst}"
+                _installed_paths+=("${_dst}")
+                _installed_rels+=("${_rel}")
+                _changed=1
+                restic-fleet::common::log-verbose --scope units "Installed ${_rel}"
+            else
+                _unchanged=$((_unchanged + 1))
+                restic-fleet::common::log-verbose --scope units "Unchanged ${_rel}"
+            fi
+        done
+
+        # Prune orphans recorded in previous manifest
+        if [[ -f "${_EFFECTIVE_MANIFEST}" && -r "${_EFFECTIVE_MANIFEST}" ]]; then
+            local -a _old_rels=()
+            local _old_rel
+            while IFS= read -r _old_rel || [[ -n "${_old_rel}" ]]; do
+                _old_rel="$(restic-fleet::common::trim-ws "${_old_rel}")"
+                [[ -n "${_old_rel}" ]] || continue
+                _units::validate_manifest_rel "${_old_rel}" || return 1
+                _old_rels+=("${_old_rel}")
+            done <"${_EFFECTIVE_MANIFEST}"
+            for _old_rel in ${_old_rels[@]+"${_old_rels[@]}"}; do
+                if [[ -z "${_new_set[${_old_rel}]:-}" ]]; then
+                    if [[ -z "${_DESTDIR}" ]]; then
+                        _units::run_live_cmd _units::backend_call disable-orphan-live "${_old_rel}"
+                    fi
+                    _units::remove_unit_rel "${_old_rel}" || return 1
+                    _removed_rels+=("${_old_rel}")
+                    _changed=1
+                    restic-fleet::common::log-verbose --scope units "Removed orphan ${_old_rel}"
+                fi
+            done
+        fi
+
+        # Write sorted manifest file only when missing or changed to avoid mtime churn.
+        local _new_manifest="${_TMP_WORK}/new.manifest"
+        _units::write_manifest_file "${_new_manifest}"
+        mkdir -p "$(dirname "${_EFFECTIVE_MANIFEST}")"
+        if [[ ! -f "${_EFFECTIVE_MANIFEST}" ]] || ! cmp -s "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"; then
+            install -m 0644 "${_new_manifest}" "${_EFFECTIVE_MANIFEST}"
+            _manifest_updated="true"
+            restic-fleet::common::log-verbose --scope units "Updated manifest ${_EFFECTIVE_MANIFEST}"
+        fi
+
+        if [[ -z "${_DESTDIR}" && "${_changed}" -eq 1 ]]; then
+            restic-fleet::common::log-verbose --scope units "Reloading scheduler daemon..."
+            _units::run_live_cmd \
+                _units::backend_call post-install-live ${_installed_paths[@]+"${_installed_paths[@]}"} || return $?
+            _reloaded="true"
+        elif [[ -n "${_DESTDIR}" ]]; then
+            restic-fleet::common::log-verbose --scope units \
+                "Skipping live reload because --destdir is set (${_DESTDIR})."
+        else
+            restic-fleet::common::log-verbose --scope units "Skipping scheduler reload (no unit changes)."
+        fi
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            local _changed_bool="false"
+            if [[ "${_changed}" -eq 1 ]]; then
+                _changed_bool="true"
+            fi
+            printf '{"command":"install","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
+                "$(_units::json_escape "${_DESTDIR}")"
+            printf ',"changed":%s,"installed":%d,"removed":%d,"unchanged":%d' \
+                "${_changed_bool}" "${#_installed_rels[@]}" "${#_removed_rels[@]}" "${_unchanged}"
+            printf ',"manifest_updated":%s,"reloaded":%s,"installed_files":%s,"removed_files":%s}\n' \
+                "${_manifest_updated}" "${_reloaded}" \
+                "$(_units::json_array ${_installed_rels[@]+"${_installed_rels[@]}"})" \
+                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
+        else
+            local _staged_note=""
+            if [[ -n "${_DESTDIR}" ]]; then
+                _staged_note=" [staged: ${_DESTDIR}]"
+            fi
+            if [[ "${_changed}" -eq 0 ]]; then
+                restic-fleet::common::info \
+                    "OK: up to date (0 installed, 0 removed, ${_unchanged} unchanged)" \
+                    "in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+            else
+                restic-fleet::common::info \
+                    "OK: installed ${#_installed_rels[@]}, removed ${#_removed_rels[@]}, unchanged ${_unchanged}" \
+                    "unit(s) in ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+            fi
+        fi
+    }
+
+    # Stop, disable, and delete all managed units (combining _EFFECTIVE_MANIFEST
+    # with freshly rendered job paths) plus the manifest file, skipping live hooks
+    # when _DESTDIR is non-empty.
+    _units::cmd_uninstall() {
+        local -a _to_remove=()
+        local -a _removed_rels=()
+        local -A _seen_rm=()
+        local _manifest_removed="false"
+        local _reloaded="false"
+
+        if [[ -f "${_EFFECTIVE_MANIFEST}" && -r "${_EFFECTIVE_MANIFEST}" ]]; then
+            local _line
+            while IFS= read -r _line || [[ -n "${_line}" ]]; do
+                _line="$(restic-fleet::common::trim-ws "${_line}")"
+                [[ -n "${_line}" ]] || continue
+                _units::validate_manifest_rel "${_line}" || return 1
+                if [[ -z "${_seen_rm[${_line}]:-}" ]]; then
+                    _seen_rm["${_line}"]=1
+                    _to_remove+=("${_line}")
+                fi
+            done <"${_EFFECTIVE_MANIFEST}"
+        fi
+
+        # Include freshly rendered paths alongside the manifest so uninstall still
+        # cleans up units when the manifest file is missing or incomplete.
+        if [[ "${#_JOB_TYPE[@]}" -gt 0 ]]; then
+            local _stage="${_TMP_WORK}/uninstall_stage"
+            _units::render_all_to_stage "${_stage}" || return 1
+            local _rel
+            for _rel in ${_RENDERED_FILES[@]+"${_RENDERED_FILES[@]}"}; do
+                if [[ -z "${_seen_rm[${_rel}]:-}" ]]; then
+                    _seen_rm["${_rel}"]=1
+                    _to_remove+=("${_rel}")
+                fi
+            done
+        fi
+
+        if [[ -z "${_DESTDIR}" ]]; then
+            restic-fleet::common::log-verbose --scope units \
+                "Disabling managed units (${SCHED_BACKEND})..."
+            _units::run_live_cmd _units::backend_call uninstall-live ${_to_remove[@]+"${_to_remove[@]}"}
+        else
+            restic-fleet::common::log-verbose --scope units \
+                "Skipping live uninstall because --destdir is set (${_DESTDIR})."
+        fi
+
+        local _r _path
+        for _r in ${_to_remove[@]+"${_to_remove[@]}"}; do
+            _path="${_TARGET_UNIT_DIR%/}/${_r}"
+            if [[ -e "${_path}" || -L "${_path}" ]]; then
+                _removed_rels+=("${_r}")
+                restic-fleet::common::log-verbose --scope units "Removed ${_r}"
+            fi
+            _units::remove_unit_rel "${_r}" || return 1
+        done
+
+        if [[ -e "${_EFFECTIVE_MANIFEST}" || -L "${_EFFECTIVE_MANIFEST}" ]]; then
+            _manifest_removed="true"
+            restic-fleet::common::log-verbose --scope units "Removed manifest ${_EFFECTIVE_MANIFEST}"
+        fi
+        rm -f -- "${_EFFECTIVE_MANIFEST}"
+
+        if [[ -z "${_DESTDIR}" ]]; then
+            restic-fleet::common::log-verbose --scope units "Reloading scheduler daemon..."
+            _units::run_live_cmd _units::backend_call post-uninstall-live || return $?
+            _reloaded="true"
+        fi
+
+        if [[ "${_OUTPUT_MODE}" == "json" ]]; then
+            printf '{"command":"uninstall","ok":true,"backend":%s,"unit_dir":%s,"manifest":%s,"destdir":%s' \
+                "$(_units::json_escape "${SCHED_BACKEND}")" \
+                "$(_units::json_escape "${_TARGET_UNIT_DIR}")" \
+                "$(_units::json_escape "${_EFFECTIVE_MANIFEST}")" \
+                "$(_units::json_escape "${_DESTDIR}")"
+            printf ',"removed":%d,"manifest_removed":%s,"reloaded":%s,"removed_files":%s}\n' \
+                "${#_removed_rels[@]}" "${_manifest_removed}" "${_reloaded}" \
+                "$(_units::json_array ${_removed_rels[@]+"${_removed_rels[@]}"})"
+        else
+            local _staged_note=""
+            if [[ -n "${_DESTDIR}" ]]; then
+                _staged_note=" [staged: ${_DESTDIR}]"
+            fi
+            restic-fleet::common::info \
+                "OK: removed ${#_removed_rels[@]} unit(s) from ${_TARGET_UNIT_DIR} (${SCHED_BACKEND})${_staged_note}."
+        fi
+    }
+
+    # Parse CLI flags, set up temporary scratch space, load and validate the
+    # manifest, and dispatch the requested subcommand.
+    restic-fleet::units::main() {
+        _units::parse_cli "$@" || exit 1
+
+        _TMP_WORK="$(mktemp -d)"
+        trap '_units::cleanup_tmp' EXIT
+
+        _units::load_manifest || exit 1
+
+        case "${_SUBCMD}" in
+            render) _units::cmd_render ;;
+            install) _units::cmd_install ;;
+            uninstall) _units::cmd_uninstall ;;
+            enable | disable | status) _units::run_live_action "${_SUBCMD}" ;;
+            check) _units::cmd_check ;;
+        esac
+    }
+
+    if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+        _units::resolve_dir || return 1
+        _units::ensure_core || return 1
+    fi
 fi
 
 # Invoke restic-fleet::units::main only when executed directly.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    _units::resolve_bootstrap_dir || exit 1
+    _units::ensure_core || exit 1
+    restic-fleet::common::bootstrap-platform "$0" "$@"
+    _units::resolve_dir || exit 1
     restic-fleet::units::main "$@"
 fi

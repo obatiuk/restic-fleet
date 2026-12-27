@@ -45,110 +45,6 @@ Options:
 EOF
 }
 
-main() {
-    local script_dir repo_root prefix
-    local force=0
-
-    script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-    repo_root="$(cd -P -- "${script_dir}/.." && pwd -P)"
-    prefix="${repo_root}/.tools"
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --prefix)
-                [[ $# -ge 2 ]] || _die "--prefix requires a directory path"
-                prefix="$2"
-                shift 2
-                ;;
-            --force)
-                force=1
-                shift
-                ;;
-            -h | --help)
-                _usage
-                exit 0
-                ;;
-            *)
-                _die "unknown option: $1"
-                ;;
-        esac
-    done
-
-    while [[ "${prefix}" == */ && "${prefix}" != "/" ]]; do
-        prefix="${prefix%/}"
-    done
-    if [[ -z "${prefix}" || "${prefix}" == "/" || "${prefix}" == "." || "${prefix}" == ".." ]]; then
-        _die "Refusing unsafe install prefix: ${prefix:-<empty>}"
-    fi
-
-    if ((force == 0)) && _is_installed "${prefix}"; then
-        _log "bats-core ${BATS_CORE_VERSION}, bats-support ${BATS_SUPPORT_VERSION}," \
-            "and bats-assert ${BATS_ASSERT_VERSION} already installed in ${prefix}"
-        return 0
-    fi
-
-    local downloader=""
-    local hasher=""
-    downloader="$(_detect_tool curl wget)" || _die "Missing required downloader: install curl or wget"
-    hasher="$(_detect_tool sha256sum shasum)" || _die "Missing required SHA-256 tool: install sha256sum or shasum"
-    command -v tar >/dev/null 2>&1 || _die "Missing required archive tool: tar"
-
-    trap _cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    local work_dir
-    work_dir="$(mktemp -d)"
-    _CLEANUP_PATHS+=("${work_dir}")
-
-    local -a specs=(
-        "bats-core|${BATS_CORE_VERSION}|${BATS_CORE_URL}|${BATS_CORE_SHA256}"
-        "bats-support|${BATS_SUPPORT_VERSION}|${BATS_SUPPORT_URL}|${BATS_SUPPORT_SHA256}"
-        "bats-assert|${BATS_ASSERT_VERSION}|${BATS_ASSERT_URL}|${BATS_ASSERT_SHA256}"
-    )
-
-    # Fetch and verify all archives before extracting or touching the target prefix.
-    local spec name version url sha
-    for spec in "${specs[@]}"; do
-        IFS='|' read -r name version url sha <<<"${spec}"
-        _fetch_verified_archive "${downloader}" "${hasher}" \
-            "${name}" "${version}" "${url}" "${sha}" "${work_dir}/${name}.tar.gz"
-    done
-
-    local extract_dir="${work_dir}/src"
-    mkdir -p -- "${extract_dir}"
-    for name in bats-core bats-support bats-assert; do
-        tar -xzf "${work_dir}/${name}.tar.gz" -C "${extract_dir}"
-    done
-
-    local core_src="${extract_dir}/bats-core-${BATS_CORE_VERSION#v}"
-    local support_src="${extract_dir}/bats-support-${BATS_SUPPORT_VERSION#v}"
-    local assert_src="${extract_dir}/bats-assert-${BATS_ASSERT_VERSION#v}"
-
-    [[ -r "${core_src}/install.sh" ]] || _die "Missing bats-core install.sh in extracted archive"
-    [[ -r "${support_src}/load.bash" ]] || _die "Missing bats-support load.bash in extracted archive"
-    [[ -r "${assert_src}/load.bash" ]] || _die "Missing bats-assert load.bash in extracted archive"
-
-    local prefix_parent stage_dir
-    prefix_parent="$(dirname -- "${prefix}")"
-    mkdir -p -- "${prefix_parent}"
-    stage_dir="$(mktemp -d "${prefix_parent}/.tools-stage.XXXXXX")"
-    _CLEANUP_PATHS+=("${stage_dir}")
-
-    bash "${core_src}/install.sh" "${stage_dir}" >/dev/null
-    mkdir -p -- "${stage_dir}/lib"
-    cp -R -- "${support_src}" "${stage_dir}/lib/bats-support"
-    cp -R -- "${assert_src}" "${stage_dir}/lib/bats-assert"
-
-    _has_bats_files "${stage_dir}" || _die "Staged installation missing bin/bats or bats-support/bats-assert load.bash"
-
-    _expected_manifest >"${stage_dir}/.bats-manifest"
-    _commit_staged_prefix "${stage_dir}" "${prefix}"
-
-    _log "Installed bats-core ${BATS_CORE_VERSION}, bats-support ${BATS_SUPPORT_VERSION}," \
-        "and bats-assert ${BATS_ASSERT_VERSION} into ${prefix}"
-}
-
 _log() {
     printf '%s\n' "$*" >&2
 }
@@ -280,6 +176,110 @@ _commit_staged_prefix() {
     else
         mv -- "${stage_dir}" "${prefix}"
     fi
+}
+
+main() {
+    local script_dir repo_root prefix
+    local force=0
+
+    script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    repo_root="$(cd -P -- "${script_dir}/.." && pwd -P)"
+    prefix="${repo_root}/.tools"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --prefix)
+                [[ $# -ge 2 ]] || _die "--prefix requires a directory path"
+                prefix="$2"
+                shift 2
+                ;;
+            --force)
+                force=1
+                shift
+                ;;
+            -h | --help)
+                _usage
+                exit 0
+                ;;
+            *)
+                _die "unknown option: $1"
+                ;;
+        esac
+    done
+
+    while [[ "${prefix}" == */ && "${prefix}" != "/" ]]; do
+        prefix="${prefix%/}"
+    done
+    if [[ -z "${prefix}" || "${prefix}" == "/" || "${prefix}" == "." || "${prefix}" == ".." ]]; then
+        _die "Refusing unsafe install prefix: ${prefix:-<empty>}"
+    fi
+
+    if ((force == 0)) && _is_installed "${prefix}"; then
+        _log "bats-core ${BATS_CORE_VERSION}, bats-support ${BATS_SUPPORT_VERSION}," \
+            "and bats-assert ${BATS_ASSERT_VERSION} already installed in ${prefix}"
+        return 0
+    fi
+
+    local downloader=""
+    local hasher=""
+    downloader="$(_detect_tool curl wget)" || _die "Missing required downloader: install curl or wget"
+    hasher="$(_detect_tool sha256sum shasum)" || _die "Missing required SHA-256 tool: install sha256sum or shasum"
+    command -v tar >/dev/null 2>&1 || _die "Missing required archive tool: tar"
+
+    trap _cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    local work_dir
+    work_dir="$(mktemp -d)"
+    _CLEANUP_PATHS+=("${work_dir}")
+
+    local -a specs=(
+        "bats-core|${BATS_CORE_VERSION}|${BATS_CORE_URL}|${BATS_CORE_SHA256}"
+        "bats-support|${BATS_SUPPORT_VERSION}|${BATS_SUPPORT_URL}|${BATS_SUPPORT_SHA256}"
+        "bats-assert|${BATS_ASSERT_VERSION}|${BATS_ASSERT_URL}|${BATS_ASSERT_SHA256}"
+    )
+
+    # Fetch and verify all archives before extracting or touching the target prefix.
+    local spec name version url sha
+    for spec in "${specs[@]}"; do
+        IFS='|' read -r name version url sha <<<"${spec}"
+        _fetch_verified_archive "${downloader}" "${hasher}" \
+            "${name}" "${version}" "${url}" "${sha}" "${work_dir}/${name}.tar.gz"
+    done
+
+    local extract_dir="${work_dir}/src"
+    mkdir -p -- "${extract_dir}"
+    for name in bats-core bats-support bats-assert; do
+        tar -xzf "${work_dir}/${name}.tar.gz" -C "${extract_dir}"
+    done
+
+    local core_src="${extract_dir}/bats-core-${BATS_CORE_VERSION#v}"
+    local support_src="${extract_dir}/bats-support-${BATS_SUPPORT_VERSION#v}"
+    local assert_src="${extract_dir}/bats-assert-${BATS_ASSERT_VERSION#v}"
+
+    [[ -r "${core_src}/install.sh" ]] || _die "Missing bats-core install.sh in extracted archive"
+    [[ -r "${support_src}/load.bash" ]] || _die "Missing bats-support load.bash in extracted archive"
+    [[ -r "${assert_src}/load.bash" ]] || _die "Missing bats-assert load.bash in extracted archive"
+
+    local prefix_parent stage_dir
+    prefix_parent="$(dirname -- "${prefix}")"
+    mkdir -p -- "${prefix_parent}"
+    stage_dir="$(mktemp -d "${prefix_parent}/.tools-stage.XXXXXX")"
+    _CLEANUP_PATHS+=("${stage_dir}")
+
+    bash "${core_src}/install.sh" "${stage_dir}" >/dev/null
+    mkdir -p -- "${stage_dir}/lib"
+    cp -R -- "${support_src}" "${stage_dir}/lib/bats-support"
+    cp -R -- "${assert_src}" "${stage_dir}/lib/bats-assert"
+
+    _has_bats_files "${stage_dir}" || _die "Staged installation missing bin/bats or bats-support/bats-assert load.bash"
+
+    _expected_manifest >"${stage_dir}/.bats-manifest"
+    _commit_staged_prefix "${stage_dir}" "${prefix}"
+
+    _log "Installed bats-core ${BATS_CORE_VERSION}, bats-support ${BATS_SUPPORT_VERSION}," \
+        "and bats-assert ${BATS_ASSERT_VERSION} into ${prefix}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
