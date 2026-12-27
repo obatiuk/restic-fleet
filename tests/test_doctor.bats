@@ -723,9 +723,10 @@ EOF
 
     # 1. Absent optional tools warn for synologset1 and synonotify, never synodsmnotify
     run --separate-stderr env \
-        -u RESTIC_FLEET_CONFIG -u RESTIC_FLEET_BIN_PATH -u XDG_CONFIG_HOME \
+        -u RESTIC_FLEET_CONFIG -u XDG_CONFIG_HOME \
         HOME="${CASE_DIR}/empty-home" \
         PATH="${REQ_BIN}" \
+        RESTIC_FLEET_BIN_PATH="${REQ_BIN}" \
         MOCK_UNAME_S="Linux" \
         RESTIC_FLEET_DSM_VERSION_FILE="${_dsm_version}" \
         "${_prefix}/bin/restic-fleet" doctor

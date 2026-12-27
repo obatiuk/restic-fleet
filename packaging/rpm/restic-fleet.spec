@@ -47,11 +47,13 @@ maintenance.
 
 %install
 %make_install PREFIX=%{_prefix} DATADIR=%{_datadir}
+install -d -m 0755 %{buildroot}%{_pkgdocdir}/docs
+install -m 0644 README.md CHANGELOG.md %{buildroot}%{_pkgdocdir}/
+cp -a docs/examples %{buildroot}%{_pkgdocdir}/docs/examples
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md docs/architecture.md docs/configuration.md docs/json-schemas.md
-%doc docs/json-schemas docs/schedulers.md docs/examples
+%doc %{_pkgdocdir}
 %{_bindir}/restic-fleet
 %{_prefix}/lib/restic-fleet
 %{bash_completions_dir}/restic-fleet

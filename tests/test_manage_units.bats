@@ -3920,8 +3920,13 @@ EOF
 exit 1
 EOF
     chmod 0755 "${_no_readlink}/readlink"
+    mock_install_uname "${_no_readlink}"
 
-    run --separate-stderr env PATH="${_no_readlink}:${PATH}" \
+    run --separate-stderr env \
+        -u RESTIC_FLEET_BIN_PATH \
+        PATH="${_no_readlink}:${PATH}" \
+        MOCK_UNAME_S="Linux" \
+        RESTIC_FLEET_DSM_VERSION_FILE="${CASE_DIR}/no-dsm-version" \
         "${BASH}" "${MANAGE_UNITS}" --help
     assert_failure
     assert_stderr --partial "readlink -f"
